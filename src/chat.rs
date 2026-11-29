@@ -9,6 +9,7 @@ use linkify::{LinkFinder, LinkKind};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde_json::Value;
 
+use crate::tools::FileAccess;
 use crate::user::{AttachmentKind, UserAttachment, WorkMode};
 
 // ── TextContent ──────────────────────────────────────────────────────
@@ -319,6 +320,8 @@ pub struct ToolResult {
     pub args: Value,
     /// Execution result — Ok(success) or Err(failure).
     pub result: Result<String, String>,
+    /// Workspace files the tool read or changed (bash's printed files and VFS writes).
+    pub files: FileAccess,
     /// Time the tool finished execution (HH:MM:SS).
     pub timestamp: String,
     /// True while the tool is still running and `result` holds partial
@@ -628,6 +631,7 @@ impl Dialog {
                     call_id: call_id.map(str::to_string),
                     args,
                     result: Ok(String::new()),
+                    files: FileAccess::default(),
                     timestamp: String::new(),
                     streaming: true,
                 });

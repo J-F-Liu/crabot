@@ -15,6 +15,7 @@ use crate::chat::{
 use crate::model::{Currency, ModelConfig, TokenAmount, currency_symbol};
 use crate::tools::ask::{ask_question, is_ask_failure};
 use crate::tools::todo::TodoItem;
+use crate::tools::{FileAccess, workspace_key};
 use crate::user::{UserPrompt, WorkMode};
 
 /// Prompt injected when the context is nearly full, suggesting `renew`.
@@ -107,6 +108,12 @@ pub enum SessionRecord {
         #[serde(default, with = "local_datetime")]
         updated_at: DateTime<Local>,
     },
+    /// Workspace files a tool's own filesystem (bash) read or changed. UI-only.
+    FileAccess {
+        call_id: String,
+        #[serde(flatten)]
+        files: FileAccess,
+    },
 }
 
 /// A UI-only notice turn, anchored to the history length when it appeared.
@@ -160,9 +167,12 @@ pub struct Session {
     /// Files modified by `write` / `edit`, in first-touch order (rebuilt from history).
     #[serde(skip)]
     pub modified: TrackedFiles,
-    /// Files read by the `read` tool (rebuilt from history).
+    /// Files the model read: `read` results plus files `bash` printed.
     #[serde(skip)]
     pub accessed: TrackedFiles,
+    /// File reports from tools with their own filesystem (bash), by call id.
+    #[serde(skip)]
+    file_access: HashMap<String, FileAccess>,
     /// Current round id — bumped per user message, rebuilt from history on load.
     #[serde(skip)]
     round: u32,
@@ -189,13 +199,27 @@ pub struct TrackedFiles {
 }
 
 impl TrackedFiles {
-    /// Record files touched by a completed tool call.
-    fn track_result(modified: &mut Self, accessed: &mut Self, round: u32, tr: &ToolResult) {
+    /// Record a completed tool call's files, keyed by [`workspace_key`].
+    fn track_result(
+        modified: &mut Self,
+        accessed: &mut Self,
+        round: u32,
+        tr: &ToolResult,
+        workspace: &Path,
+    ) {
+        // Argument paths (`write`/`read`) plus files tools reported themselves.
+        let key = |path: &str| workspace_key(path, workspace);
         if let Some(path) = tr.get_modified_file() {
-            modified.stamp(round, path);
+            modified.stamp(round, &key(path));
         }
         if let Some(path) = tr.get_read_file() {
-            accessed.stamp(round, path);
+            accessed.stamp(round, &key(path));
+        }
+        for path in &tr.files.modified {
+            modified.stamp(round, &key(path));
+        }
+        for path in &tr.files.read {
+            accessed.stamp(round, &key(path));
         }
     }
 
@@ -256,6 +280,10 @@ fn stamp_turn(mut turn: Turn, timestamp: DateTime<Local>) -> Turn {
 struct DialogBuilder<'a> {
     history: &'a [HistoryEntry],
     notices: &'a [NoticeTurn],
+    /// Tool file reports, keyed by call id.
+    access: &'a HashMap<String, FileAccess>,
+    /// Workspace root, used to key tracked file paths.
+    workspace: &'a Path,
     dialogs: Vec<Dialog>,
     modified: TrackedFiles,
     accessed: TrackedFiles,
@@ -270,7 +298,12 @@ struct DialogBuilder<'a> {
 
 impl<'a> DialogBuilder<'a> {
     /// Rebuild dialogs from `history`, recording the records each one owns.
-    fn build(history: &'a [HistoryEntry], notices: &'a [NoticeTurn]) -> DialogBuild {
+    fn build(
+        history: &'a [HistoryEntry],
+        notices: &'a [NoticeTurn],
+        access: &'a HashMap<String, FileAccess>,
+        workspace: &'a Path,
+    ) -> DialogBuild {
         let mut results = HashMap::new();
         for entry in history {
             if entry.message.role != ChatRole::Tool {
@@ -283,6 +316,8 @@ impl<'a> DialogBuilder<'a> {
         let mut builder = Self {
             history,
             notices,
+            access,
+            workspace,
             dialogs: Vec::new(),
             modified: TrackedFiles::default(),
             accessed: TrackedFiles::default(),
@@ -447,10 +482,17 @@ impl<'a> DialogBuilder<'a> {
                 call_id: Some(tc.call_id.clone()),
                 args: tc.fn_arguments.clone(),
                 result,
+                files: self.access.get(&tc.call_id).cloned().unwrap_or_default(),
                 timestamp: format_turn_time(result_timestamp),
                 streaming: false,
             };
-            TrackedFiles::track_result(&mut self.modified, &mut self.accessed, self.round, &tr);
+            TrackedFiles::track_result(
+                &mut self.modified,
+                &mut self.accessed,
+                self.round,
+                &tr,
+                self.workspace,
+            );
             trs.push(tr);
         }
         if !trs.is_empty() {
@@ -558,6 +600,7 @@ impl Session {
             currency: Currency::new(),
             modified: TrackedFiles::default(),
             accessed: TrackedFiles::default(),
+            file_access: HashMap::new(),
             round: 0,
             created_at: now,
             updated_at: DateTime::default(),
@@ -716,7 +759,33 @@ impl Session {
 
     /// Record files touched by a completed tool call.
     pub fn track_tool_result(&mut self, tr: &ToolResult) {
-        TrackedFiles::track_result(&mut self.modified, &mut self.accessed, self.round, tr);
+        TrackedFiles::track_result(
+            &mut self.modified,
+            &mut self.accessed,
+            self.round,
+            tr,
+            &self.workspace,
+        );
+        if let Some(call_id) = &tr.call_id
+            && !tr.files.is_empty()
+        {
+            self.file_access.insert(call_id.clone(), tr.files.clone());
+        }
+    }
+
+    /// Drop file reports whose tool call is no longer in history.
+    fn prune_file_access(&mut self) {
+        if self.file_access.is_empty() {
+            return;
+        }
+        let calls: HashSet<&str> = self
+            .history
+            .iter()
+            .flat_map(|entry| entry.message.content.tool_responses())
+            .map(|tr| tr.call_id.as_str())
+            .collect();
+        self.file_access
+            .retain(|call_id, _| calls.contains(call_id.as_str()));
     }
 
     /// True if `path` was modified in the current round.
@@ -976,14 +1045,24 @@ impl Session {
         results
     }
 
-    /// Reconstruct `dialogs` from raw `history` (called after load, since
-    /// `dialogs` is `#[serde(skip)]`).
+    /// Rebuild `dialogs` from `history` (it is `#[serde(skip)]`), pruning stale reports.
     pub fn rebuild_dialogs(&mut self) {
-        let built = DialogBuilder::build(&self.history, &self.notices);
+        self.prune_file_access();
+        let built = self.dialog_build();
         self.modified = built.modified;
         self.accessed = built.accessed;
         self.round = built.round;
         self.dialogs = built.dialogs;
+    }
+
+    /// Rebuild dialogs from the current records.
+    fn dialog_build(&self) -> DialogBuild {
+        DialogBuilder::build(
+            &self.history,
+            &self.notices,
+            &self.file_access,
+            &self.workspace,
+        )
     }
 
     /// Delete a dialog and its turns; ask dialogs keep the ask call/response.
@@ -991,7 +1070,7 @@ impl Session {
         if index >= self.dialogs.len() {
             return false;
         }
-        let built = DialogBuilder::build(&self.history, &self.notices);
+        let built = self.dialog_build();
         let owns_history = built.history_owners.contains(&Some(index));
         if !owns_history && !built.notice_owners.contains(&Some(index)) {
             // UI-only dialog (e.g. a launch that failed before recording history).
@@ -1039,9 +1118,7 @@ impl Session {
 
     /// Whether the dialog is an ask exchange.
     pub fn dialog_is_ask(&self, index: usize) -> bool {
-        DialogBuilder::build(&self.history, &self.notices)
-            .ask_exchanges
-            .contains_key(&index)
+        self.dialog_build().ask_exchanges.contains_key(&index)
     }
 
     /// Return the items of the last successful `todo` tool call.
@@ -1196,7 +1273,7 @@ impl Session {
             buf.push_str(meta);
             buf.push('\n');
         }
-        Self::push_messages(&mut buf, &self.history, messages_from)?;
+        Self::push_messages(&mut buf, &self.history, messages_from, &self.file_access)?;
         Self::push_notices(&mut buf, &self.notices, notices_from)?;
         if with_tally {
             self.push_tally(&mut buf)?;
@@ -1281,6 +1358,9 @@ impl Session {
                     session.currency = currency;
                     session.updated_at = updated_at;
                 }
+                Ok(SessionRecord::FileAccess { call_id, files }) => {
+                    session.file_access.insert(call_id, files);
+                }
                 Err(e) => tracing::warn!(
                     "Skipping unparseable line {} in {}: {e}",
                     line_no + 1,
@@ -1321,20 +1401,33 @@ impl Session {
         changed
     }
 
-    /// Append `history[start..]` as one `Message` record line per message.
+    /// Append `history[start..]` as one line per message plus its file reports.
     fn push_messages(
         buf: &mut String,
         history: &[HistoryEntry],
         start: usize,
+        access: &HashMap<String, FileAccess>,
     ) -> Result<(), String> {
         for entry in &history[start..] {
-            let line = serde_json::to_string(&SessionRecord::Message {
-                message: entry.message.clone(),
-                timestamp: entry.timestamp,
-            })
-            .map_err(|e| format!("Failed to serialize message: {e}"))?;
-            buf.push_str(&line);
-            buf.push('\n');
+            Self::push_record(
+                buf,
+                &SessionRecord::Message {
+                    message: entry.message.clone(),
+                    timestamp: entry.timestamp,
+                },
+            )?;
+            for tr in entry.message.content.tool_responses() {
+                let Some(files) = access.get(tr.call_id.as_str()) else {
+                    continue;
+                };
+                Self::push_record(
+                    buf,
+                    &SessionRecord::FileAccess {
+                        call_id: tr.call_id.clone(),
+                        files: files.clone(),
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -1342,29 +1435,37 @@ impl Session {
     /// Append `notices[start..]` as one `Notice` record line each.
     fn push_notices(buf: &mut String, notices: &[NoticeTurn], start: usize) -> Result<(), String> {
         for notice in &notices[start..] {
-            let line = serde_json::to_string(&SessionRecord::Notice {
-                at: notice.at,
-                text: notice.text.clone(),
-                timestamp: notice.timestamp,
-            })
-            .map_err(|e| format!("Failed to serialize notice: {e}"))?;
-            buf.push_str(&line);
-            buf.push('\n');
+            Self::push_record(
+                buf,
+                &SessionRecord::Notice {
+                    at: notice.at,
+                    text: notice.text.clone(),
+                    timestamp: notice.timestamp,
+                },
+            )?;
         }
         Ok(())
     }
 
     /// Append the cumulative usage snapshot as one `Tally` record line.
     fn push_tally(&self, buf: &mut String) -> Result<(), String> {
-        let line = serde_json::to_string(&SessionRecord::Tally {
-            requests: self.requests,
-            tokens: self.tokens,
-            last_usage: self.last_usage,
-            cost: self.cost,
-            currency: self.currency,
-            updated_at: self.updated_at,
-        })
-        .map_err(|e| format!("Failed to serialize tally: {e}"))?;
+        Self::push_record(
+            buf,
+            &SessionRecord::Tally {
+                requests: self.requests,
+                tokens: self.tokens,
+                last_usage: self.last_usage,
+                cost: self.cost,
+                currency: self.currency,
+                updated_at: self.updated_at,
+            },
+        )
+    }
+
+    /// Append `record` as one JSON line.
+    fn push_record<T: Serialize>(buf: &mut String, record: &T) -> Result<(), String> {
+        let line = serde_json::to_string(record)
+            .map_err(|e| format!("Failed to serialize session record: {e}"))?;
         buf.push_str(&line);
         buf.push('\n');
         Ok(())

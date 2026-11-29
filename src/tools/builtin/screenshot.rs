@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use xcap::{Monitor, Window};
 
 use crate::tools::{
-    CANCEL_REASON, ImageAttachment, ImageBudget, Tool, WindowFacts, current_tab_number,
-    make_workspace_relative, prepare_for_request, route_images, spawn_worker, tool_limits,
-    unique_image_path, window_facts,
+    CANCEL_REASON, ImageAttachment, ImageBudget, OutputSink, Tool, ToolOutput, WindowFacts,
+    current_tab_number, make_workspace_relative, prepare_for_request, route_images, spawn_worker,
+    tool_limits, unique_image_path, window_facts,
 };
 
 /// Workspace-relative folder holding captured screenshots.
@@ -64,27 +64,25 @@ impl Tool for ScreenshotTool {
         run(parse_target(args)?, workspace, cancel).map(|(text, _)| text)
     }
 
-    fn execute_with_attachments(
+    fn execute_with_outputs_inner(
         &self,
         args: &Value,
         workspace: &Path,
         cancel: &CancellationToken,
-    ) -> (Result<String, String>, Vec<ImageAttachment>) {
-        if cancel.is_cancelled() {
-            return (Err(CANCEL_REASON.into()), Vec::new());
-        }
+        _sink: Option<&OutputSink>,
+    ) -> ToolOutput {
         let target = match parse_target(args) {
             Ok(target) => target,
-            Err(error) => return (Err(error), Vec::new()),
+            Err(error) => return ToolOutput::new(Err(error)),
         };
         if !matches!(&target, Target::List)
             && let Some(reason) = vision_refusal()
         {
-            return (Err(reason), Vec::new());
+            return ToolOutput::new(Err(reason));
         }
         match run(target, workspace, cancel) {
-            Ok((text, images)) => (Ok(text), images),
-            Err(error) => (Err(error), Vec::new()),
+            Ok((text, images)) => ToolOutput::with_images(Ok(text), images),
+            Err(error) => ToolOutput::new(Err(error)),
         }
     }
 }

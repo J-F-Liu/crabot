@@ -17,7 +17,7 @@ use super::session_tab::SessionTab;
 use super::{App, Message};
 use crabot::chat::ToolCall;
 use crabot::i18n::Lang;
-use crabot::tools::{arg_path, resolve_path_partial};
+use crabot::tools::{arg_path, resolve_path_partial, workspace_key};
 
 /// Outcome of a single background revert — `Ok(raw)` unlists the file, `Err` shows the message.
 type RevertOutcome = Result<String, String>;
@@ -130,9 +130,8 @@ fn capture_into(workspace: &Path, session_id: &str, path: &str) -> bool {
     true
 }
 
-/// Snapshot all `write`/`edit` targets of a tool-call batch off the UI thread;
-/// returns the raw paths snapshotted. Runs on a blocking thread, awaited before
-/// tool execution so the pre-image read beats the tool's own write.
+/// Snapshot `write`/`edit` targets off the UI thread, returning each target's
+/// workspace key. Awaited before execution so the pre-image read wins.
 pub(crate) async fn capture_tool_targets(
     workspace: PathBuf,
     session_id: String,
@@ -154,6 +153,7 @@ pub(crate) async fn capture_tool_targets(
         paths
             .into_iter()
             .filter(|p| capture_into(&workspace, &session_id, p))
+            .map(|p| workspace_key(&p, &workspace))
             .collect()
     })
     .await

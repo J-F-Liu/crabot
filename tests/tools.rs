@@ -581,12 +581,13 @@ fn try_read(
     path: serde_json::Value,
     dir: &TempDir,
 ) -> Result<(String, Vec<ImageAttachment>), String> {
-    let (result, attached) = crabot::tools::read::ReadTool.execute_with_attachments(
+    let output = crabot::tools::read::ReadTool.execute_with_outputs(
         &json!({ "path": path }),
         &dir.path,
         &CancellationToken::new(),
+        None,
     );
-    result.map(|text| (text, attached))
+    output.result.map(|text| (text, output.images))
 }
 
 /// Publish a route so `read` sees this tab as (non-)vision-capable.

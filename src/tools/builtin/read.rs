@@ -7,9 +7,9 @@ use tokio_util::sync::CancellationToken;
 use serde_json::{Value, json};
 
 use crate::tools::{
-    CANCEL_REASON, ImageAttachment, ImageBudget, RouteImages, Tool, arg_u64, current_tab_number,
-    make_workspace_relative, media_type_for_extension, prepare_for_request, required_path,
-    resolve_path, route_images, sniff_file, tool_limits,
+    ImageAttachment, ImageBudget, OutputSink, RouteImages, Tool, ToolOutput, arg_u64,
+    current_tab_number, make_workspace_relative, media_type_for_extension, prepare_for_request,
+    required_path, resolve_path, route_images, sniff_file, tool_limits,
 };
 
 pub struct ReadTool;
@@ -54,16 +54,15 @@ impl Tool for ReadTool {
         run(args, workspace).0
     }
 
-    fn execute_with_attachments(
+    fn execute_with_outputs_inner(
         &self,
         args: &Value,
         workspace: &Path,
-        cancel: &CancellationToken,
-    ) -> (Result<String, String>, Vec<ImageAttachment>) {
-        if cancel.is_cancelled() {
-            return (Err(CANCEL_REASON.into()), Vec::new());
-        }
-        run(args, workspace)
+        _cancel: &CancellationToken,
+        _sink: Option<&OutputSink>,
+    ) -> ToolOutput {
+        let (result, images) = run(args, workspace);
+        ToolOutput::with_images(result, images)
     }
 }
 

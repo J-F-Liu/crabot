@@ -14,10 +14,10 @@ use crate::app::session_state::{ASK_TIMEOUT_SECS, AskRequest, SessionEvent};
 use crate::tools::ask::{
     CANCELLED_BY_USER, EVENT_CHANNEL_CLOSED, RESPONSE_CHANNEL_CLOSED, TIMEOUT_REASON, ask_question,
 };
-use crate::tools::{self, ToolRef, group_repeated_paths};
+use crate::tools::{self, ToolOutput, ToolRef, await_tool, group_repeated_paths};
 use crabot::chat::{ToolResult as ChatToolResult, envelope_error};
 use crabot::lock;
-use crabot::tools::ImageAttachment;
+use crabot::tools::{FileAccess, ImageAttachment};
 
 // ── Shared execution context ───────────────────────────────────────
 
@@ -51,13 +51,6 @@ fn find_tool(tools: &[ToolRef], name: &str) -> Option<ToolRef> {
     tools.iter().find(|t| t.name() == name).cloned()
 }
 
-/// Join a spawned tool task, mapping panics to an error result.
-async fn await_tool<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, String> {
-    handle
-        .await
-        .map_err(|e| format!("Tool execution panicked: {e}"))
-}
-
 /// Log a finished tool execution: name, elapsed time, and outcome.
 fn log_tool_outcome(name: &str, result: &Result<String, String>, start: Instant) {
     let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -67,34 +60,30 @@ fn log_tool_outcome(name: &str, result: &Result<String, String>, start: Instant)
     }
 }
 
-/// Execute a tool on a blocking thread under the session-tab scope, also
-/// collecting any images the tool attaches to its result; a missing tool
-/// yields an error result.
+/// Execute a tool on a blocking thread under the session-tab scope; a missing
+/// tool yields an error output.
 async fn call_tool(
     tool: Option<ToolRef>,
     tc: &ToolCall,
     workspace: std::path::PathBuf,
     cancel_token: CancellationToken,
     tab_number: usize,
-) -> (Result<String, String>, Vec<ImageAttachment>) {
+) -> ToolOutput {
     let name = tc.fn_name.clone();
     let start = Instant::now();
-    let outcome = match tool {
-        Some(t) => {
-            let fn_arguments = tc.fn_arguments.clone();
-            await_tool(tokio::task::spawn_blocking(move || {
-                tools::with_tab_scope(tab_number, || {
-                    t.execute_with_attachments(&fn_arguments, &workspace, &cancel_token)
-                })
-            }))
-            .await
-        }
-        None => Err(tools::unknown_tool_message(&tc.fn_name)),
+    let Some(tool) = tool else {
+        return ToolOutput::new(Err(tools::unknown_tool_message(&tc.fn_name)));
     };
-    // A panicked task carries no attachments.
-    let (result, images) = outcome.unwrap_or_else(|e| (Err(e), Vec::new()));
-    log_tool_outcome(&name, &result, start);
-    (result, images)
+    let fn_arguments = tc.fn_arguments.clone();
+    let output = await_tool(tokio::task::spawn_blocking(move || {
+        tools::with_tab_scope(tab_number, || {
+            tool.execute_with_outputs(&fn_arguments, &workspace, &cancel_token, None)
+        })
+    }))
+    .await
+    .unwrap_or_else(|e| ToolOutput::new(Err(e)));
+    log_tool_outcome(&name, &output.result, start);
+    output
 }
 
 /// Execute a tool, forwarding its live output as [`SessionEvent::ToolOutput`],
@@ -106,9 +95,9 @@ async fn call_tool_streaming(
     cancel_token: CancellationToken,
     tab_number: usize,
     on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
-) -> Result<String, String> {
+) -> ToolOutput {
     let Some(tool) = tool else {
-        return Err(tools::unknown_tool_message(&tc.fn_name));
+        return ToolOutput::new(Err(tools::unknown_tool_message(&tc.fn_name)));
     };
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let sink = tools::capping_sink(move |out| {
@@ -120,7 +109,7 @@ async fn call_tool_streaming(
     let start = Instant::now();
     let handle = tokio::task::spawn_blocking(move || {
         tools::with_tab_scope(tab_number, || {
-            tool.execute_streaming(&fn_arguments, &workspace, &cancel_token, &sink)
+            tool.execute_with_outputs(&fn_arguments, &workspace, &cancel_token, Some(&sink))
         })
     });
 
@@ -159,9 +148,11 @@ async fn call_tool_streaming(
         last_flush = Instant::now();
     }
 
-    let result = await_tool(handle).await.unwrap_or_else(Err);
-    log_tool_outcome(&name, &result, start);
-    result
+    let output = await_tool(handle)
+        .await
+        .unwrap_or_else(|e| ToolOutput::new(Err(e)));
+    log_tool_outcome(&name, &output.result, start);
+    output
 }
 
 /// Build genai `ToolResponse` and UI `ChatToolResult` from an execution result.
@@ -171,6 +162,7 @@ async fn call_tool_streaming(
 fn build_tool_result(
     tc: &ToolCall,
     result: Result<String, String>,
+    files: FileAccess,
 ) -> (ToolResponse, ChatToolResult) {
     let result = result.map(|output| match group_repeated_paths(&output) {
         Some(grouped) => {
@@ -198,6 +190,7 @@ fn build_tool_result(
         call_id: Some(tc.call_id.clone()),
         args: tc.fn_arguments.clone(),
         result,
+        files,
         timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
         streaming: false,
     };
@@ -227,9 +220,9 @@ pub(super) async fn run_parallel_batch(
         let cancel = ctx.cancel_token.clone();
         let tool = find_tool(ctx.tools, &tc.fn_name);
         let workspace = ctx.workspace.to_path_buf();
-        let (result, images) = call_tool(tool, tc, workspace, cancel, ctx.tab_number).await;
-        attachments.extend(images);
-        let (response, result) = build_tool_result(tc, result);
+        let output = call_tool(tool, tc, workspace, cancel, ctx.tab_number).await;
+        attachments.extend(output.images);
+        let (response, result) = build_tool_result(tc, output.result, output.files);
         tool_responses.push(response);
         on_event(SessionEvent::ToolResult(result)).await;
         return;
@@ -264,7 +257,7 @@ pub(super) async fn run_parallel_batch(
                     _ = cancel.cancelled() => Err(crate::tools::CANCEL_REASON.into()),
                     result = rx => result.unwrap_or_else(|_| Err("Task response channel closed.".into())),
                 };
-                let (response, chat_result) = build_tool_result(&tc, result);
+                let (response, chat_result) = build_tool_result(&tc, result, FileAccess::default());
                 (response, chat_result, Vec::new())
             })
         } else {
@@ -273,9 +266,9 @@ pub(super) async fn run_parallel_batch(
             let workspace = ctx.workspace.to_path_buf();
             let tc = tc.clone();
             Box::pin(async move {
-                let (result, images) = call_tool(tool, &tc, workspace, cancel, tab_number).await;
-                let (response, chat_result) = build_tool_result(&tc, result);
-                (response, chat_result, images)
+                let output = call_tool(tool, &tc, workspace, cancel, tab_number).await;
+                let (response, chat_result) = build_tool_result(&tc, output.result, output.files);
+                (response, chat_result, output.images)
             })
         };
         futures.push(future);
@@ -319,11 +312,8 @@ pub(super) async fn run_serial_tool(
     on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
 ) {
     let start = Instant::now();
-    let (result, images) = match tc.fn_name.as_str() {
-        "ask" => (
-            handle_ask_tool(tc, ask_receiver, ctx, on_event).await,
-            Vec::new(),
-        ),
+    let output = match tc.fn_name.as_str() {
+        "ask" => ToolOutput::new(handle_ask_tool(tc, ask_receiver, ctx, on_event).await),
         "renew" => {
             let prompt = tc
                 .fn_arguments
@@ -340,19 +330,15 @@ pub(super) async fn run_serial_tool(
                 *renew_executed = true;
                 Ok("New session created with the provided prompt.".into())
             };
-            (result, Vec::new())
+            ToolOutput::new(result)
         }
         _ => {
             let tool = find_tool(ctx.tools, &tc.fn_name);
             let workspace = ctx.workspace.to_path_buf();
             let cancel = ctx.cancel_token.clone();
-            // bash and process stream their output live like LLM text chunks;
-            // neither produces image attachments.
+            // bash and process stream their output live like LLM text chunks.
             if matches!(tc.fn_name.as_str(), "bash" | "process") {
-                let result =
-                    call_tool_streaming(tool, tc, workspace, cancel, ctx.tab_number, on_event)
-                        .await;
-                (result, Vec::new())
+                call_tool_streaming(tool, tc, workspace, cancel, ctx.tab_number, on_event).await
             } else {
                 call_tool(tool, tc, workspace, cancel, ctx.tab_number).await
             }
@@ -361,10 +347,10 @@ pub(super) async fn run_serial_tool(
     if tc.fn_name == "ask" || tc.fn_name == "renew" {
         // ask/renew don't pass through `call_tool`, so log their outcome here.
         let name = tc.fn_name.clone();
-        log_tool_outcome(&name, &result, start);
+        log_tool_outcome(&name, &output.result, start);
     }
-    attachments.extend(images);
-    let (response, result) = build_tool_result(tc, result);
+    attachments.extend(output.images);
+    let (response, result) = build_tool_result(tc, output.result, output.files);
     tool_responses.push(response);
     on_event(SessionEvent::ToolResult(result)).await;
 }

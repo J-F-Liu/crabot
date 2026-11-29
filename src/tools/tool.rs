@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use super::access::FileAccess;
 use super::image::PreparedImage;
 use super::schema::make_strict_schema;
 
@@ -139,28 +140,69 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Everything one tool call produced: text plus any side outputs.
+#[derive(Debug)]
+pub struct ToolOutput {
+    /// `Ok(output)` or `Err(message)` — becomes the tool response text.
+    pub result: Result<String, String>,
+    /// Pictures to deliver to the model alongside the result.
+    pub images: Vec<ImageAttachment>,
+    /// Workspace files the tool read or changed (e.g. bash's printed files).
+    pub files: FileAccess,
+}
+
+impl ToolOutput {
+    /// A plain text result with no side outputs.
+    pub fn new(result: Result<String, String>) -> Self {
+        Self {
+            result,
+            images: Vec::new(),
+            files: FileAccess::default(),
+        }
+    }
+
+    /// A text result plus the pictures it attaches.
+    pub fn with_images(result: Result<String, String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            images,
+            ..Self::new(result)
+        }
+    }
+
+    /// A text result plus the workspace files it touched.
+    pub fn with_files(result: Result<String, String>, files: FileAccess) -> Self {
+        Self {
+            files,
+            ..Self::new(result)
+        }
+    }
+}
+
+/// Join a spawned tool task, mapping a panic to an error message.
+pub async fn await_tool<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, String> {
+    handle
+        .await
+        .map_err(|e| format!("Tool execution panicked: {e}"))
+}
+
 /// Trait implemented by every tool (built-in or custom).
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn schema(&self) -> Value;
 
-    /// Cancel-aware wrapper: checks the token *before* delegating to
-    /// [`execute_inner`](Self::execute_inner); tools may also poll it while running.
+    /// Run the tool, checking cancellation first (see [`execute_with_outputs`](Self::execute_with_outputs)).
     fn execute(
         &self,
         args: &Value,
         workspace: &Path,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        if cancel.is_cancelled() {
-            return Err(CANCEL_REASON.into());
-        }
-        self.execute_inner(args, workspace, cancel)
+        self.execute_with_outputs(args, workspace, cancel, None)
+            .result
     }
 
-    /// Implement this instead of [`execute`](Self::execute) — the default
-    /// `execute` wrapper already handles the pre-execution cancel check.
+    /// Implement this instead of [`execute`](Self::execute).
     fn execute_inner(
         &self,
         args: &Value,
@@ -168,10 +210,7 @@ pub trait Tool: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<String, String>;
 
-    /// Streaming variant of [`execute`](Self::execute): the same cancel-aware
-    /// wrapper, but live-output tools forward incremental chunks to `sink`.
-    /// The default ignores `sink` and behaves like `execute`. Chunks are raw
-    /// text (UTF-8, newline normalized); the final result stays authoritative.
+    /// Like [`execute`](Self::execute) but forwards live output to `sink`.
     fn execute_streaming(
         &self,
         args: &Value,
@@ -179,15 +218,11 @@ pub trait Tool: Send + Sync {
         cancel: &CancellationToken,
         sink: &OutputSink,
     ) -> Result<String, String> {
-        if cancel.is_cancelled() {
-            return Err(CANCEL_REASON.into());
-        }
-        self.execute_streaming_inner(args, workspace, cancel, sink)
+        self.execute_with_outputs(args, workspace, cancel, Some(sink))
+            .result
     }
 
-    /// Implement this instead of [`execute_streaming`](Self::execute_streaming)
-    /// to stream output live; the default ignores `sink` and falls back to
-    /// [`execute_inner`](Self::execute_inner).
+    /// Live-output variant backing [`execute_streaming`](Self::execute_streaming).
     fn execute_streaming_inner(
         &self,
         args: &Value,
@@ -198,17 +233,34 @@ pub trait Tool: Send + Sync {
         self.execute_inner(args, workspace, cancel)
     }
 
-    /// Execute and report any images to deliver with the result — the LLM
-    /// layer sends them as binary content parts in a follow-up message. The
-    /// default attaches nothing; tools that probe their target file (like
-    /// `read`) override this to probe only once.
-    fn execute_with_attachments(
+    /// Single entry point: checks cancellation, then runs the tool with all outputs.
+    fn execute_with_outputs(
         &self,
         args: &Value,
         workspace: &Path,
         cancel: &CancellationToken,
-    ) -> (Result<String, String>, Vec<ImageAttachment>) {
-        (self.execute(args, workspace, cancel), Vec::new())
+        sink: Option<&OutputSink>,
+    ) -> ToolOutput {
+        if cancel.is_cancelled() {
+            return ToolOutput::new(Err(CANCEL_REASON.into()));
+        }
+        self.execute_with_outputs_inner(args, workspace, cancel, sink)
+    }
+
+    /// Override for side outputs (images, files); defaults to a text-only result.
+    fn execute_with_outputs_inner(
+        &self,
+        args: &Value,
+        workspace: &Path,
+        cancel: &CancellationToken,
+        sink: Option<&OutputSink>,
+    ) -> ToolOutput {
+        match sink {
+            Some(sink) => {
+                ToolOutput::new(self.execute_streaming_inner(args, workspace, cancel, sink))
+            }
+            None => ToolOutput::new(self.execute_inner(args, workspace, cancel)),
+        }
     }
 
     /// Full tool declaration suitable for genai ChatRequest.

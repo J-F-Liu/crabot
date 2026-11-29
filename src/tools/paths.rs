@@ -86,6 +86,33 @@ pub(crate) fn make_workspace_relative(
     convert_path_to_unix_style(rel)
 }
 
+/// One right-pane key per file: workspace-relative with `/`, else unchanged.
+/// Purely lexical, so `bash` reports and `read`/`write`/`edit` args agree.
+pub fn workspace_key(path: &str, workspace: &Path) -> String {
+    let text = convert_path_to_unix_style(Path::new(path));
+    let root = convert_path_to_unix_style(workspace);
+    let key = strip_root(&text, &root).unwrap_or(&text);
+    key.strip_prefix("./").unwrap_or(key).to_string()
+}
+
+/// `text` below `root` (both `/`-separated); Windows compares case-insensitively.
+fn strip_root<'a>(text: &'a str, root: &str) -> Option<&'a str> {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let head = text.get(..root.len())?;
+    let matches = if cfg!(windows) {
+        head.eq_ignore_ascii_case(root)
+    } else {
+        head == root
+    };
+    if !matches {
+        return None;
+    }
+    text[root.len()..].strip_prefix('/')
+}
+
 /// Convert a path to Unix‑style representation (reverse of `resolve_path`).
 ///
 /// On Windows this turns `C:\Users\...` into `/c/Users/...`.

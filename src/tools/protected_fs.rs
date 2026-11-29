@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bashkit::{
-    DirEntry, DirListing, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata, Result,
-    SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path,
+    DirEntry, DirListing, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata, ReadCharge,
+    Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path,
 };
 
+use super::access::WriteLog;
 use super::mount_table::{self, MountPoint};
 
 /// A VFS mount point and the real host directory it maps to.
@@ -48,12 +49,15 @@ fn host_key(path: impl AsRef<Path>) -> String {
     }
 }
 
-/// Rejects mutations of workspace metadata from shell builtins and redirects.
+/// Rejects mutations of workspace metadata from shell builtins and redirects,
+/// and records the workspace files each successful mutation changed.
 pub(crate) struct ProtectedFs {
     inner: Arc<dyn FileSystem>,
     mounts: Arc<[MountRule]>,
     /// Host paths of protected directories, `host_key` form.
     protected: Arc<[String]>,
+    /// Workspace files changed by the shell.
+    writes: Arc<WriteLog>,
 }
 
 /// Least to most restrictive, so `max` picks the stricter zone.
@@ -77,6 +81,7 @@ impl ProtectedFs {
         inner: Arc<dyn FileSystem>,
         mounts: Vec<MountRule>,
         workspace: &Path,
+        writes: Arc<WriteLog>,
     ) -> Self {
         let protected = [".git", ".agent/sessions"]
             .into_iter()
@@ -86,6 +91,7 @@ impl ProtectedFs {
             inner,
             mounts: Arc::from(mounts),
             protected,
+            writes,
         }
     }
 
@@ -162,6 +168,13 @@ impl ProtectedFs {
         .into())
     }
 
+    /// Record a successful change of `path` after mapping it to its host path.
+    fn record_write(&self, path: &Path) {
+        if let Some(host) = self.host_path(path) {
+            self.writes.record(&host);
+        }
+    }
+
     /// Entry creation/replacement also rejects ancestors.
     async fn allow_entry_write(&self, op: &str, path: &Path) -> Result<()> {
         if self.zone(path, true).await == Zone::Other {
@@ -219,14 +232,22 @@ impl FileSystem for ProtectedFs {
         self.inner.read_file(path).await
     }
 
+    async fn read_file_bounded(&self, path: &Path, charge: ReadCharge<'_>) -> Result<Vec<u8>> {
+        self.inner.read_file_bounded(path, charge).await
+    }
+
     async fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
         self.allow_entry_write("write", path).await?;
-        self.inner.write_file(path, content).await
+        self.inner.write_file(path, content).await?;
+        self.record_write(path);
+        Ok(())
     }
 
     async fn append_file(&self, path: &Path, content: &[u8]) -> Result<()> {
         self.allow_entry_write("append", path).await?;
-        self.inner.append_file(path, content).await
+        self.inner.append_file(path, content).await?;
+        self.record_write(path);
+        Ok(())
     }
 
     async fn mkdir(&self, path: &Path, recursive: bool) -> Result<()> {
@@ -239,7 +260,11 @@ impl FileSystem for ProtectedFs {
             Zone::Inside => return Self::deny("remove", path),
             // `rm -rf .agent` / `rm -rf .` would delete protected descendants.
             Zone::Ancestor if recursive => return Self::deny("recursive remove", path),
-            _ => self.inner.remove(path, recursive).await,
+            _ => {
+                self.inner.remove(path, recursive).await?;
+                self.record_write(path);
+                Ok(())
+            }
         }
     }
 
@@ -266,14 +291,19 @@ impl FileSystem for ProtectedFs {
         if self.zone(to, true).await != Zone::Other {
             return Self::deny("rename", to);
         }
-        self.inner.rename(from, to).await
+        self.inner.rename(from, to).await?;
+        self.record_write(from);
+        self.record_write(to);
+        Ok(())
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> Result<()> {
         if self.zone(to, true).await != Zone::Other {
             return Self::deny("copy", to);
         }
-        self.inner.copy(from, to).await
+        self.inner.copy(from, to).await?;
+        self.record_write(to);
+        Ok(())
     }
 
     async fn symlink(&self, target: &Path, link: &Path) -> Result<()> {

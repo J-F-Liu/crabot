@@ -5,6 +5,7 @@
 //! their items at the legacy `crate::tools::<item>` paths so existing
 //! consumers (including the builtin tools' `super::` references) stay intact.
 
+mod access;
 mod ansi; // terminal-text filter; used by `decoder`
 /// In-process bashkit interpreter; `pub` for `tests/bash.rs`.
 pub mod bash_kit;
@@ -55,11 +56,14 @@ pub(crate) use text_encoding::{
     argv_encoding, console_fallback, host_command_encoding, script_encoding,
 };
 
+// ── access ──────────────────────────────────────────────────────────
+pub use access::FileAccess;
+
 // ── tool ────────────────────────────────────────────────────────────
 pub(crate) use tool::CAPTURE_GRACE;
 pub use tool::{
-    CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, ImageAttachment, OutputSink, Tool, ToolRef,
-    image_result_path,
+    CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, ImageAttachment, OutputSink, Tool, ToolOutput,
+    ToolRef, await_tool, image_result_path,
 };
 
 // ── schema ──────────────────────────────────────────────────────────
@@ -77,6 +81,7 @@ pub(crate) use cargo_registry::{
 pub use paths::{
     arg_path, convert_path_list_to_posix, convert_path_to_unix_style, normalize_newlines,
     read_text_attachment, read_text_with_limit, resolve_path, resolve_path_partial, tmp_host_dir,
+    workspace_key,
 };
 pub(crate) use paths::{
     arg_str, arg_u64, convert_path_list_to_native, make_workspace_relative, required_path,

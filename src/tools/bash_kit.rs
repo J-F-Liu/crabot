@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use bashkit::analysis::{AnalyzedCommand, ScriptAnalysis, analyze_with_limits};
+use bashkit::analysis::{AnalyzedCommand, CommandPlacement, ScriptAnalysis, analyze_with_limits};
 use bashkit::parser::{
     Assignment, AssignmentValue, Command as ShellCommand, CompoundCommand, ListOperator, Parser,
     SimpleCommand, Word, WordPart,
@@ -52,14 +52,15 @@ use bashkit::parser::{
 use bashkit::{
     Bash, Builtin, BuiltinContext, Command, CommandContext, CommandInput, CommandOutput,
     CommandStatus, ExecResult, ExecutionLimits, FileSystem, HttpLimits, InMemoryFs, MountableFs,
-    NetworkAllowlist, PosixFs, RealFs, RealFsMode, async_trait, vfs_join,
+    NetworkAllowlist, PosixFs, RealFs, RealFsMode, async_trait, normalize_path, vfs_join,
 };
 use encoding_rs::{Encoding, UTF_8};
 
+use super::access::{FileAccess, MAX_TRACKED_FILES, WriteLog};
 use super::mount_table;
 use super::protected_fs::{MountRule, ProtectedFs};
 use super::{
-    ByteDecoder, CANCEL_REASON, ChunkForwarder, OutStream, OutputSink,
+    ByteDecoder, CANCEL_REASON, ChunkForwarder, OutStream, OutputSink, ToolOutput,
     WHOLE_CARGO_REGISTRY_MESSAGE, cargo_home, is_whole_cargo_registry, resolve_path,
     timeout_message,
 };
@@ -1034,9 +1035,9 @@ fn collect_find_commands(command: &AnalyzedCommand, names: &mut Vec<String>) -> 
 
 /// Execute `command` through the in-process bashkit interpreter.
 ///
-/// `plan.external_names` are bridged to host executables; the whole script
-/// shares `timeout` and the caller's cancel flag. `sink` streams output live,
-/// and timeout/cancel errors carry the partial output.
+/// `plan.external_names` are bridged to host executables; `timeout` and
+/// `cancel` cover the whole script. `sink` streams live output, errors keep
+/// partial output, and the result reports the files printed and changed.
 ///
 /// # Panics
 ///
@@ -1048,7 +1049,7 @@ pub(crate) fn execute(
     cancel: &CancellationToken,
     plan: ScriptPlan,
     sink: Option<OutputSink>,
-) -> Result<String, String> {
+) -> ToolOutput {
     // Legacy host output is transcoded to UTF-8, so the script decoder is UTF-8.
     let forwarder = Arc::new(Mutex::new(ChunkForwarder::new(sink, UTF_8)));
 
@@ -1057,13 +1058,18 @@ pub(crate) fn execute(
     let mount_specs = mounts(workspace, home_mount.as_ref());
     // Windows: rewrite host-style paths in builtin args to VFS form.
     let script = rewrite_host_paths(command, &plan.analysis, &mount_specs);
+    // The report still needs the mounts after `build_bash` takes them.
+    let report_mounts = mount_specs.clone();
 
     let handle = tokio::runtime::Handle::current();
-    let vfs = handle.block_on(build_vfs(
+    let (vfs, writes) = match handle.block_on(build_vfs(
         workspace,
         &mount_specs,
         real_username().as_deref(),
-    ))?;
+    )) {
+        Ok(vfs) => vfs,
+        Err(error) => return ToolOutput::new(Err(error)),
+    };
     let mut bash = build_bash(workspace, timeout, &plan, mount_specs, home_mount, vfs);
 
     let result = handle
@@ -1102,7 +1108,11 @@ pub(crate) fn execute(
     if let Some(mut guard) = super::try_lock_for(&forwarder, Duration::from_millis(200)) {
         guard.finish();
     }
-    result
+    let files = FileAccess {
+        read: printed_files(&plan.analysis, workspace, &report_mounts),
+        modified: writes.modified(),
+    };
+    ToolOutput::with_files(result, files)
 }
 
 /// Map an interpreter failure to the tool error, keeping partial output.
@@ -2473,7 +2483,7 @@ async fn build_vfs(
     workspace: &Path,
     mount_specs: &[RealMount],
     username: Option<&str>,
-) -> Result<Arc<dyn FileSystem>, String> {
+) -> Result<(Arc<dyn FileSystem>, Arc<WriteLog>), String> {
     let root = InMemoryFs::new();
     root.add_dir(format!("/home/{}", username.unwrap_or("sandbox")), 0o755);
     let mountable = MountableFs::new(Arc::new(root));
@@ -2536,11 +2546,74 @@ async fn build_vfs(
             workspace.display()
         )
     })?;
-    Ok(Arc::new(ProtectedFs::new(
+    let writes = Arc::new(WriteLog::new(base.clone()));
+    let fs: Arc<dyn FileSystem> = Arc::new(ProtectedFs::new(
         Arc::new(mountable),
         rules,
         &base,
-    )))
+        Arc::clone(&writes),
+    ));
+    Ok((fs, writes))
+}
+
+/// Commands that print the plain text of the files they name.
+const PRINT_COMMANDS: &[&str] = &["cat", "head", "tail", "less", "more", "nl", "tac"];
+
+/// Workspace files whose text a script printed, from the literal arguments of
+/// its content-printing commands. Deliberately incomplete: variables, globs,
+/// and `cd`-relative paths are skipped.
+fn printed_files(analysis: &ScriptAnalysis, workspace: &Path, mounts: &[RealMount]) -> Vec<String> {
+    let Ok(root) = dunce::canonicalize(workspace) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for command in &analysis.commands {
+        // A function body may never run, so its arguments prove nothing.
+        if command.context == CommandPlacement::FunctionBody
+            || !command
+                .name
+                .as_deref()
+                .is_some_and(|n| PRINT_COMMANDS.contains(&n))
+        {
+            continue;
+        }
+        let mut options = true;
+        for arg in command.args.iter().flatten() {
+            if options {
+                if arg == "--" {
+                    options = false;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    continue;
+                }
+            }
+            let Some(path) = arg_file(arg, workspace, mounts, &root) else {
+                continue;
+            };
+            if files.len() < MAX_TRACKED_FILES && seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Workspace-relative path of a literal argument that resolves to a file under `root`.
+fn arg_file(arg: &str, workspace: &Path, mounts: &[RealMount], root: &Path) -> Option<String> {
+    let path = Path::new(arg);
+    let host = if arg.starts_with('/') {
+        mount_table::host_path_of(&normalize_path(path), mounts, cfg!(windows))?
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    let host = dunce::canonicalize(host).ok()?;
+    let relative = host.strip_prefix(root).ok().filter(|_| host.is_file())?;
+    let path = super::convert_path_to_unix_style(relative);
+    (!path.is_empty()).then_some(path)
 }
 
 fn workspace_error(workspace: &Path, step: &str, error: impl std::fmt::Display) -> String {

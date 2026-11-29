@@ -8,10 +8,12 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-use common::{TempDir, await_tool, crabot_workspace, run_tool, test_runtime};
+use common::{TempDir, crabot_workspace, run_tool, test_runtime};
 use tokio_util::sync::CancellationToken;
 
-use crabot::tools::{ToolRegistry, convert_path_to_unix_style, tmp_host_dir};
+use crabot::tools::{
+    ToolOutput, ToolRegistry, await_tool, convert_path_to_unix_style, tmp_host_dir,
+};
 
 // ── helpers ─────────────────────────────────────────────────
 
@@ -112,8 +114,8 @@ fn run_bash_with_cancel(
     run_tool(bash, args, workspace, cancel)
 }
 
-/// Like [`run_bash`] but via `execute_streaming`, forwarding capped output
-/// chunks to `tx` as they are produced.
+/// Like [`run_bash`] but streaming the command's output through
+/// `execute_with_outputs`, forwarding capped chunks to `tx` as they are produced.
 fn run_bash_streaming(
     command: &str,
     workspace: &Path,
@@ -131,18 +133,39 @@ fn run_bash_streaming_with_cancel(
     cancel: CancellationToken,
     tx: std::sync::mpsc::Sender<String>,
 ) -> Result<String, String> {
+    run_bash_tracked(command, workspace, timeout_ms, cancel, Some(tx)).result
+}
+
+/// Run `bash` like the agent loop, reporting the workspace files the VFS touched.
+fn run_bash_with_files(command: &str, workspace: &Path) -> ToolOutput {
+    run_bash_tracked(command, workspace, None, CancellationToken::new(), None)
+}
+
+/// Run `bash` through `execute_with_outputs` on a blocking thread, capping
+/// live output to `tx` and keeping the workspace file report.
+fn run_bash_tracked(
+    command: &str,
+    workspace: &Path,
+    timeout_ms: Option<u64>,
+    cancel: CancellationToken,
+    tx: Option<std::sync::mpsc::Sender<String>>,
+) -> ToolOutput {
     let (bash, args) = bash_tool(command, timeout_ms);
     let workspace = workspace.to_path_buf();
     // Same live-output cap as the UI path (`llm::tool_call::call_tool_streaming`).
-    let sink = crabot::tools::capping_sink(move |out| {
-        let _ = tx.send(out);
+    let sink = tx.map(|tx| {
+        crabot::tools::capping_sink(move |out| {
+            let _ = tx.send(out);
+        })
     });
-    test_runtime().block_on(async {
-        await_tool(tokio::task::spawn_blocking(move || {
-            bash.execute_streaming(&args, &workspace, &cancel, &sink)
-        }))
-        .await
-    })
+    test_runtime()
+        .block_on(async {
+            await_tool(tokio::task::spawn_blocking(move || {
+                bash.execute_with_outputs(&args, &workspace, &cancel, sink.as_ref())
+            }))
+            .await
+        })
+        .unwrap_or_else(|e| ToolOutput::new(Err(e)))
 }
 
 /// Spawn `run_bash_streaming` on a thread; returns its handle and the chunk receiver.
@@ -460,6 +483,84 @@ fn bashkit_readonly_zone_rm_fails() {
     // The host file must survive the failed `rm`.
     assert_eq!(fs::read_to_string(&probe_host).unwrap(), "probe");
     let _ = fs::remove_file(&probe_host);
+}
+
+// ── file access report ──────────────────────────────────────
+
+/// Printed files and mutations are reported with workspace-relative paths;
+/// a copy reports only its target.
+#[test]
+fn bashkit_reports_workspace_file_changes() {
+    let tmp = TempDir::new("bash_access").unwrap();
+    tmp.write("read.txt", b"hello\n").unwrap();
+    tmp.write("src.txt", b"source\n").unwrap();
+
+    let ToolOutput { result, files, .. } = run_bash_with_files(
+        "cat read.txt; printf new > written.txt; cp src.txt copied.txt; \
+         mv copied.txt moved.txt; rm moved.txt",
+        &tmp.path,
+    );
+    let text = result.expect("bash");
+    assert!(text.contains("hello"), "unexpected: {text}");
+    assert_eq!(files.read, ["read.txt"], "read report: {files:?}");
+    for expected in ["written.txt", "copied.txt", "moved.txt"] {
+        assert!(
+            files.modified.iter().any(|p| p == expected),
+            "{expected} missing from {files:?}"
+        );
+    }
+    assert!(
+        !files.modified.iter().any(|p| p == "src.txt"),
+        "copy source listed: {files:?}"
+    );
+}
+
+/// Content commands report their files once; copies, scans, dynamic arguments,
+/// globs, missing files, and paths outside the workspace stay out.
+#[test]
+fn bashkit_access_reports_only_printed_files() {
+    let tmp = TempDir::new("bash_access_filter").unwrap();
+    tmp.write("src.txt", b"source\n").unwrap();
+    tmp.write("read.txt", b"hello\n").unwrap();
+    let outside = TempDir::new("bash_access_outside").unwrap();
+    outside.write("secret.txt", b"secret\n").unwrap();
+    let name = outside
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let command = format!(
+        "head -n 1 read.txt; tail read.txt; cat read.txt; less read.txt; \
+         cp src.txt copied.txt; wc -l src.txt; grep source src.txt; \
+         f=src.txt; cat $f; cat missing.txt; cat /tmp/{name}/secret.txt; cat *.txt"
+    );
+    let ToolOutput { result, files, .. } = run_bash_with_files(&command, &tmp.path);
+    let text = result.expect("bash");
+    assert!(text.contains("hello"), "unexpected: {text}");
+    assert_eq!(files.read, ["read.txt"], "read report: {files:?}");
+    assert_eq!(files.modified, ["copied.txt"], "modified report: {files:?}");
+}
+
+/// `.gitignore` no longer filters the report: a file the model `cat`ed is
+/// listed, and writes stay listed.
+#[test]
+fn bashkit_access_keeps_git_ignored_files() {
+    let tmp = TempDir::new("bash_access_ignored").unwrap();
+    tmp.write(".gitignore", b"generated/\n").unwrap();
+    tmp.write("generated/a.rs", b"generated\n").unwrap();
+
+    let ToolOutput { result, files, .. } =
+        run_bash_with_files("cat generated/a.rs; printf x > generated/b.rs", &tmp.path);
+    let text = result.expect("bash");
+    assert!(text.contains("generated"), "unexpected: {text}");
+    assert_eq!(files.read, ["generated/a.rs"], "read report: {files:?}");
+    assert_eq!(
+        files.modified,
+        ["generated/b.rs"],
+        "modified report: {files:?}"
+    );
 }
 
 // ── protected workspace metadata ────────────────────────────

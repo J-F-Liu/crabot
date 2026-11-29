@@ -5,9 +5,10 @@ mod common;
 use std::path::PathBuf;
 
 use common::TempDir;
-use crabot::chat::TurnBody;
+use crabot::chat::{ToolResult, TurnBody};
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, SessionRecord, list_session_paths};
+use crabot::tools::FileAccess;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 
 /// A temp dir guard plus the `workspace/` subdir a session persists into.
@@ -634,8 +635,74 @@ fn system_prompt_records_dedupe_and_stay_out_of_dialogs() {
 }
 
 #[test]
+fn bash_file_access_survives_reload() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    session.push_message(tool_call(
+        "c1",
+        "bash",
+        serde_json::json!({ "command": "cat a.txt; printf x > b.txt" }),
+    ));
+    session.track_tool_result(&ToolResult {
+        name: "bash".into(),
+        call_id: Some("c1".into()),
+        args: serde_json::json!({ "command": "cat a.txt; printf x > b.txt" }),
+        result: Ok("hello".into()),
+        files: FileAccess {
+            read: vec!["a.txt".into()],
+            modified: vec!["b.txt".into()],
+        },
+        timestamp: "12:00:00".into(),
+        streaming: false,
+    });
+    session.push_message(tool_result("c1"));
+    session.save().expect("save");
+
+    let loaded = reload(&session);
+    assert_eq!(loaded.accessed.files, ["a.txt"]);
+    assert_eq!(loaded.modified.files, ["b.txt"]);
+}
+
+/// A file touched by `write` with an absolute path and by `bash` with a
+/// workspace-relative path is one row, not two.
+#[test]
+fn tracked_files_use_one_workspace_key_per_file() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    let absolute = ws.join("src").join("a.rs");
+    let report = |name: &str, args: serde_json::Value, files: FileAccess| ToolResult {
+        name: name.into(),
+        call_id: Some(format!("{name}-1")),
+        args,
+        result: Ok(String::new()),
+        files,
+        timestamp: "12:00:00".into(),
+        streaming: false,
+    };
+
+    session.track_tool_result(&report(
+        "write",
+        serde_json::json!({ "path": absolute.to_string_lossy() }),
+        FileAccess::default(),
+    ));
+    session.track_tool_result(&report(
+        "bash",
+        serde_json::json!({ "command": "cat src/a.rs" }),
+        FileAccess {
+            read: vec!["src/a.rs".into()],
+            modified: vec!["src/a.rs".into()],
+        },
+    ));
+
+    assert_eq!(session.modified.files, ["src/a.rs"]);
+    assert_eq!(session.accessed.files, ["src/a.rs"]);
+}
+
+#[test]
 fn search_finds_dialog_and_turn_headers() {
-    use crabot::chat::{ToolCall, ToolResult, Turn};
+    use crabot::chat::{ToolCall, Turn};
     use crabot::session::SearchHitKind;
     use crabot::user::WorkMode;
 
@@ -653,6 +720,7 @@ fn search_finds_dialog_and_turn_headers() {
         call_id: Some("c1".into()),
         args: serde_json::json!({ "path": "src/main.rs" }),
         result: Ok("modified 3 lines".into()),
+        files: FileAccess::default(),
         timestamp: "15:00:00".into(),
         streaming: false,
     }]));

@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 use serde_json::{Value, json};
 
 use crate::tools::{
-    ChunkForwarder, OutputSink, Tool, WaitError, bash_kit, host_path_lists, required_str,
-    resolve_command, script_encoding, tool_limits, wait_with_timeout,
+    ChunkForwarder, OutputSink, Tool, ToolOutput, WaitError, bash_kit, host_path_lists,
+    required_str, resolve_command, script_encoding, tool_limits, wait_with_timeout,
 };
 
 pub struct BashTool;
@@ -19,7 +19,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Backgrounding with `&`, `nohup`, or `setsid` is refused; processes are killed when the call ends. Use `process` for anything that must outlive it. Use `read`, `write`, `search`, and `find` for file operations, not `cat`, `echo`, `grep`, or `find`. `compgen -b` lists built-ins; `help <cmd>` describes one. `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories; use `search` or `rg` for repository-wide searches."
+        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Backgrounding with `&`, `nohup`, or `setsid` is refused; processes are killed when the call ends. Use `process` for anything that must outlive it. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
     }
 
     fn schema(&self) -> Value {
@@ -50,49 +50,36 @@ impl Tool for BashTool {
         workspace: &Path,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        execute(args, workspace, cancel)
+        self.execute_with_outputs_inner(args, workspace, cancel, None)
+            .result
     }
 
-    fn execute_streaming_inner(
+    fn execute_with_outputs_inner(
         &self,
         args: &Value,
         workspace: &Path,
         cancel: &CancellationToken,
-        sink: &OutputSink,
-    ) -> Result<String, String> {
-        execute_streaming(args, workspace, cancel, sink)
+        sink: Option<&OutputSink>,
+    ) -> ToolOutput {
+        run(args, workspace, cancel, sink.map(Arc::clone))
     }
 }
 
-pub(super) fn execute(
-    args: &Value,
-    workspace: &Path,
-    cancel: &CancellationToken,
-) -> Result<String, String> {
-    run(args, workspace, cancel, None)
-}
-
-/// Like [`execute`] but forwards incremental output chunks to `sink`.
-pub(super) fn execute_streaming(
-    args: &Value,
-    workspace: &Path,
-    cancel: &CancellationToken,
-    sink: &OutputSink,
-) -> Result<String, String> {
-    run(args, workspace, cancel, Some(Arc::clone(sink)))
-}
-
+/// Run `command`, reporting the workspace files it printed and changed.
 fn run(
     args: &Value,
     workspace: &Path,
     cancel: &CancellationToken,
     sink: Option<OutputSink>,
-) -> Result<String, String> {
-    let command = required_str(args, "command")?;
+) -> ToolOutput {
+    let command = match required_str(args, "command") {
+        Ok(command) => command,
+        Err(error) => return ToolOutput::new(Err(error)),
+    };
     // Refuse detaches before running: a backgrounded process would burn the
     // whole timeout and be killed on the way out.
     if let Some(detach) = bash_kit::detach_request(command) {
-        return Err(detach.message());
+        return ToolOutput::new(Err(detach.message()));
     }
     let limits = tool_limits();
     let timeout = Duration::from_millis(
@@ -104,17 +91,17 @@ fn run(
     // scripts it cannot faithfully execute.
     match bash_kit::analyze_script(command, workspace) {
         Ok(plan) => bash_kit::execute(command, workspace, timeout, cancel, plan, sink),
-        Err(bash_kit::ScriptIssue::Refused(message)) => Err(message.into()),
+        Err(bash_kit::ScriptIssue::Refused(message)) => ToolOutput::new(Err(message.into())),
         Err(bash_kit::ScriptIssue::Fallback(analysis)) => {
             tracing::info!("bashkit falling back to host bash: {}", command);
-            execute_real_bash(
+            ToolOutput::new(execute_real_bash(
                 command,
                 workspace,
                 timeout,
                 cancel,
                 script_encoding(command, analysis.as_ref()),
                 sink,
-            )
+            ))
         }
     }
 }

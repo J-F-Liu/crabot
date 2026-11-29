@@ -93,7 +93,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Apply ordered exact string replacements for localized changes instead of rewriting the file. Each `old_text` must occur exactly once in the original. Edits must not overlap or nest; merge changes to the same block or nearby lines. All edits are validated first; ambiguous, duplicate, overlapping, or missing matches fail."
+        "Apply ordered exact string replacements for localized changes instead of rewriting the file. Each `old_text` must occur exactly once in the original. Edits must not overlap or nest; merge changes to the same block or nearby lines. All edits are validated first; ambiguous, duplicate, overlapping, or missing matches fail. Successful edits normalize the entire file to LF (`\n`) line endings."
     }
 
     fn schema(&self) -> Value {
