@@ -1210,7 +1210,7 @@ pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> T
 
 // ── Stream orchestration ──────────────────────────────────────────
 
-/// Apply the selected model to the tab's session and persist it.
+/// Apply the selected model to the tab's session, finalize its identity, and persist it.
 fn prepare_session_tab(
     app: &mut App,
     tab_pos: usize,
@@ -1218,8 +1218,10 @@ fn prepare_session_tab(
     workspace: PathBuf,
 ) {
     let tab = &mut app.conversation.session_tabs[tab_pos];
-    tab.session.model = Some(model_config.clone());
+    // Workspace first: the identity collision check needs the save path.
     tab.session.workspace = workspace;
+    tab.session.finalize_identity();
+    tab.session.model = Some(model_config.clone());
     tab.session.save().ok();
 }
 

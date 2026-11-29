@@ -303,10 +303,6 @@ pub(crate) fn right_pane<'a>(
             lang.tr("Cached tokens:"),
             token_text(token_amount, |t| (t.cache_read + t.cache_write).to_string()),
         ));
-        items.push(token_row(
-            lang.tr("Last output tokens:"),
-            token_text(token_amount, |t| t.output.to_string()),
-        ));
         if let Some(cw) = cw {
             items.push(token_row(
                 lang.tr("Fill ratio:"),

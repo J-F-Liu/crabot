@@ -153,6 +153,9 @@ pub struct Session {
     /// Serialized snapshot of the last-written `Meta` record.
     #[serde(skip)]
     pub saved_meta: Option<String>,
+    /// True until the identity is finalized (see [`Session::finalize_identity`]).
+    #[serde(skip)]
+    fresh: bool,
     /// Number of successful LLM requests in the session.
     pub requests: u32,
     /// Accumulated token usage across all turns.
@@ -533,8 +536,10 @@ impl<'a> DialogBuilder<'a> {
 /// Global session-ID generator state — Unix seconds (UTC epoch).
 static LAST_ID_TIME: Mutex<i64> = Mutex::new(0);
 
-/// Generate a unique session ID.  `now` is shared with `created_at`.
-fn generate_session_id(now: chrono::DateTime<chrono::Local>) -> String {
+/// Generate a unique session ID and the timestamp it encodes.
+fn generate_session_id(
+    now: chrono::DateTime<chrono::Local>,
+) -> (String, chrono::DateTime<chrono::Local>) {
     let mut last = LAST_ID_TIME.lock().unwrap();
     let candidate = now.timestamp();
 
@@ -544,11 +549,14 @@ fn generate_session_id(now: chrono::DateTime<chrono::Local>) -> String {
         *last += 1;
     }
 
-    let dt = chrono::Local
+    let timestamp = chrono::Local
         .timestamp_opt(*last, 0)
         .single()
         .expect("timestamp must be in range");
-    dt.naive_local().format("%Y%m%d-%H%M%S").to_string()
+    (
+        timestamp.naive_local().format("%Y%m%d-%H%M%S").to_string(),
+        timestamp,
+    )
 }
 
 /// Add empty reasoning parts to assistant tool-calls missing them, so
@@ -577,10 +585,9 @@ pub fn first_line_label(text: &str, max: usize) -> String {
 }
 
 impl Session {
-    /// Create a new session.
+    /// Create an empty session with a provisional identity — see [`Self::finalize_identity`].
     pub fn new() -> Self {
-        let now = Local::now();
-        let id = generate_session_id(now);
+        let (id, created_at) = generate_session_id(Local::now());
         Session {
             id,
             parent: String::new(),
@@ -593,6 +600,7 @@ impl Session {
             dialogs: Vec::new(),
             persisted: 0,
             saved_meta: None,
+            fresh: true,
             requests: 0,
             tokens: TokenAmount::default(),
             last_usage: None,
@@ -602,8 +610,35 @@ impl Session {
             accessed: TrackedFiles::default(),
             file_access: HashMap::new(),
             round: 0,
-            created_at: now,
+            created_at,
             updated_at: DateTime::default(),
+        }
+    }
+
+    /// Finalize `id`/`created_at` the first time the session is used, so they
+    /// name the session rather than the tab it was opened with.
+    pub fn finalize_identity(&mut self) {
+        if !self.fresh {
+            return;
+        }
+        self.assign_unused_identity();
+    }
+
+    /// Assign a new id/`created_at` from now and make the identity final.
+    fn assign_identity(&mut self) {
+        let (id, created_at) = generate_session_id(Local::now());
+        self.id = id;
+        self.created_at = created_at;
+        self.fresh = false;
+    }
+
+    /// Assign identities until one names a free session file.
+    fn assign_unused_identity(&mut self) {
+        loop {
+            self.assign_identity();
+            if self.save_path().is_none_or(|path| !path.exists()) {
+                break;
+            }
         }
     }
 
@@ -638,9 +673,7 @@ impl Session {
     /// must rewrite everything on the next save.
     fn fresh_copy(&self) -> Self {
         let mut session = self.clone();
-        let now = Local::now();
-        session.id = generate_session_id(now);
-        session.created_at = now;
+        session.assign_unused_identity();
         session.updated_at = DateTime::default();
         session.cost = 0.0;
         session.persisted = 0;
@@ -1381,6 +1414,7 @@ impl Session {
         session.persisted = session.history.len();
         session.persisted_notices = session.notices.len();
         session.saved_meta = serde_json::to_string(&session.meta_record()).ok();
+        session.fresh = false;
         session.rebuild_dialogs();
         Ok(session)
     }

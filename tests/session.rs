@@ -183,6 +183,70 @@ fn jsonl_round_trip_and_save_semantics() {
 }
 
 #[test]
+fn first_run_finalizes_identity() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    let provisional = session.id.clone();
+    session.created_at = local_time("2020-01-01 00:00:00");
+
+    session.finalize_identity();
+    assert_ne!(session.id, provisional);
+    assert!(session.created_at > local_time("2020-01-01 00:00:00"));
+
+    session.push_message(ChatMessage::user("hello"));
+    session.save().expect("first save");
+    let path = session.save_path().unwrap();
+    assert_eq!(
+        path.file_stem().unwrap().to_str(),
+        Some(session.id.as_str())
+    );
+    assert_eq!(
+        list_session_paths(&session.workspace, None).unwrap(),
+        vec![path]
+    );
+
+    // Later runs keep the finalized identity.
+    let (id, created) = (session.id.clone(), session.created_at);
+    session.finalize_identity();
+    assert_eq!(session.id, id);
+    assert_eq!(session.created_at, created);
+}
+
+#[test]
+fn save_without_run_keeps_the_provisional_identity() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    let id = session.id.clone();
+    session.push_message(ChatMessage::user("draft"));
+    session.save().expect("save");
+    assert_eq!(session.id, id);
+    assert!(session.save_path().unwrap().exists());
+}
+
+#[test]
+fn loaded_session_keeps_its_identity() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    session.finalize_identity();
+    session.push_message(ChatMessage::user("hello"));
+    session.save().expect("save");
+    let path = session.save_path().unwrap();
+
+    let mut loaded = Session::load(&path).expect("reload");
+    let id = loaded.id.clone();
+    loaded.finalize_identity();
+    assert_eq!(loaded.id, id);
+
+    loaded.push_message(ChatMessage::assistant("reply"));
+    loaded.save().expect("append");
+    assert_eq!(loaded.save_path().unwrap(), path);
+    assert_eq!(list_session_paths(&ws, None).unwrap().len(), 1);
+}
+
+#[test]
 fn workspace_switch_writes_full_history() {
     let (_tmp_a, ws_a) = temp_workspace();
     let (_tmp_b, ws_b) = temp_workspace();

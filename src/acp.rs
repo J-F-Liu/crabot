@@ -500,7 +500,10 @@ fn new_session(
     // new tab starts in the client's cwd.
     let options = app.new_tab_options();
     let new_tab_task = conversation::new_session(app, options, String::new());
-    let session_id = app.conversation.viewing().session.id.clone();
+    // The client holds this id now — finalize it before the first prompt.
+    let tab = app.conversation.viewing_mut();
+    tab.session.finalize_identity();
+    let session_id = tab.session.id.clone();
     tracing::info!(session_id, "acp: new session tab");
     let _ = reply.send(Ok(session_id));
     Some(match adopt_task {
