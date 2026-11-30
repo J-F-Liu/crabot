@@ -80,20 +80,42 @@ impl McpList {
         crate::setup::config_dir().join("mcp.ron")
     }
 
-    /// Load from disk; an unparsable file is moved aside and recovered from its
-    /// `.bak` when possible.
+    /// Load from disk; a missing or unparsable file is replaced by the bundled
+    /// defaults after an unparsable one is moved aside (and its `.bak` tried).
     pub fn load() -> Self {
-        crate::atomic::load_ron(&Self::path()).unwrap_or_default()
+        Self::load_from(&Self::path())
+    }
+
+    /// Load `path`, restoring or seeding the file when it disappeared.
+    fn load_from(path: &Path) -> Self {
+        if let Some(list) = crate::atomic::load_ron(path) {
+            // A recovered `.bak` leaves the primary file missing.
+            if !path.is_file()
+                && let Err(e) = crate::atomic::save_ron(path, &list, mcp_pretty_config())
+            {
+                tracing::warn!(path = %path.display(), "failed to restore mcp.ron: {e}");
+            }
+            return list;
+        }
+        let defaults = crate::setup::default_mcp();
+        if let Err(e) = crate::atomic::write_atomic(path, defaults.as_bytes()) {
+            tracing::warn!(path = %path.display(), "failed to seed default mcp.ron: {e}");
+        }
+        ron::from_str(defaults).unwrap_or_default()
     }
 
     /// Save the server list to disk as RON text.
     pub fn save(&self) {
-        let config = ron::ser::PrettyConfig::default().escape_strings(false);
         let path = Self::path();
-        if let Err(e) = crate::atomic::save_ron(&path, self, config) {
+        if let Err(e) = crate::atomic::save_ron(&path, self, mcp_pretty_config()) {
             tracing::error!(path = %path.display(), "failed to save mcp.ron: {e}");
         }
     }
+}
+
+/// RON formatting for `mcp.ron`, keeping URLs and commands unescaped.
+fn mcp_pretty_config() -> ron::ser::PrettyConfig {
+    ron::ser::PrettyConfig::default().escape_strings(false)
 }
 
 // ── McpTool: wraps a remote MCP tool as a local `Tool` ───────────────
@@ -538,5 +560,40 @@ pub async fn discover_mcp_server(server: McpServer, epoch: u64) -> (String, Disc
             tracing::warn!("MCP '{name}' tools/list timed out after {secs}s");
             (name, Err(F::Timeout))
         }
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &McpList) -> Vec<&str> {
+        list.servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn load_reseeds_default_servers_after_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.ron");
+        std::fs::write(&path, "(servers: [(name: \"legacy\")])").unwrap();
+
+        let list = McpList::load_from(&path);
+
+        let defaults: McpList = ron::from_str(crate::setup::default_mcp()).unwrap();
+        assert!(!defaults.servers.is_empty());
+        assert_eq!(names(&list), names(&defaults));
+        let seeded: McpList = ron::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(names(&seeded), names(&defaults));
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| { entry.file_name().to_string_lossy().contains("mcp.invalid-") })
+        );
     }
 }

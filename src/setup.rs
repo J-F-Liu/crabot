@@ -23,6 +23,22 @@ pub fn default_models() -> &'static str {
         .unwrap_or("")
 }
 
+/// Embedded default custom-tools configuration.
+pub fn default_tools() -> &'static str {
+    ASSETS
+        .get_file("tools.ron")
+        .and_then(|f| f.contents_utf8())
+        .unwrap_or("")
+}
+
+/// Embedded default MCP-server configuration.
+pub fn default_mcp() -> &'static str {
+    ASSETS
+        .get_file("mcp.ron")
+        .and_then(|f| f.contents_utf8())
+        .unwrap_or("")
+}
+
 /// The crabot config directory (`~/.crabot`), falling back to a cwd-relative
 /// `.crabot` when no home directory is available.
 pub fn config_dir() -> PathBuf {

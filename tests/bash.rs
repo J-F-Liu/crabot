@@ -374,7 +374,7 @@ fn bashkit_heredoc_and_substitution() {
 fn bashkit_pipe_and_stderr_redirect() {
     // git's usage output goes to stderr; 2>&1 merges it into the pipe.
     let full = run_bash(
-        "git status --definitely-not-a-flag 2>&1",
+        "LC_ALL=C git status --definitely-not-a-flag 2>&1",
         &crabot_workspace(),
         None,
     )
@@ -389,7 +389,7 @@ fn bashkit_pipe_and_stderr_redirect() {
     let mut expected: Vec<&str> = body.lines().rev().take(2).collect();
     expected.reverse();
     let tail = run_bash(
-        "git status --definitely-not-a-flag 2>&1 | tail -2",
+        "LC_ALL=C git status --definitely-not-a-flag 2>&1 | tail -2",
         &crabot_workspace(),
         None,
     )
@@ -1036,7 +1036,7 @@ fn bashkit_tmp_written_file_readable_by_read_tool() {
 #[test]
 fn bashkit_cd_tmp_does_not_fall_back_to_workspace() {
     let result = run_bash(
-        "cd /tmp && git rev-parse --show-toplevel",
+        "cd /tmp && LC_ALL=C git rev-parse --show-toplevel",
         &crabot_workspace(),
         None,
     )
@@ -1376,7 +1376,7 @@ fn bashkit_cd_then_cargo_check() {
 #[test]
 fn bashkit_cd_root_does_not_fall_back_to_workspace() {
     let result = run_bash(
-        "cd / && git rev-parse --show-toplevel",
+        "cd / && LC_ALL=C git rev-parse --show-toplevel",
         &crabot_workspace(),
         None,
     )
@@ -1447,7 +1447,7 @@ fn fallback_bash_stays_utf8_when_powershell_is_mentioned() {
 #[test]
 fn bashkit_exit_code_reporting() {
     let tmp = TempDir::new("bash_exit").unwrap();
-    let result = run_bash("git status", &tmp.path, None).unwrap();
+    let result = run_bash("LC_ALL=C git status", &tmp.path, None).unwrap();
     assert!(result.contains("fatal:"), "unexpected: {result}");
     assert!(result.contains("Exit code: 128"), "unexpected: {result}");
 }
@@ -1498,7 +1498,7 @@ fn bashkit_converts_tmp_vfs_path_args() {
         return;
     }
     let ws = crabot_workspace();
-    let result = run_bash("git -C /tmp rev-parse --show-toplevel", &ws, None).unwrap();
+    let result = run_bash("LC_ALL=C git -C /tmp rev-parse --show-toplevel", &ws, None).unwrap();
     assert!(!result.contains("cannot change"), "unexpected: {result}");
     assert!(
         result.contains("not a git repository"),

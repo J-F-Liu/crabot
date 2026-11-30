@@ -953,17 +953,34 @@ impl ToolList {
         crate::setup::config_dir().join("tools.ron")
     }
 
-    /// Load from disk; an unparsable file is moved aside and recovered from its
-    /// `.bak` when possible.
+    /// Load from disk; a missing or unparsable file is replaced by the bundled
+    /// defaults after an unparsable one is moved aside (and its `.bak` tried).
     pub fn load() -> Self {
-        crate::atomic::load_ron(&Self::path()).unwrap_or_default()
+        Self::load_from(&Self::path())
+    }
+
+    /// Load `path`, restoring or seeding the file when it disappeared.
+    fn load_from(path: &Path) -> Self {
+        if let Some(list) = crate::atomic::load_ron(path) {
+            // A recovered `.bak` leaves the primary file missing.
+            if !path.is_file()
+                && let Err(e) = crate::atomic::save_ron(path, &list, tools_pretty_config())
+            {
+                tracing::warn!(path = %path.display(), "failed to restore tools.ron: {e}");
+            }
+            return list;
+        }
+        let defaults = crate::setup::default_tools();
+        if let Err(e) = crate::atomic::write_atomic(path, defaults.as_bytes()) {
+            tracing::warn!(path = %path.display(), "failed to seed default tools.ron: {e}");
+        }
+        ron::from_str(defaults).unwrap_or_default()
     }
 
     /// Save custom tools to disk as RON text.
     pub fn save(&self) {
-        let config = ron::ser::PrettyConfig::default().new_line("\n");
         let path = Self::path();
-        if let Err(e) = crate::atomic::save_ron(&path, self, config) {
+        if let Err(e) = crate::atomic::save_ron(&path, self, tools_pretty_config()) {
             tracing::error!(path = %path.display(), "failed to save tools.ron: {e}");
         }
     }
@@ -972,6 +989,11 @@ impl ToolList {
     pub fn names(&self) -> Vec<String> {
         self.custom_tools.iter().map(|ct| ct.name.clone()).collect()
     }
+}
+
+/// RON formatting for `tools.ron` with stable LF line endings.
+fn tools_pretty_config() -> ron::ser::PrettyConfig {
+    ron::ser::PrettyConfig::default().new_line("\n")
 }
 
 // ── Tests ──────────────────────────────────────────────────────────

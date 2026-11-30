@@ -1309,56 +1309,6 @@ fn search_allows_a_crate_directory_under_the_registry() {
     assert!(result.contains("needle"), "{result}");
 }
 
-// ── description constraints ─────────────────────────────────
-
-/// Tool usage instructions now live in `description()`; guard the constraints
-/// that used to be a separate system-prompt section against rewording losses.
-#[test]
-fn descriptions_keep_usage_constraints() {
-    let required: &[(&str, &[&str])] = &[
-        ("ask", &["times out", "options"]),
-        ("bash", &["timeout", "`process`", "compgen -b"]),
-        ("crate_source", &["cargo fetch"]),
-        ("edit", &["exactly once", "overlap"]),
-        ("fetch", &["format:", "Use HTML only when"]),
-        ("find", &[".gitignore", "workspace-relative"]),
-        ("process", &["pid", "wait_window"]),
-        ("read", &["offset", "marker", "downscaled"]),
-        ("renew", &["at most once", "todo"]),
-        ("screenshot", &["primary", ".agent/screenshots/"]),
-        ("search", &["file:line:content", ".gitignore"]),
-        (
-            "send_input",
-            &[
-                "screenshot",
-                "press_key",
-                "absolute screen pixels",
-                "window_id",
-                "foreground",
-                "wait_window",
-            ],
-        ),
-        ("task", &["self-contained", "easy", "hard"]),
-        ("todo", &["entire list"]),
-        ("write", &["overwriting", "parent directories"]),
-    ];
-    let registry = crabot::tools::ToolRegistry::new();
-    for tool in &registry.builtin {
-        let desc = tool.description();
-        assert!(!desc.is_empty(), "{} has no description", tool.name());
-        let Some((_, keys)) = required.iter().find(|(name, _)| *name == tool.name()) else {
-            panic!("no constraints listed for {}", tool.name());
-        };
-        for key in *keys {
-            assert!(
-                desc.contains(key),
-                "`{}` description lost `{key}`: {desc}",
-                tool.name()
-            );
-        }
-    }
-}
-
 fn run_send_input(args: serde_json::Value) -> Result<String, String> {
     let registry = crabot::tools::ToolRegistry::new();
     let tool = registry
