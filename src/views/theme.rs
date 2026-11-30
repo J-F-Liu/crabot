@@ -346,11 +346,32 @@ fn palette_seed(colors: &ModeColors) -> iced::theme::palette::Seed {
     }
 }
 
-/// The application theme for the active mode and color style.
-pub(crate) fn theme_for_current() -> Theme {
+/// Active widget theme; the name carries the dark style so iced's name-keyed
+/// caches (Markdown spans) refresh with the palette.
+fn theme_for_current() -> Theme {
     let dark = is_dark();
-    let name = if dark { "Crabot Dark" } else { "Crabot Light" };
+    let name = if dark {
+        format!("Crabot Dark {:?}", color_style())
+    } else {
+        "Crabot Light".to_owned()
+    };
     Theme::custom(name, palette_seed(colors_for(dark)))
+}
+
+/// Markdown span-only theme: clears the inline-code fill without cloning spans.
+fn markdown_theme(theme: &Theme) -> Theme {
+    let mut palette = *theme.palette();
+    // Keep `weaker.text`; only the chip fill is cleared.
+    palette.background.weaker.color = Color::TRANSPARENT;
+    // The name is iced's span-cache key and inherits the style from `theme`.
+    Theme::custom_with_fn(format!("{theme} markdown"), theme.seed(), move |_| palette)
+}
+
+/// The active widget theme and its Markdown span-only derivative.
+pub(crate) fn current_themes() -> (Theme, Theme) {
+    let theme = theme_for_current();
+    let markdown = markdown_theme(&theme);
+    (theme, markdown)
 }
 
 fn thin_scrollbar() -> Scrollbar {

@@ -70,8 +70,10 @@ pub(crate) struct LayoutState {
     pub(crate) right_divider: DividerState,
     /// Last visible width, restored when the right pane is shown again.
     pub(crate) right_pane_restore_width: f32,
-    /// Active color theme; the matching dark flag lives in `views::theme`.
+    /// Active widget theme; the matching dark flag lives in `views::theme`.
     pub(crate) theme: Theme,
+    /// Span-only derivative of `theme`; hides inline-code fills without cloning spans.
+    pub(crate) markdown_theme: Theme,
     pub(crate) shift_held: bool,
     pub(crate) ctrl_held: bool,
     pub(crate) scroll_viewport_height: f32,
@@ -867,6 +869,7 @@ impl App {
 
         let models_count = models.models.len();
         let right_pane_restore_width = saved.right_pane_width.max(theme::MIN_W);
+        let (app_theme, markdown_theme) = theme::current_themes();
         let mut app = Self {
             main_window,
             notice: notice::NoticeState::default(),
@@ -878,7 +881,8 @@ impl App {
                 left_divider: DividerState::default(),
                 right_divider: DividerState::default(),
                 right_pane_restore_width,
-                theme: theme::theme_for_current(),
+                theme: app_theme,
+                markdown_theme,
                 shift_held: false,
                 ctrl_held: false,
                 scroll_viewport_height: 0.0,
@@ -1075,16 +1079,21 @@ impl App {
         }
     }
 
-    /// Switch the live theme; the persisted appearance preference is unchanged.
+    /// Switch live dark mode; the persisted appearance preference is unchanged.
     pub(crate) fn set_dark(&mut self, dark: bool) {
         theme::set_dark_mode(dark);
-        self.layout.theme = theme::theme_for_current();
+        self.refresh_theme();
     }
 
     /// Switch the color style and rebuild the active theme.
     pub(crate) fn set_color_style(&mut self, style: crabot::settings::ColorStyle) {
         theme::set_color_style(style);
-        self.layout.theme = theme::theme_for_current();
+        self.refresh_theme();
+    }
+
+    /// Rebuild the widget and Markdown span themes.
+    fn refresh_theme(&mut self) {
+        (self.layout.theme, self.layout.markdown_theme) = theme::current_themes();
     }
 
     /// Apply a persisted appearance preference (`System` asks the OS now).
@@ -1337,7 +1346,7 @@ impl App {
         let center = selection_scope(
             center_pane(
                 &self.conversation,
-                &self.layout.theme,
+                &self.layout.markdown_theme,
                 self.settings.font_scale,
                 self.settings.language,
                 model,

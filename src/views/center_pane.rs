@@ -363,7 +363,7 @@ fn turn_count_badge(
 struct TurnView<'a> {
     expanded_turns: &'a HashSet<(usize, usize)>,
     attachment_previews: &'a HashMap<String, AttachmentPreview>,
-    theme: &'a Theme,
+    markdown_theme: &'a Theme,
     font_scale: f32,
     /// Active UI language for the fixed labels rendered inside turn blocks.
     lang: Lang,
@@ -630,9 +630,9 @@ fn is_plain_text(md: &markdown::Content) -> bool {
     md.items().len() == 1 && matches!(md.items().first(), Some(markdown::Item::Paragraph(_)))
 }
 
-/// Markdown viewer with palette-styled code blocks and selectable text.
+/// Markdown viewer; `markdown_theme` only styles spans, drawing uses the app theme.
 struct CrabotViewer<'a> {
-    theme: &'a Theme,
+    markdown_theme: &'a Theme,
     lang: Lang,
 }
 
@@ -644,7 +644,7 @@ impl<'a> CrabotViewer<'a> {
         text: &markdown::Text,
         size: impl Into<iced::Pixels>,
     ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        rich_text(text.spans(settings, self.theme(), self.highlighter()))
+        rich_text(text.spans(settings, self.markdown_theme, self.highlighter()))
             .on_link_click(Self::on_link_click)
             .size(size)
             .line_height(settings.line_height)
@@ -655,11 +655,11 @@ impl<'a> CrabotViewer<'a> {
 
 impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for CrabotViewer<'a> {
     fn theme(&self) -> &Theme {
-        self.theme
+        self.markdown_theme
     }
 
     fn highlighter(&self) -> &dyn iced::advanced::text::Highlighter<iced::Code, Theme> {
-        <Theme as markdown::Catalog>::highlighter(self.theme)
+        <Theme as markdown::Catalog>::highlighter(self.markdown_theme)
     }
 
     fn on_link_click(url: markdown::Uri) -> CenterPaneEvent {
@@ -676,7 +676,7 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
         let block = container(
             scrollable(
                 column(lines.iter().map(|line| {
-                    rich_text(line.spans(settings, self.theme(), self.highlighter()))
+                    rich_text(line.spans(settings, self.markdown_theme, self.highlighter()))
                         .on_link_click(Self::on_link_click)
                         .font(settings.code_block_font)
                         .size(settings.code_block_size)
@@ -774,7 +774,7 @@ fn markdown_element<'a>(
         md.items(),
         settings,
         &CrabotViewer {
-            theme: ctx.theme,
+            markdown_theme: ctx.markdown_theme,
             lang: ctx.lang,
         },
     )
@@ -981,7 +981,7 @@ fn attachment_preview_body<'a>(
 
 pub(crate) fn center_pane<'a>(
     conversation: &'a ConversationState,
-    theme: &'a Theme,
+    markdown_theme: &'a Theme,
     font_scale: f32,
     lang: Lang,
     model: Option<&'a ModelConfig>,
@@ -1025,7 +1025,7 @@ pub(crate) fn center_pane<'a>(
     let turn_ctx = TurnView {
         expanded_turns,
         attachment_previews: &tab.attachment_previews,
-        theme,
+        markdown_theme,
         font_scale,
         lang,
         search_query,
