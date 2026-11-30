@@ -543,6 +543,73 @@ fn bashkit_access_reports_only_printed_files() {
     assert_eq!(files.modified, ["copied.txt"], "modified report: {files:?}");
 }
 
+/// `sed` reports a printed file once; its script, `-i` targets, and dynamic arguments stay out.
+#[test]
+fn bashkit_access_reports_sed_printed_files() {
+    let tmp = TempDir::new("bash_access_sed").unwrap();
+    tmp.write("read.txt", b"hello\n").unwrap();
+    tmp.write("edited.txt", b"hello\n").unwrap();
+    tmp.write("dynamic.txt", b"hello\n").unwrap();
+
+    let command = "sed -n '1p' read.txt; sed --expression='1p' read.txt; \
+                   sed -i 's/hello/bye/' edited.txt; \
+                   f=dynamic.txt; sed -n '1p' \"$f\"";
+    let ToolOutput { result, files, .. } = run_bash_with_files(command, &tmp.path);
+
+    let text = result.expect("bash");
+    assert!(text.contains("hello"), "unexpected: {text}");
+    assert_eq!(files.read, ["read.txt"], "read report: {files:?}");
+    assert!(
+        files.modified.iter().any(|p| p == "edited.txt"),
+        "in-place target missing: {files:?}"
+    );
+}
+
+/// Every literal `sed` form that prints a file reports it; an unknown option stays untracked.
+#[test]
+fn bashkit_access_reports_sed_option_forms() {
+    let tmp = TempDir::new("bash_access_sed_options").unwrap();
+    tmp.write("script.sed", b"s/hello/bye/\n").unwrap();
+    for name in [
+        "plain.txt",
+        "expr.txt",
+        "attached.txt",
+        "script.txt",
+        "dashdash.txt",
+        "length.txt",
+        "long-length.txt",
+        "null.txt",
+        "unknown.txt",
+    ] {
+        tmp.write(name, b"hello\n").unwrap();
+    }
+
+    let command = "sed -n '1p' plain.txt; sed -e '1p' expr.txt; \
+                   sed -ne1p attached.txt; sed -f script.sed script.txt; \
+                   sed -n -- '1p' dashdash.txt; sed -l 80 -n '1p' length.txt; \
+                   sed --line-length=80 -n '1p' long-length.txt; \
+                   sed --zero-terminated -n '1p' null.txt; \
+                   sed --bogus -n '1p' unknown.txt";
+    let ToolOutput { result, files, .. } = run_bash_with_files(command, &tmp.path);
+
+    let text = result.expect("bash");
+    assert!(text.contains("hello"), "unexpected: {text}");
+    assert_eq!(
+        files.read,
+        [
+            "plain.txt",
+            "expr.txt",
+            "attached.txt",
+            "script.txt",
+            "dashdash.txt",
+            "length.txt",
+            "long-length.txt",
+            "null.txt",
+        ],
+        "read report: {files:?}"
+    );
+}
+
 /// `.gitignore` no longer filters the report: a file the model `cat`ed is
 /// listed, and writes stay listed.
 #[test]

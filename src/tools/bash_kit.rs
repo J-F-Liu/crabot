@@ -2556,7 +2556,7 @@ async fn build_vfs(
     Ok((fs, writes))
 }
 
-/// Commands that print the plain text of the files they name.
+/// Commands that print the files they name; `sed` needs its own option walk.
 const PRINT_COMMANDS: &[&str] = &["cat", "head", "tail", "less", "more", "nl", "tac"];
 
 /// Workspace files whose text a script printed, from the literal arguments of
@@ -2570,25 +2570,13 @@ fn printed_files(analysis: &ScriptAnalysis, workspace: &Path, mounts: &[RealMoun
     let mut seen = HashSet::new();
     for command in &analysis.commands {
         // A function body may never run, so its arguments prove nothing.
-        if command.context == CommandPlacement::FunctionBody
-            || !command
-                .name
-                .as_deref()
-                .is_some_and(|n| PRINT_COMMANDS.contains(&n))
-        {
+        if command.context == CommandPlacement::FunctionBody {
             continue;
         }
-        let mut options = true;
-        for arg in command.args.iter().flatten() {
-            if options {
-                if arg == "--" {
-                    options = false;
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    continue;
-                }
-            }
+        let Some(operands) = file_operands(command) else {
+            continue;
+        };
+        for arg in operands {
             let Some(path) = arg_file(arg, workspace, mounts, &root) else {
                 continue;
             };
@@ -2598,6 +2586,91 @@ fn printed_files(analysis: &ScriptAnalysis, workspace: &Path, mounts: &[RealMoun
         }
     }
     files
+}
+
+/// File operands of a tracked printing command, or `None` when untracked.
+fn file_operands(command: &AnalyzedCommand) -> Option<Vec<&str>> {
+    match command.name.as_deref()? {
+        "sed" => sed_file_operands(&command.args),
+        name if PRINT_COMMANDS.contains(&name) => Some(plain_file_operands(&command.args)),
+        _ => None,
+    }
+}
+
+/// File operands of a command with plain `-x`/`--` option handling.
+fn plain_file_operands(args: &[Option<String>]) -> Vec<&str> {
+    let mut operands = Vec::new();
+    let mut options = true;
+    for arg in args.iter().flatten() {
+        if options {
+            if arg == "--" {
+                options = false;
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+        }
+        operands.push(arg.as_str());
+    }
+    operands
+}
+
+/// `sed` file operands, mirroring bashkit's grammar; `None` for a dynamic argv,
+/// `-i`, or an unknown option. Without `-e`/`-f` the first operand is the script.
+fn sed_file_operands(args: &[Option<String>]) -> Option<Vec<&str>> {
+    let mut operands = Vec::new();
+    let mut script_option = false;
+    let mut end_options = false;
+    let mut args = args.iter().map(|arg| arg.as_deref());
+    while let Some(arg) = args.next() {
+        let arg = arg?;
+        if arg == "-" {
+            continue; // stdin, never a workspace file
+        }
+        if end_options || !arg.starts_with('-') {
+            operands.push(arg);
+        } else if arg == "--" {
+            end_options = true;
+        } else if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            match name {
+                // The edit is tracked as a write; nothing is printed.
+                "in-place" => return None,
+                "expression" | "file" | "line-length" => {
+                    script_option |= name != "line-length";
+                    if !attached {
+                        args.next()?;
+                    }
+                }
+                "quiet" | "silent" | "regexp-extended" | "separate" | "null-data"
+                | "zero-terminated" | "unbuffered" | "debug" | "posix" | "sandbox"
+                | "follow-symlinks" => {}
+                _ => return None,
+            }
+        } else {
+            let mut flags = arg[1..].chars();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'i' => return None,
+                    'e' | 'f' | 'l' => {
+                        script_option |= flag != 'l';
+                        // An attached value (`-e1p`) leaves the next word alone.
+                        if flags.next().is_none() {
+                            args.next()?;
+                        }
+                        break;
+                    }
+                    'n' | 'E' | 'r' | 's' | 'z' | 'u' => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    let skip = usize::from(!script_option);
+    Some(operands.into_iter().skip(skip).collect())
 }
 
 /// Workspace-relative path of a literal argument that resolves to a file under `root`.
