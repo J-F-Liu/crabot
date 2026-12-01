@@ -9,7 +9,9 @@ use crabot::chat::{ToolResult, TurnBody};
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, SessionRecord, list_session_paths};
 use crabot::tools::FileAccess;
-use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
+use genai::chat::{
+    ChatMessage, ChatRole, ContentPart, MessageContent, Tool as GenaiTool, ToolCall, ToolResponse,
+};
 
 /// A temp dir guard plus the `workspace/` subdir a session persists into.
 fn temp_workspace() -> (TempDir, PathBuf) {
@@ -696,6 +698,126 @@ fn system_prompt_records_dedupe_and_stay_out_of_dialogs() {
     assert_eq!(loaded.dialogs[0].turns.len(), 1);
     assert_eq!(loaded.dialogs[0].turns[0].role, ChatRole::User);
     assert!(!loaded.record_system_prompt("preamble v2"));
+}
+
+/// One tool declaration for the `tools` record tests.
+fn tool_decl(name: &str, description: &str) -> GenaiTool {
+    GenaiTool::new(name)
+        .with_description(description)
+        .with_schema(serde_json::json!({ "type": "object", "properties": {} }))
+}
+
+/// Parsed `tools` records written for a session.
+fn tools_records(session: &Session) -> Vec<serde_json::Value> {
+    let path = session.save_path().expect("save path");
+    std::fs::read_to_string(path)
+        .expect("read session")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["type"] == "tools")
+        .collect()
+}
+
+#[test]
+fn tool_declarations_record_once_per_change() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    let read = [tool_decl("read", "Read a file")];
+    assert!(session.tool_names().is_none());
+    assert_eq!(session.tools_revision(), None);
+
+    // A pending record keeps reporting until it reaches the file, then dedupes.
+    assert!(session.record_tools(&read));
+    assert!(session.tool_names().unwrap().contains("read"));
+    assert_eq!(session.tools_revision(), Some(1));
+    assert!(session.record_tools(&read));
+    session.save().expect("save");
+    assert!(!session.record_tools(&read));
+    session.save().expect("save");
+
+    let records = tools_records(&session);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["tools"][0]["name"].as_str(), Some("read"));
+    assert_eq!(
+        records[0]["tools"][0]["description"].as_str(),
+        Some("Read a file")
+    );
+    assert!(records[0]["timestamp"].is_string());
+
+    // A changed declaration appends one new record.
+    let changed = [
+        tool_decl("read", "Read a file with pagination"),
+        tool_decl("edit", "Edit a file"),
+    ];
+    assert!(session.record_tools(&changed));
+    session.save().expect("save");
+    let records = tools_records(&session);
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[1]["tools"][0]["description"].as_str(),
+        Some("Read a file with pagination")
+    );
+    assert!(session.tool_names().unwrap().contains("edit"));
+    assert_eq!(session.tools_revision(), Some(2));
+    assert!(!session.record_tools(&changed));
+    assert_eq!(session.tools_revision(), Some(2));
+}
+
+#[test]
+fn tool_declarations_dedupe_across_reloads_and_forks() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    let read = [tool_decl("read", "Read a file")];
+    assert!(session.record_tools(&read));
+    session.save().expect("save");
+
+    let mut loaded = reload(&session);
+    assert_eq!(loaded.history_len(), 0);
+    assert!(loaded.dialogs.is_empty());
+    assert!(loaded.tool_names().unwrap().contains("read"));
+    assert_eq!(loaded.tools_revision(), Some(1));
+    assert!(!loaded.record_tools(&read));
+
+    // Emptied tools are recorded, then deduped.
+    assert!(loaded.record_tools(&[]));
+    assert!(loaded.tool_names().unwrap().is_empty());
+    assert_eq!(loaded.tools_revision(), Some(2));
+    loaded.save().expect("save");
+    let records = tools_records(&loaded);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["tools"], serde_json::json!([]));
+    assert!(!loaded.record_tools(&[]));
+
+    // A fork is a new file and gets the latest record.
+    let forked = loaded.fork();
+    assert!(forked.tool_names().unwrap().is_empty());
+    assert_eq!(forked.tools_revision(), Some(2));
+    let fork_records = tools_records(&forked);
+    assert_eq!(fork_records.len(), 1);
+    assert_eq!(fork_records[0]["tools"], serde_json::json!([]));
+}
+
+#[test]
+fn tool_record_survives_dialog_rewrite() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    session.push_message(ChatMessage::user("first"));
+    session.push_message(ChatMessage::assistant("one"));
+    session.rebuild_dialogs();
+    let read = [tool_decl("read", "Read a file")];
+    assert!(session.record_tools(&read));
+    session.save().expect("save");
+
+    assert!(session.delete_dialog(0));
+    let records = tools_records(&session);
+    assert_eq!(records.len(), 1, "rewrite keeps the latest record once");
+
+    let mut loaded = reload(&session);
+    assert!(loaded.tool_names().unwrap().contains("read"));
+    assert!(!loaded.record_tools(&read));
 }
 
 #[test]

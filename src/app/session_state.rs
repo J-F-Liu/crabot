@@ -309,6 +309,8 @@ pub(crate) enum SessionEvent {
     UserPrompt(String),
     /// A complete genai message — recorded in history and persisted immediately.
     MessageReady(ChatMessage),
+    /// Tool declarations sent with the request — audit-only, written when they change.
+    Tools(Vec<genai::chat::Tool>),
     TokenUsage(Option<genai::chat::Usage>),
     /// Auto-retry countdown after a transient failure (429/5xx/connection).
     RetryCountdown(RetryInfo),
@@ -350,6 +352,7 @@ pub(crate) fn update(
     let SessionTab {
         session_state,
         session,
+        pane,
         dialog_title,
         search,
         expanded_dialogs,
@@ -488,6 +491,15 @@ pub(crate) fn update(
             } else {
                 Task::none()
             };
+        }
+        SessionEvent::Tools(tools) => {
+            // Audit-only, deduped by the session.
+            if session.record_tools(&tools) {
+                let _ = session.save();
+            }
+            // Mark this selection as sent; later edits stay local.
+            pane.tools_revision = session.tools_revision();
+            return Task::none();
         }
         SessionEvent::MessageReady(msg) => {
             if msg.role == ChatRole::System {

@@ -66,7 +66,8 @@ fn per_model_stats(path: &Path) -> Result<BTreeMap<String, PerModelStats>, Strin
             }
             SessionRecord::Message { .. }
             | SessionRecord::Notice { .. }
-            | SessionRecord::FileAccess { .. } => {}
+            | SessionRecord::FileAccess { .. }
+            | SessionRecord::Tools { .. } => {}
         }
     }
     Ok(out)

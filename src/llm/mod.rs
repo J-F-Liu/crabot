@@ -74,6 +74,18 @@ const TRUNCATED_NOTICE: &str = concat!(
     "Increase the model's max tokens or continue the conversation."
 );
 
+/// Emit an audit event; a refusal cancels the stream so the tab returns to Idle.
+async fn record_event(
+    event: SessionEvent,
+    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+) -> bool {
+    if on_event(event).await {
+        return true;
+    }
+    on_event(SessionEvent::Cancelled).await;
+    false
+}
+
 /// Push a message into the request and record it in history.
 async fn record_msg(
     chat_req: &mut ChatRequest,
@@ -81,12 +93,7 @@ async fn record_msg(
     on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
 ) -> bool {
     chat_req.messages.push(user_msg.clone());
-    if !on_event(SessionEvent::MessageReady(user_msg)).await {
-        // Stopped mid-record — end the stream so the tab returns to Idle.
-        on_event(SessionEvent::Cancelled).await;
-        return false;
-    }
-    true
+    record_event(SessionEvent::MessageReady(user_msg), on_event).await
 }
 
 /// Inject a user prompt stashed during streaming.
@@ -102,8 +109,7 @@ async fn inject_user_prompt(
     if !record_msg(chat_req, user_msg, on_event).await {
         return Some(false);
     }
-    if !on_event(SessionEvent::UserPrompt(prompt.content.clone())).await {
-        on_event(SessionEvent::Cancelled).await;
+    if !record_event(SessionEvent::UserPrompt(prompt.content.clone()), on_event).await {
         return Some(false);
     }
     Some(record_attachments(chat_req, &prompt.attachments, on_event).await)
@@ -171,7 +177,12 @@ pub async fn send_stream(
     // Build chat request from genai history directly.
     // System prompt as a message with 1h cache TTL (rarely changes, large).
     let sys_msg = ChatMessage::system(system_prompt).with_options(CacheControl::Ephemeral1h);
-    let mut chat_req = ChatRequest::default().with_tools(tools::build_tools(&tools, model.strict));
+    let tool_decls = tools::build_tools(&tools, model.strict);
+    // Audit-only: record the declarations before the first request.
+    if !record_event(SessionEvent::Tools(tool_decls.clone()), on_event).await {
+        return;
+    }
+    let mut chat_req = ChatRequest::default().with_tools(tool_decls);
     // Record the prompt (audit-only) and put it on the wire first.
     if !record_msg(&mut chat_req, sys_msg, on_event).await {
         return;
@@ -431,8 +442,7 @@ pub async fn send_stream(
                 args: tc.fn_arguments.clone(),
             })
             .collect();
-        if !on_event(SessionEvent::ToolCalls(calls.clone())).await {
-            on_event(SessionEvent::Cancelled).await;
+        if !record_event(SessionEvent::ToolCalls(calls.clone()), on_event).await {
             return;
         }
 
@@ -444,9 +454,9 @@ pub async fn send_stream(
             &calls,
         )
         .await;
-        if !snapshotted.is_empty() && !on_event(SessionEvent::SnapshotsCaptured(snapshotted)).await
+        if !snapshotted.is_empty()
+            && !record_event(SessionEvent::SnapshotsCaptured(snapshotted), on_event).await
         {
-            on_event(SessionEvent::Cancelled).await;
             return;
         }
 
@@ -499,10 +509,8 @@ pub async fn send_stream(
         // Append tool responses to the request and record them.
         let tool_msg = ChatMessage::from(tool_responses);
         chat_req = chat_req.append_message(tool_msg.clone());
-        if !on_event(SessionEvent::MessageReady(tool_msg)).await {
-            // Cancelled while recording — `MessageReady` already persisted the
-            // results, so history keeps them either way.
-            on_event(SessionEvent::Cancelled).await;
+        // `MessageReady` already persisted the results, so history keeps them either way.
+        if !record_event(SessionEvent::MessageReady(tool_msg), on_event).await {
             return;
         }
 
@@ -518,8 +526,7 @@ pub async fn send_stream(
         if !images.is_empty() {
             let marker = image_marker_message(&images);
             chat_req = chat_req.append_message(marker.clone());
-            if !on_event(SessionEvent::MessageReady(marker)).await {
-                on_event(SessionEvent::Cancelled).await;
+            if !record_event(SessionEvent::MessageReady(marker), on_event).await {
                 return;
             }
         }

@@ -1,7 +1,9 @@
-use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
+use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, Tool as GenaiTool};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -114,6 +116,63 @@ pub enum SessionRecord {
         #[serde(flatten)]
         files: FileAccess,
     },
+    /// Tool declarations sent to the LLM — appended when the set changes.
+    Tools {
+        tools: Vec<GenaiTool>,
+        /// Local time when the declarations were recorded.
+        #[serde(default, with = "local_datetime")]
+        timestamp: DateTime<Local>,
+    },
+}
+
+/// Latest `tools` record, deduped and re-appended on rewrite.
+#[derive(Debug, Clone)]
+struct ToolRecord {
+    /// Digest of the serialized declarations, compared to detect changes.
+    digest: u64,
+    /// Declaration names, used to restore the left-pane tool selection.
+    names: HashSet<String>,
+    /// The complete record line, without the trailing newline.
+    line: String,
+    /// Whether `line` is already in the session file.
+    written: bool,
+    /// Bumped when a changed record replaces this one.
+    revision: u64,
+}
+
+/// Sink hashing serialized declarations instead of buffering them.
+struct DigestWriter(DefaultHasher);
+
+impl DigestWriter {
+    fn new() -> Self {
+        Self(DefaultHasher::new())
+    }
+}
+
+impl Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Hash serialized declarations without allocating their JSON text.
+fn declaration_digest(tools: &[GenaiTool]) -> Result<u64, serde_json::Error> {
+    let mut writer = DigestWriter::new();
+    serde_json::to_writer(&mut writer, tools)?;
+    Ok(writer.0.finish())
+}
+
+/// Names of a declaration list, in no particular order.
+fn declaration_names(tools: &[GenaiTool]) -> HashSet<String> {
+    tools
+        .iter()
+        .map(|tool| tool.name.as_str().to_string())
+        .collect()
 }
 
 /// A UI-only notice turn, anchored to the history length when it appeared.
@@ -153,6 +212,9 @@ pub struct Session {
     /// Serialized snapshot of the last-written `Meta` record.
     #[serde(skip)]
     pub saved_meta: Option<String>,
+    /// Latest tool declarations sent to the LLM; written when they change.
+    #[serde(skip)]
+    tool_record: Option<ToolRecord>,
     /// True until the identity is finalized (see [`Session::finalize_identity`]).
     #[serde(skip)]
     fresh: bool,
@@ -600,6 +662,7 @@ impl Session {
             dialogs: Vec::new(),
             persisted: 0,
             saved_meta: None,
+            tool_record: None,
             fresh: true,
             requests: 0,
             tokens: TokenAmount::default(),
@@ -677,6 +740,9 @@ impl Session {
         session.updated_at = DateTime::default();
         session.cost = 0.0;
         session.persisted = 0;
+        if let Some(record) = &mut session.tool_record {
+            record.written = false;
+        }
         // Notice turns are dialog-only; the copy rebuilds dialogs from history.
         session.notices.clear();
         session.persisted_notices = 0;
@@ -1245,10 +1311,17 @@ impl Session {
         } else {
             self.persisted_notices.min(self.notices.len())
         };
+        let tools_line = self
+            .tool_record
+            .as_ref()
+            .filter(|record| rewrite || is_new || !record.written)
+            .map(|record| record.line.as_str());
+        let write_tools = tools_line.is_some();
         let buf = self.serialize_records(
             start,
             notices_from,
             write_meta.then_some(meta_json.as_str()),
+            tools_line,
             with_tally,
         )?;
 
@@ -1267,6 +1340,9 @@ impl Session {
         self.persisted = self.history.len();
         self.persisted_notices = self.notices.len();
         self.saved_meta = Some(meta_json);
+        if write_tools && let Some(record) = &mut self.tool_record {
+            record.written = true;
+        }
 
         tracing::debug!(
             session = %self.id,
@@ -1299,11 +1375,16 @@ impl Session {
         messages_from: usize,
         notices_from: usize,
         meta: Option<&str>,
+        tools: Option<&str>,
         with_tally: bool,
     ) -> Result<String, String> {
         let mut buf = String::new();
         if let Some(meta) = meta {
             buf.push_str(meta);
+            buf.push('\n');
+        }
+        if let Some(tools) = tools {
+            buf.push_str(tools);
             buf.push('\n');
         }
         Self::push_messages(&mut buf, &self.history, messages_from, &self.file_access)?;
@@ -1394,6 +1475,22 @@ impl Session {
                 Ok(SessionRecord::FileAccess { call_id, files }) => {
                     session.file_access.insert(call_id, files);
                 }
+                Ok(SessionRecord::Tools { tools, .. }) => match declaration_digest(&tools) {
+                    Ok(digest) => {
+                        session.tool_record = Some(ToolRecord {
+                            digest,
+                            names: declaration_names(&tools),
+                            line: line.clone(),
+                            written: true,
+                            revision: 1,
+                        });
+                    }
+                    Err(e) => tracing::warn!(
+                        "Skipping tools record on line {} in {}: {e}",
+                        line_no + 1,
+                        path.display()
+                    ),
+                },
                 Err(e) => tracing::warn!(
                     "Skipping unparseable line {} in {}: {e}",
                     line_no + 1,
@@ -1417,6 +1514,56 @@ impl Session {
         session.fresh = false;
         session.rebuild_dialogs();
         Ok(session)
+    }
+
+    /// Record sent tool declarations; returns whether a `tools` line is due.
+    pub fn record_tools(&mut self, tools: &[GenaiTool]) -> bool {
+        let digest = match declaration_digest(tools) {
+            Ok(digest) => digest,
+            Err(e) => {
+                tracing::warn!(session = %self.id, "failed to serialize tool declarations: {e}");
+                return false;
+            }
+        };
+        // An unchanged unwritten record is retried with its original timestamp.
+        if let Some(record) = &self.tool_record
+            && record.digest == digest
+        {
+            return !record.written;
+        }
+        let record = SessionRecord::Tools {
+            tools: tools.to_vec(),
+            timestamp: Local::now(),
+        };
+        let line = match Self::record_line(&record) {
+            Ok(line) => line,
+            Err(e) => {
+                tracing::warn!(session = %self.id, "failed to record tool declarations: {e}");
+                return false;
+            }
+        };
+        let revision = self
+            .tool_record
+            .as_ref()
+            .map_or(1, |record| record.revision + 1);
+        self.tool_record = Some(ToolRecord {
+            digest,
+            names: declaration_names(tools),
+            line,
+            written: false,
+            revision,
+        });
+        true
+    }
+
+    /// Names from the latest `tools` record, `None` until one is recorded.
+    pub fn tool_names(&self) -> Option<&HashSet<String>> {
+        self.tool_record.as_ref().map(|record| &record.names)
+    }
+
+    /// Revision of the latest `tools` record, bumped whenever it changes.
+    pub fn tools_revision(&self) -> Option<u64> {
+        self.tool_record.as_ref().map(|record| record.revision)
     }
 
     /// Audit record of the system prompt, deduped against the last record.
@@ -1496,11 +1643,15 @@ impl Session {
         )
     }
 
+    /// Serialize one record as a JSON line, without the trailing newline.
+    fn record_line<T: Serialize>(record: &T) -> Result<String, String> {
+        serde_json::to_string(record)
+            .map_err(|e| format!("Failed to serialize session record: {e}"))
+    }
+
     /// Append `record` as one JSON line.
     fn push_record<T: Serialize>(buf: &mut String, record: &T) -> Result<(), String> {
-        let line = serde_json::to_string(record)
-            .map_err(|e| format!("Failed to serialize session record: {e}"))?;
-        buf.push_str(&line);
+        buf.push_str(&Self::record_line(record)?);
         buf.push('\n');
         Ok(())
     }

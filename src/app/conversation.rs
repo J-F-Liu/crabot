@@ -657,7 +657,9 @@ fn load_session(app: &mut App, entry: views::session_list::SessionEntry) -> Task
             return Task::none();
         }
     };
-    let options = session_options(app, app.capture_options(), &session);
+    let mut options = session_options(app, app.capture_options(), &session);
+    // A loaded session restores the tools it last sent.
+    options.seed_tools_from_session(&session);
     // A running tab keeps its stream, so the session opens in a new tab.
     if app.conversation.viewing_is_streaming() {
         return open_session_tab(app, session, options);
@@ -667,7 +669,8 @@ fn load_session(app: &mut App, entry: views::session_list::SessionEntry) -> Task
     // The replaced tab may owe its parent a task result.
     session_state::cancel_pending_task(app, number);
     *app.conversation.viewing_mut() = SessionTab::from_session(number, session, options);
-    views::scroll_to_start().discard()
+    // Refresh the live pane and scroll to the loaded session's start.
+    restore_viewing_tab(app, app.conversation.viewing)
 }
 
 fn navigate_session(app: &mut App, up: bool) -> Task<Message> {
@@ -832,6 +835,7 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
         task_path.push(tab.number);
         tab.task_path = Some(task_path);
         tab.task_call_id = Some(call_id.clone());
+        tab.pane.drop_task_filtered_tools();
         // The tab already carries `spawn.selected_model`; prefer its resolved label.
         if let Some(label) = tab_model_label {
             tab.pane.selected_model = label;
@@ -1162,6 +1166,7 @@ fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) ->
         (view.session.id.clone(), derive(&view.session))
     };
     tracing::debug!(source = %source_id, "session {verb}");
+    // A derived tab keeps the live tool selection, including unsent edits.
     let options = session_options(app, app.new_tab_options(), &session);
     open_session_tab(app, session, options)
 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use iced::Task;
 
+use crabot::session::Session;
 use crabot::tools;
 use crabot::user::WorkMode;
 
@@ -46,11 +47,12 @@ pub(crate) struct PromptOptions {
     pub(crate) enabled_tools: HashSet<String>,
     /// Enabled MCP servers for this tab (connections themselves are shared).
     pub(crate) enabled_mcp_servers: HashSet<String>,
+    /// Latest `tools`-record revision this pane was synced to; unsent edits leave it old.
+    pub(crate) tools_revision: Option<u64>,
 }
 
 impl PromptOptions {
-    /// The workspace this tab runs in: its own pick when that still exists,
-    /// else `fallback`.
+    /// This tab's workspace when it still exists, else `fallback`.
     pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
         if self.workspace.as_os_str().is_empty() || !self.workspace.is_dir() {
             fallback.to_path_buf()
@@ -82,6 +84,27 @@ impl PromptOptions {
             workmode_enabled: prompt.workmode_enabled,
             enabled_tools: tools.enabled_tools.clone(),
             enabled_mcp_servers: tools.enabled_mcp_servers.clone(),
+            tools_revision: None,
+        }
+    }
+
+    /// Take the tool selection from the session's latest `tools` record.
+    pub(crate) fn seed_tools_from_session(&mut self, session: &Session) {
+        if let Some(names) = session.tool_names() {
+            self.enabled_tools.clone_from(names);
+        }
+        self.tools_revision = session.tools_revision();
+    }
+
+    /// Drop tools that task sub-agents must not call.
+    pub(crate) fn drop_task_filtered_tools(&mut self) {
+        self.enabled_tools.remove("renew");
+    }
+
+    /// Follow the session's latest `tools` record unless the pane has unsent edits.
+    pub(crate) fn sync_tools_from_session(&mut self, session: &Session) {
+        if self.tools_revision != session.tools_revision() {
+            self.seed_tools_from_session(session);
         }
     }
 }
@@ -90,12 +113,14 @@ impl App {
     /// Snapshot of the live left-pane options (viewing tab's model/preamble picks).
     pub(crate) fn capture_options(&self) -> PromptOptions {
         let tab = self.conversation.viewing();
-        PromptOptions::from_live(
+        let mut options = PromptOptions::from_live(
             &self.prompt,
             &self.tools,
             tab.pane.selected_model.clone(),
             tab.pane.selected_preamble.clone(),
-        )
+        );
+        options.tools_revision = tab.pane.tools_revision;
+        options
     }
 
     /// Options of the tab at `pos`: live state when it is viewing, else its snapshot.
@@ -130,9 +155,15 @@ impl App {
 
     /// Load the viewing tab's options into the live left-pane state.
     fn apply_prompt_options(&mut self) -> Task<Message> {
-        let options = self.conversation.viewing().pane.clone();
+        let tab = self.conversation.viewing_mut();
+        // Follow the session's latest tools record, keeping unsent edits.
+        tab.pane.sync_tools_from_session(&tab.session);
+        if tab.task_path.is_some() {
+            tab.pane.drop_task_filtered_tools();
+        }
+        let options = tab.pane.clone();
         // The pane workspace falls back to where the session actually ran.
-        let session_ws = self.conversation.viewing().session.workspace.clone();
+        let session_ws = tab.session.workspace.clone();
         let workspace = options.workspace_or(&session_ws);
         // Switch first, then apply the toggles so the scans cannot win.
         let switch = workspace.is_dir() && workspace != self.prompt.workspace.1;
@@ -199,4 +230,83 @@ fn connect_missing_mcp_servers(app: &mut App) -> Task<Message> {
         .into_iter()
         .map(|server| app.tools.start_discovery(server))
         .fold(Task::none(), Task::chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> PromptOptions {
+        PromptOptions {
+            selected_model: String::new(),
+            selected_preamble: String::new(),
+            preamble_enabled: false,
+            skills_enabled: false,
+            selected_skills: Vec::new(),
+            workspace_enabled: false,
+            workspace: PathBuf::new(),
+            agents_md: String::new(),
+            agents_md_enabled: false,
+            date_enabled: false,
+            files_enabled: false,
+            workmode: WorkMode::default_mode(),
+            workmode_enabled: false,
+            enabled_tools: HashSet::from(["bash".to_string()]),
+            enabled_mcp_servers: HashSet::new(),
+            tools_revision: None,
+        }
+    }
+
+    fn tool(name: &str) -> genai::chat::Tool {
+        genai::chat::Tool::new(name)
+    }
+
+    fn names(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn seeds_and_syncs_the_latest_tool_record() {
+        let mut options = options();
+        let mut session = Session::new();
+        session.record_tools(&[tool("read")]);
+
+        options.seed_tools_from_session(&session);
+        assert_eq!(options.enabled_tools, names(&["read"]));
+        assert_eq!(options.tools_revision, Some(1));
+
+        // Unsent edits at the same revision survive a switch.
+        options.enabled_tools.insert("bash".to_string());
+        options.sync_tools_from_session(&session);
+        assert_eq!(options.enabled_tools, names(&["read", "bash"]));
+
+        // A changed record wins over an older pane revision.
+        session.record_tools(&[tool("read"), tool("edit")]);
+        options.sync_tools_from_session(&session);
+        assert_eq!(options.enabled_tools, names(&["read", "edit"]));
+        assert_eq!(options.tools_revision, Some(2));
+    }
+
+    #[test]
+    fn task_tabs_do_not_select_renew() {
+        let mut options = options();
+        options.enabled_tools = names(&["renew", "read"]);
+        options.drop_task_filtered_tools();
+        assert_eq!(options.enabled_tools, names(&["read"]));
+    }
+
+    #[test]
+    fn missing_or_empty_records() {
+        let mut options = options();
+        let session = Session::new();
+        options.seed_tools_from_session(&session);
+        assert!(options.enabled_tools.contains("bash"));
+        assert_eq!(options.tools_revision, None);
+
+        let mut empty = Session::new();
+        empty.record_tools(&[]);
+        options.seed_tools_from_session(&empty);
+        assert!(options.enabled_tools.is_empty());
+        assert_eq!(options.tools_revision, Some(1));
+    }
 }
