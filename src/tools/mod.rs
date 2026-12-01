@@ -29,6 +29,7 @@ mod mount_table;
 mod normalize;
 pub mod notice;
 mod paths;
+mod pointer;
 mod protected_fs;
 mod proxy;
 mod registry;
@@ -131,6 +132,9 @@ pub(crate) use capture::{timeout_message, try_lock_for, wait_with_timeout};
 // ── focus ───────────────────────────────────────────────────────────
 #[cfg(windows)]
 pub use focus::foreground;
+
+// ── pointer ─────────────────────────────────────────────────────────
+pub(crate) use pointer::{move_pointer, pointer_location};
 
 // ── window ──────────────────────────────────────────────────────────
 pub use window::Rect;

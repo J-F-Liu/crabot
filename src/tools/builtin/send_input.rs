@@ -4,8 +4,6 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
-use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -13,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tools::focus::resolve_window;
 use crate::tools::notice;
-use crate::tools::{CANCEL_REASON, Tool};
+use crate::tools::{CANCEL_REASON, Tool, move_pointer, pointer_location};
 
 /// Most actions accepted in one call.
 const MAX_ACTIONS: usize = 200;
@@ -31,6 +29,8 @@ const MAX_SCROLL: u32 = 100;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 /// Pause after moving so hover effects settle before a click or drag press.
 const MOVE_SETTLE: Duration = Duration::from_millis(10);
+/// Settle after raising a window; apps like VS Code drop the click that activates them.
+const RAISE_SETTLE: Duration = Duration::from_millis(150);
 /// Gap between the two clicks of a double-click.
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
 /// Gesture time before the travel-dependent term.
@@ -141,7 +141,7 @@ impl Tool for SendInputTool {
     }
 
     fn description(&self) -> &str {
-        "Run ordered mouse and keyboard actions: click, double_click, right_click, move_to, scroll, drag, type_text, press_key, and wait. Coordinates are absolute screen pixels; take a screenshot first. `screenshot` does not activate windows. Non-empty actions must activate the target with `window_id` (from `screenshot` or `process` `wait_window`); empty `actions` only activates it. `press_key` takes chords like [\"CTRL\", \"O\"]; `type_text` targets the focused control."
+        "Run ordered mouse and keyboard actions: click, double_click, right_click, move_to, scroll, drag, type_text, press_key, and wait. Coordinates are absolute physical screen pixels across every monitor; take a screenshot first. `screenshot` does not activate windows. Non-empty actions must activate the target with `window_id` (from `screenshot` or `process` `wait_window`); empty `actions` only activates it. `press_key` takes chords like [\"CTRL\", \"O\"]; `type_text` targets the focused control."
     }
 
     fn schema(&self) -> Value {
@@ -181,10 +181,13 @@ impl Tool for SendInputTool {
             .transpose()?;
         // Announce the input on screen; the countdown ends right before the first action.
         let rect = focused.as_ref().and_then(|focused| focused.rect);
-        let _notice = notice::show(notice::frames_for(rect, enigo.location().ok()), cancel)?;
+        // Match the physical pixels used by window rectangles.
+        let pointer = pointer_location(&enigo);
+        let _notice = notice::show(notice::frames_for(rect, pointer), cancel)?;
         // Showing the frame must not leave another window holding the focus.
         if let Some(target) = target.as_ref() {
             target.raise(cancel)?;
+            sleep_or_cancel(RAISE_SETTLE, cancel)?;
         }
         perform_actions(&actions, &mut enigo, cancel)?;
 
@@ -423,14 +426,14 @@ impl Action {
             Self::Click { x, y } => click(enigo, *x, *y, Button::Left, cancel),
             Self::DoubleClick { x, y } => double_click(enigo, *x, *y, cancel),
             Self::RightClick { x, y } => click(enigo, *x, *y, Button::Right, cancel),
-            Self::MoveTo { x, y } => move_to(enigo, *x, *y),
+            Self::MoveTo { x, y } => move_pointer(enigo, *x, *y),
             Self::Scroll {
                 x,
                 y,
                 delta_y,
                 delta_x,
             } => {
-                move_to(enigo, *x, *y)?;
+                move_pointer(enigo, *x, *y)?;
                 sleep_or_cancel(MOVE_SETTLE, cancel)?;
                 scroll(enigo, *delta_y, Axis::Vertical)?;
                 scroll(enigo, *delta_x, Axis::Horizontal)
@@ -672,74 +675,6 @@ fn character_key(ch: char) -> Key {
     }
 }
 
-/// Move the pointer to absolute screen coordinates.
-#[cfg(not(windows))]
-fn move_to(enigo: &mut Enigo, x: i32, y: i32) -> Result<(), String> {
-    enigo
-        .move_mouse(x, y, Coordinate::Abs)
-        .map_err(|error| format!("move to ({x}, {y}) failed: {error}"))
-}
-
-/// Move across the virtual desktop; enigo's Windows move only handles the
-/// primary monitor.
-#[cfg(windows)]
-fn move_to(_enigo: &mut Enigo, x: i32, y: i32) -> Result<(), String> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, mouse_event,
-    };
-
-    let (origin_x, origin_y, width, height) = virtual_screen()?;
-    let inside = x >= origin_x && y >= origin_y && x < origin_x + width && y < origin_y + height;
-    if !inside {
-        return Err(format!(
-            "move to ({x}, {y}) failed: outside the virtual screen \
-             ({origin_x}, {origin_y}) {width}x{height}"
-        ));
-    }
-    // SAFETY: mouse_event only injects a validated pointer move.
-    unsafe {
-        mouse_event(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            normalize_axis(x, origin_x, width),
-            normalize_axis(y, origin_y, height),
-            0,
-            0,
-        );
-    }
-    Ok(())
-}
-
-/// The virtual desktop rect in physical screen pixels, covering every monitor.
-#[cfg(windows)]
-fn virtual_screen() -> Result<(i32, i32, i32, i32), String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-    };
-
-    // SAFETY: `GetSystemMetrics` only reads display metrics.
-    let (x, y, width, height) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-    if width <= 1 || height <= 1 {
-        return Err("The display reports no usable virtual screen.".into());
-    }
-    Ok((x, y, width, height))
-}
-
-/// Scale one axis into the 0-65535 absolute space Windows expects.
-#[cfg(windows)]
-fn normalize_axis(value: i32, origin: i32, extent: i32) -> i32 {
-    let span = (i64::from(extent) - 1).max(1);
-    let offset = i64::from(value) - i64::from(origin);
-    ((offset * 65_535 + span / 2) / span) as i32
-}
-
 fn click(
     enigo: &mut Enigo,
     x: i32,
@@ -747,7 +682,7 @@ fn click(
     button: Button,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    move_to(enigo, x, y)?;
+    move_pointer(enigo, x, y)?;
     sleep_or_cancel(MOVE_SETTLE, cancel)?;
     click_button(enigo, button)
 }
@@ -787,7 +722,7 @@ fn drag(
 ) -> Result<(), String> {
     let (from_x, from_y) = from;
     let (to_x, to_y) = to;
-    move_to(enigo, from_x, from_y)?;
+    move_pointer(enigo, from_x, from_y)?;
     sleep_or_cancel(MOVE_SETTLE, cancel)?;
     let button = button.enigo();
     enigo
@@ -826,7 +761,7 @@ fn drag_steps(
         }
         let x = (i64::from(from_x) + dx * step / steps) as i32;
         let y = (i64::from(from_y) + dy * step / steps) as i32;
-        move_to(enigo, x, y)?;
+        move_pointer(enigo, x, y)?;
         if step < steps {
             // Pace from the gesture start so a slow step never stretches the drag.
             let deadline = start + duration * step as u32 / steps as u32;
@@ -1034,8 +969,8 @@ fn action_schema(spec: &ActionSpec) -> Value {
 
 fn field_schema(field: &str) -> Value {
     match field {
-        "x" | "from_x" | "to_x" => integer("Absolute screen x coordinate in pixels."),
-        "y" | "from_y" | "to_y" => integer("Absolute screen y coordinate in pixels."),
+        "x" | "from_x" | "to_x" => integer("Absolute screen x in physical pixels."),
+        "y" | "from_y" | "to_y" => integer("Absolute screen y in physical pixels."),
         "delta_y" => integer("Vertical notches; positive scrolls down."),
         "delta_x" => json!({
             "type": "integer",

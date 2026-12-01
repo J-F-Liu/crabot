@@ -315,7 +315,14 @@ fn logs(
         if e.has_exited() {
             wait_for_drain(&e);
         }
-        return Ok(e.logs.tail(lines));
+        let tail = e.logs.tail(lines);
+        // Forward the tail so the turn expands by default, like `bash`.
+        if !tail.is_empty()
+            && let Some(sink) = &sink
+        {
+            sink(&tail);
+        }
+        return Ok(tail);
     }
     follow_logs(
         &e,
