@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 use serde_json::{Value, json};
 
 use crate::tools::{
-    ChunkForwarder, OutputSink, Tool, ToolOutput, WaitError, bash_kit, host_path_lists,
-    required_str, resolve_command, script_encoding, tool_limits, wait_with_timeout,
+    ChunkForwarder, OutputSink, Tool, ToolOutput, bash_kit, host_path_lists, required_str,
+    resolve_command, script_encoding, tool_limits, wait_with_timeout,
 };
 
 pub struct BashTool;
@@ -19,7 +19,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Backgrounding with `&`, `nohup`, or `setsid` is refused; processes are killed when the call ends. Use `process` for anything that must outlive it. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
+        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Backgrounding with `&`, `nohup`, or `setsid` is refused; a timeout, cancellation, or repeated-stderr abort kills the whole process tree. Use `process` for anything that must outlive the call. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
     }
 
     fn schema(&self) -> Value {
@@ -133,11 +133,10 @@ fn execute_real_bash(
 
     crate::tools::detach_child(&mut cmd);
 
-    let child = cmd
-        .spawn()
+    let child = crate::tools::TrackedChild::spawn(&mut cmd)
         .map_err(|e| format!("Failed to execute command: {e}"))?;
 
-    let mut forwarder = ChunkForwarder::new(sink, encoding);
+    let mut forwarder = ChunkForwarder::new(sink, encoding).watch_stderr_repeats();
     let result = wait_with_timeout(
         child,
         Some(stdout_rx),
@@ -150,9 +149,10 @@ fn execute_real_bash(
         cancel,
         Some(&mut forwarder),
     );
-    // Flush carried/coalesced bytes on every path (success, timeout, cancel).
+    // Flush carried/coalesced bytes on every path (success, timeout, cancel,
+    // repeated-stderr abort).
     forwarder.finish();
-    let output = result.map_err(WaitError::into_message)?;
+    let output = result?;
     // The fallback runs a real (MSYS/Cygwin on Windows) bash, whose signal
     // deaths use the `signal << 8` exit-code encoding.
     Ok(crate::tools::format_command_output(

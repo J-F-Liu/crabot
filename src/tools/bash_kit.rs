@@ -37,6 +37,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +58,7 @@ use bashkit::{
 use encoding_rs::{Encoding, UTF_8};
 
 use super::access::{FileAccess, MAX_TRACKED_FILES, WriteLog};
+use super::job::ProcessJob;
 use super::mount_table;
 use super::protected_fs::{MountRule, ProtectedFs};
 use super::{
@@ -68,6 +70,9 @@ use crate::lock;
 
 /// Per-stream output cap (head-only backstop; crabot's own truncation is the visible limit).
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Grace for a script that trips the guard on its final stderr output.
+const GUARD_FINISH_GRACE: Duration = Duration::from_millis(250);
 
 /// Commands the embedded interpreter answers.
 #[cfg(feature = "python")]
@@ -1051,7 +1056,9 @@ pub(crate) fn execute(
     sink: Option<OutputSink>,
 ) -> ToolOutput {
     // Legacy host output is transcoded to UTF-8, so the script decoder is UTF-8.
-    let forwarder = Arc::new(Mutex::new(ChunkForwarder::new(sink, UTF_8)));
+    let forwarder = Arc::new(Mutex::new(
+        ChunkForwarder::new(sink, UTF_8).watch_stderr_repeats(),
+    ));
 
     // One mount table for the rewrite, the VFS, and the host-command bridge.
     let home_mount = real_home_mount();
@@ -1070,39 +1077,70 @@ pub(crate) fn execute(
         Ok(vfs) => vfs,
         Err(error) => return ToolOutput::new(Err(error)),
     };
-    let mut bash = build_bash(workspace, timeout, &plan, mount_specs, home_mount, vfs);
+    // Every host command joins this job, so an abort takes its whole tree.
+    let job = ProcessJob::create();
+    let mut bash = build_bash(
+        workspace,
+        timeout,
+        &plan,
+        mount_specs,
+        home_mount,
+        vfs,
+        job.clone(),
+    );
 
-    let result = handle
-        .block_on(async {
-            // Flush time-due chunks while output is quiet.
-            let _ticker = FlushTicker(tokio::spawn(flush_ticker(Arc::clone(&forwarder))));
-            let push = |stream: OutStream, forwarder: Arc<Mutex<ChunkForwarder>>| {
-                move |bytes: Vec<u8>| {
-                    let forwarder = Arc::clone(&forwarder);
-                    async move {
-                        lock(&forwarder).push(stream, &bytes);
-                        Ok::<(), bashkit::Error>(())
-                    }
-                }
-            };
-            let execution = bash
-                .execute(&script)
-                .capture(MAX_STREAM_BYTES)
-                .stdout_fn(push(OutStream::Stdout, Arc::clone(&forwarder)))
-                .stderr_fn(push(OutStream::Stderr, Arc::clone(&forwarder)));
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(error_with_partial(&forwarder, CANCEL_REASON)),
-                result = execution => {
-                    result.map_err(|error| script_error(error, &forwarder, timeout))
-                }
-                // Backstop in case an interpreter path misses its own deadline.
-                _ = tokio::time::sleep(timeout + Duration::from_secs(1)) => {
-                    Err(error_with_partial(&forwarder, &timeout_message(timeout)))
+    let result = handle.block_on(async {
+        // Flush time-due chunks while output is quiet.
+        let _ticker = FlushTicker(tokio::spawn(flush_ticker(Arc::clone(&forwarder))));
+        // A default token never fires, so `None` needs no separate branch.
+        let abort = lock(&forwarder).abort_token().unwrap_or_default();
+        let push = |stream: OutStream, forwarder: Arc<Mutex<ChunkForwarder>>| {
+            move |bytes: Vec<u8>| {
+                let forwarder = Arc::clone(&forwarder);
+                async move {
+                    lock(&forwarder).push(stream, &bytes);
+                    Ok::<(), bashkit::Error>(())
                 }
             }
-        })
-        .map(|result| format_exec_result(&result));
+        };
+        let mut execution = bash
+            .execute(&script)
+            .capture(MAX_STREAM_BYTES)
+            .stdout_fn(push(OutStream::Stdout, Arc::clone(&forwarder)))
+            .stderr_fn(push(OutStream::Stderr, Arc::clone(&forwarder)))
+            .into_future();
+        let map_exec = |result: bashkit::Result<ExecResult>| {
+            result.map_err(|error| script_error(error, &forwarder, timeout))
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(error_with_partial(&forwarder, CANCEL_REASON)),
+            result = &mut execution => map_exec(result),
+            _ = abort.cancelled() => {
+                // Let a script that is already finishing win over its abort.
+                let finished = tokio::time::timeout(GUARD_FINISH_GRACE, &mut execution).await;
+                if cancel.is_cancelled() {
+                    Err(error_with_partial(&forwarder, CANCEL_REASON))
+                } else {
+                    match finished {
+                        Ok(result) => map_exec(result),
+                        Err(_) => Err(repeated_output_error(&forwarder)),
+                    }
+                }
+            }
+            // Backstop in case an interpreter path misses its own deadline.
+            _ = tokio::time::sleep(timeout + Duration::from_secs(1)) => {
+                Err(error_with_partial(&forwarder, &timeout_message(timeout)))
+            }
+        }
+    });
+    // Only an aborted or errored script can leave host commands behind.
+    if result.is_err()
+        && let Some(job) = &job
+    {
+        job.terminate();
+    }
+    let result = result.map(|result| format_exec_result(&result));
 
     // Flush carried/coalesced bytes; the aborted ticker may still hold the lock.
     if let Some(mut guard) = super::try_lock_for(&forwarder, Duration::from_millis(200)) {
@@ -1135,8 +1173,16 @@ fn script_error(
     }
 }
 
-/// Timeout/cancel error with captured partial output; falls back to the bare
-/// reason when the forwarder lock stays held past [`super::CAPTURE_GRACE`].
+/// The guard's abort reason plus captured partial output.
+fn repeated_output_error(forwarder: &Arc<Mutex<ChunkForwarder>>) -> String {
+    let reason = lock(forwarder)
+        .abort_reason()
+        .expect("the abort token only fires with a reason")
+        .to_string();
+    error_with_partial(forwarder, &reason)
+}
+
+/// Timeout/cancel error plus captured output (bare reason if the lock is held).
 fn error_with_partial(forwarder: &Arc<Mutex<ChunkForwarder>>, reason: &str) -> String {
     let Some(guard) = super::try_lock_for(forwarder, super::CAPTURE_GRACE) else {
         return reason.to_string();
@@ -1183,6 +1229,7 @@ fn build_bash(
     mount_specs: Vec<RealMount>,
     home_mount: Option<RealMount>,
     vfs: Arc<dyn FileSystem>,
+    job: Option<Arc<ProcessJob>>,
 ) -> Bash {
     let workspace_vfs = super::convert_path_to_unix_style(workspace);
     let shared_mounts: Arc<[RealMount]> = Arc::from(mount_specs);
@@ -1284,6 +1331,7 @@ fn build_bash(
             program,
             mounts: Arc::clone(&shared_mounts),
             home: home_mount.clone(),
+            job: job.clone(),
         }
     };
     for name in &plan.external_names {
@@ -1316,6 +1364,8 @@ pub(crate) struct HostCommand {
     mounts: Arc<[RealMount]>,
     /// Seeded home mount; maps the interpreter's VFS HOME to the host path.
     home: Option<RealMount>,
+    /// Job object owning every host process this script spawns.
+    job: Option<Arc<ProcessJob>>,
 }
 
 /// Mirror the script env into the child: native `PATH`, remapped HOME, no secrets.
@@ -1403,6 +1453,9 @@ impl Command for HostCommand {
                 return Ok(CommandStatus::with_code(127));
             }
         };
+        if let (Some(job), Some(pid)) = (self.job.as_ref(), child.id()) {
+            job.try_assign(pid);
+        }
 
         let status = match wait_with_pipes(
             &mut child,

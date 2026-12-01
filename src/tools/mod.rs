@@ -20,8 +20,10 @@ mod cargo_registry;
 mod context;
 mod exec;
 mod focus;
+mod guard;
 mod http;
 pub mod image;
+mod job;
 mod limits;
 mod mount_table;
 mod normalize;
@@ -116,15 +118,15 @@ pub use proxy::{configure_proxy, llm_proxy_enabled, tools_proxy_active};
 #[cfg(windows)]
 pub(crate) use exec::peek_pipe_available;
 pub(crate) use exec::{
-    ProcessSignal, StdinWriteError, combine_output, create_pipe_pair, detach_child, exit_code_of,
-    format_command_output, host_path_lists, is_path_env_key, is_secret_env_key, kill_process_tree,
-    pipe_to_stdio, process_tree_pids, resolve_command, sanitize_child_env, set_raw_fd_nonblocking,
-    signal_process_tree, write_stdin_bounded,
+    ProcessSignal, StdinWriteError, TrackedChild, combine_output, create_pipe_pair, detach_child,
+    exit_code_of, format_command_output, host_path_lists, is_path_env_key, is_secret_env_key,
+    kill_process_tree, pipe_to_stdio, process_tree_pids, resolve_command, sanitize_child_env,
+    set_raw_fd_nonblocking, signal_process_tree, write_stdin_bounded,
 };
 
 // ── capture ─────────────────────────────────────────────────────────
 pub use capture::{ChunkForwarder, OutStream};
-pub(crate) use capture::{WaitError, timeout_message, try_lock_for, wait_with_timeout};
+pub(crate) use capture::{timeout_message, try_lock_for, wait_with_timeout};
 
 // ── focus ───────────────────────────────────────────────────────────
 #[cfg(windows)]

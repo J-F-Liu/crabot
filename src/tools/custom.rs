@@ -271,9 +271,10 @@ impl CustomTool {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to execute custom tool '{}': {e}", self.name))?;
+        let child = super::TrackedChild::plain(
+            cmd.spawn()
+                .map_err(|e| format!("Failed to execute custom tool '{}': {e}", self.name))?,
+        );
 
         let timeout = Duration::from_millis(super::tool_limits().command_timeout_ms);
         let output = super::wait_with_timeout(
@@ -288,7 +289,7 @@ impl CustomTool {
             cancel,
             None, // custom tools don't stream output
         )
-        .map_err(|e| format!("Custom tool '{}': {}", self.name, e.into_message()))?;
+        .map_err(|e| format!("Custom tool '{}': {e}", self.name))?;
 
         // Native executable — no MSYS signal-decode semantics.
         Ok(super::format_command_output(

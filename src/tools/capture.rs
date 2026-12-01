@@ -4,7 +4,7 @@
 use encoding_rs::Encoding;
 use interprocess::unnamed_pipe;
 use std::io::Read;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -12,9 +12,10 @@ use super::decode_plain_with_fallback;
 use super::decoder::{ChunkDecoder, PlainTextDecoder};
 #[cfg(unix)]
 use super::exec::is_would_block;
-use super::exec::{kill_process_tree, set_pipe_nonblocking};
+use super::exec::{ProcessSignal, TrackedChild, set_pipe_nonblocking, signal_process_tree};
+use super::guard::OutputGuard;
 use super::limits::tool_limits;
-use super::tool::{CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, OutputSink};
+use super::tool::{CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, KILL_GRACE, OutputSink};
 use crate::BoundedCapture;
 
 /// Timeout error message used by both bash routes.
@@ -24,15 +25,15 @@ pub(crate) fn timeout_message(timeout: Duration) -> String {
 
 /// Lock `m`, polling for up to `budget`; `None` if it stays held.
 pub(crate) fn try_lock_for<T>(m: &Mutex<T>, budget: Duration) -> Option<MutexGuard<'_, T>> {
-    let deadline = std::time::Instant::now() + budget;
+    let deadline = Instant::now() + budget;
     loop {
         match m.try_lock() {
             Ok(guard) => return Some(guard),
             // Poisoned still holds the payload — recover it like `lock`.
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -46,8 +47,38 @@ pub enum OutStream {
     Stderr,
 }
 
+/// Repeat watchdog with a separate decoder to keep stdout out of its history.
+struct StderrGuard {
+    decoder: PlainTextDecoder,
+    guard: OutputGuard,
+}
+
+impl StderrGuard {
+    fn new(encoding: &'static Encoding) -> Self {
+        Self {
+            decoder: PlainTextDecoder::new(encoding),
+            guard: OutputGuard::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], last: bool, texts: &mut Vec<String>) {
+        decode_chunk(&mut self.decoder, bytes, last, texts);
+        for text in texts.drain(..) {
+            self.guard.push(&text);
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.guard.reason()
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.guard.token()
+    }
+}
+
 /// Forwards pipe bytes to an [`OutputSink`] as coalesced plain-text chunks,
-/// decoded with `encoding`; per-stream windows feed partial-output errors.
+/// decoding with `encoding` and optionally guarding repeated stderr output.
 pub struct ChunkForwarder {
     /// Live streaming sink; `None` when only the partial capture is needed.
     sink: Option<OutputSink>,
@@ -61,6 +92,8 @@ pub struct ChunkForwarder {
     /// Captured stdout/stderr for partial-output messages.
     stdout_cap: BoundedCapture,
     stderr_cap: BoundedCapture,
+    /// Exact-repeat watchdog for decoded stderr; see [`Self::watch_stderr_repeats`].
+    guard: Option<StderrGuard>,
 }
 
 impl ChunkForwarder {
@@ -75,14 +108,36 @@ impl ChunkForwarder {
             last_flush: std::time::Instant::now(),
             stdout_cap: BoundedCapture::new(keep),
             stderr_cap: BoundedCapture::new(keep),
+            guard: None,
         }
+    }
+
+    /// Watch stderr for exact repeated output.
+    pub fn watch_stderr_repeats(mut self) -> Self {
+        self.guard = Some(StderrGuard::new(self.encoding));
+        self
+    }
+
+    /// Why the guard aborted the command, once it has.
+    pub fn abort_reason(&self) -> Option<&str> {
+        self.guard.as_ref().and_then(StderrGuard::reason)
+    }
+
+    /// Token firing when the stderr guard aborts, for `select!`-based callers.
+    pub fn abort_token(&self) -> Option<CancellationToken> {
+        self.guard.as_ref().map(StderrGuard::token)
     }
 
     /// Capture `bytes` on `stream`, then coalesce them for the sink.
     pub fn push(&mut self, stream: OutStream, bytes: &[u8]) {
         match stream {
             OutStream::Stdout => self.stdout_cap.push(bytes),
-            OutStream::Stderr => self.stderr_cap.push(bytes),
+            OutStream::Stderr => {
+                self.stderr_cap.push(bytes);
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.push(bytes, false, &mut self.texts);
+                }
+            }
         }
         self.decode(bytes, false);
         self.tick();
@@ -91,25 +146,21 @@ impl ChunkForwarder {
     /// Flush carried/coalesced bytes at the end of the stream.
     pub fn finish(&mut self) {
         self.decode(&[], true);
+        if let Some(guard) = self.guard.as_mut() {
+            guard.push(&[], true, &mut self.texts);
+        }
         self.flush();
     }
 
     /// Decode `bytes` — flushing instead when `last` — and queue the text.
     fn decode(&mut self, bytes: &[u8], last: bool) {
-        self.texts.clear();
-        if last {
-            self.decoder.flush(&mut self.texts);
-        } else {
-            self.decoder.feed(bytes, &mut self.texts);
-        }
+        decode_chunk(&mut self.decoder, bytes, last, &mut self.texts);
         for text in self.texts.drain(..) {
             self.pending.push_str(&text);
         }
     }
 
-    /// Flush the coalescing buffer once it is large or old enough. Called
-    /// after each push and periodically from idle loops, so a quiet stretch
-    /// after some output still streams promptly.
+    /// Flush a large or time-due buffer, including while output is quiet.
     pub fn tick(&mut self) {
         if self.pending.len() >= COALESCE_BYTES
             || (!self.pending.is_empty() && self.last_flush.elapsed() >= COALESCE_MS)
@@ -118,7 +169,7 @@ impl ChunkForwarder {
         }
     }
 
-    /// Append the captured stdout/stderr to `msg`, like [`kill_and_error`].
+    /// Append the captured stdout/stderr to `msg`.
     pub fn append_partial_output(&self, msg: &mut String) {
         append_partial_output(msg, &self.stdout_cap, &self.stderr_cap, self.encoding, None);
     }
@@ -137,194 +188,182 @@ impl ChunkForwarder {
     }
 }
 
-/// Failure from [`wait_with_timeout`], classified so callers can map to bash
-/// exit-code conventions (124 = timeout, 130 = cancel) without mislabeling
-/// pipe or `wait()` I/O failures as timeouts.
-pub(crate) enum WaitError {
-    /// The child outlived the deadline; it was killed and reaped.
-    Timeout(String),
-    /// The caller's cancel token was cancelled; the child was killed and reaped.
-    Cancelled(String),
-    /// Pipe setup or `wait()` failure — neither a timeout nor a cancel.
-    Other(String),
-}
-
-impl WaitError {
-    /// The message to surface to the caller (includes any partial output).
-    pub(crate) fn into_message(self) -> String {
-        match self {
-            WaitError::Timeout(m) | WaitError::Cancelled(m) | WaitError::Other(m) => m,
-        }
+fn decode_chunk(decoder: &mut PlainTextDecoder, bytes: &[u8], last: bool, texts: &mut Vec<String>) {
+    texts.clear();
+    if last {
+        decoder.flush(texts);
+    } else {
+        decoder.feed(bytes, texts);
     }
 }
 
-/// Wait for a child process to finish, with a hard timeout.
-///
-/// Pipes are drained in non-blocking polling mode (no reader threads), so a
-/// surviving grandchild holding a pipe open cannot leak a thread. Output is
-/// captured with a bounded head/tail window (`tool_limits().max_output_bytes`
-/// total, split evenly), so runaway output (e.g. `yes`) cannot exhaust memory.
-///
-/// On timeout the process — and its whole tree if `kill_tree` — is killed and
-/// reaped without blocking on pipe EOF. `kill_tree` must be `true` only when
-/// the child was started as a process-group leader.
-///
-/// `remaining` is the budget actually waited; `timeout_total` is reported in
-/// the timeout message (they differ when the caller already spent budget).
-/// Output is decoded with `encoding`, falling back to `fallback` for invalid
-/// UTF-8; `forwarder` streams chunks and captures partial output.
-#[allow(clippy::too_many_arguments)] // 10 params; a context struct would churn 2 call sites
+/// Wait for `tracked`, returning bounded output or an error with partial output.
+/// Timeout, cancel, and guard aborts kill and reap the child (its group if
+/// `kill_tree`). `remaining` is the wait budget; `timeout_total` is reported.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_with_timeout(
-    mut child: std::process::Child,
-    mut stdout: Option<unnamed_pipe::Recver>,
-    mut stderr: Option<unnamed_pipe::Recver>,
+    mut tracked: TrackedChild,
+    stdout: Option<unnamed_pipe::Recver>,
+    stderr: Option<unnamed_pipe::Recver>,
     remaining: Duration,
     timeout_total: Duration,
     kill_tree: bool,
     encoding: &'static Encoding,
     fallback: Option<&'static Encoding>,
     cancel: &CancellationToken,
-    mut forwarder: Option<&mut ChunkForwarder>,
-) -> Result<std::process::Output, WaitError> {
-    let pid = child.id();
+    forwarder: Option<&mut ChunkForwarder>,
+) -> Result<std::process::Output, String> {
+    let pid = tracked.child.id();
+    let mut output = OutputDrain::new(stdout, stderr, forwarder);
 
-    let keep = per_stream_keep();
-    let mut stdout_cap = BoundedCapture::new(keep);
-    let mut stderr_cap = BoundedCapture::new(keep);
-
-    // Non-blocking pipes let the polling loop drain them without reader threads.
-    // A setup failure here must not leak the already-spawned child.
-    for pipe in [&stdout, &stderr].into_iter().flatten() {
-        if let Err(e) = set_pipe_nonblocking(pipe) {
-            return Err(WaitError::Other(kill_and_error(
-                &mut child,
-                pid,
-                kill_tree,
-                &stdout_cap,
-                &stderr_cap,
-                encoding,
-                fallback,
-                &format!("Failed to set pipe non-blocking mode: {e}"),
-            )));
-        }
+    // Non-blocking pipes avoid reader threads; setup failure must reap the child.
+    if let Err(error) = output.set_nonblocking() {
+        tracked.terminate(kill_tree);
+        return Err(output.partial_error(
+            format!("Failed to set pipe non-blocking mode: {error}"),
+            encoding,
+            fallback,
+        ));
     }
 
     let deadline = Instant::now() + remaining;
-    let mut tmp = [0u8; 8192];
-
-    // Drain pipes while polling, or the child blocks on a full pipe buffer.
-    let status = loop {
-        drain_pipe(
-            stdout.as_mut(),
-            &mut stdout_cap,
-            &mut tmp,
-            forwarder.as_deref_mut(),
-            OutStream::Stdout,
-        );
-        drain_pipe(
-            stderr.as_mut(),
-            &mut stderr_cap,
-            &mut tmp,
-            forwarder.as_deref_mut(),
-            OutStream::Stderr,
-        );
-
-        // Time-based flush so coalesced bytes stream while the child is quiet.
-        if let Some(f) = forwarder.as_deref_mut() {
-            f.tick();
-        }
-
-        // Check for user cancellation before trying the child.
+    // Drain first so a full pipe cannot block the child.
+    let outcome = loop {
+        output.drain_both();
         if cancel.is_cancelled() {
-            return Err(WaitError::Cancelled(kill_and_error(
-                &mut child,
-                pid,
-                kill_tree,
-                &stdout_cap,
-                &stderr_cap,
-                encoding,
-                fallback,
-                CANCEL_REASON,
-            )));
+            break Err(CANCEL_REASON.to_string());
         }
-
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return Err(WaitError::Timeout(kill_and_error(
-                        &mut child,
-                        pid,
-                        kill_tree,
-                        &stdout_cap,
-                        &stderr_cap,
-                        encoding,
-                        fallback,
-                        &timeout_message(timeout_total),
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                return Err(WaitError::Other(kill_and_error(
-                    &mut child,
-                    pid,
-                    kill_tree,
-                    &stdout_cap,
-                    &stderr_cap,
-                    encoding,
-                    fallback,
-                    &format!("Failed to wait on command: {e}"),
-                )));
-            }
+        match tracked.child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(_) if Instant::now() >= deadline => break Err(timeout_message(timeout_total)),
+            // A finished command's repeated output is its result, not an abort.
+            Ok(None) => match output.abort_reason() {
+                Some(reason) => break Err(reason.to_string()),
+                None => std::thread::sleep(Duration::from_millis(50)),
+            },
+            Err(error) => break Err(format!("Failed to wait on command: {error}")),
         }
     };
 
-    // The process exited, but a grandchild may still hold the write-ends
-    // open; drain for up to 2s and return whatever was collected.
+    let status = match outcome {
+        Ok(status) => status,
+        Err(reason) => {
+            // Cancel is instant; other failures drain output during a short grace.
+            if kill_tree && !cancel.is_cancelled() {
+                signal_process_tree(pid, ProcessSignal::Terminate);
+                let deadline = Instant::now() + KILL_GRACE;
+                while Instant::now() < deadline && matches!(tracked.child.try_wait(), Ok(None)) {
+                    output.drain_both();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            tracked.terminate(kill_tree);
+            return Err(output.partial_error(reason, encoding, fallback));
+        }
+    };
+
+    // A grandchild may hold the write ends after the child exits; drain briefly.
     let drain_deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let stdout_done = drain_pipe(
-            stdout.as_mut(),
-            &mut stdout_cap,
-            &mut tmp,
-            forwarder.as_deref_mut(),
-            OutStream::Stdout,
-        );
-        let stderr_done = drain_pipe(
-            stderr.as_mut(),
-            &mut stderr_cap,
-            &mut tmp,
-            forwarder.as_deref_mut(),
-            OutStream::Stderr,
-        );
+        let (stdout_done, stderr_done) = output.drain_both();
         if (stdout_done && stderr_done) || Instant::now() >= drain_deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-
-    Ok(std::process::Output {
-        status,
-        stdout: stdout_cap.into_bytes(),
-        stderr: stderr_cap.into_bytes(),
-    })
+    Ok(output.finish(status))
 }
 
-/// Drain all currently-available bytes from `reader` into `cap`; `true` on
-/// EOF (or no reader), `false` when there is no more data right now. Chunks
-/// are also pushed to `forwarder` for live streaming and partial capture.
-fn drain_pipe(
-    reader: Option<&mut unnamed_pipe::Recver>,
-    cap: &mut BoundedCapture,
-    tmp: &mut [u8],
-    forwarder: Option<&mut ChunkForwarder>,
-    stream: OutStream,
-) -> bool {
-    let Some(reader) = reader else {
-        return true;
-    };
-    drain_pipe_impl(reader, cap, tmp, forwarder, stream)
+struct OutputDrain<'a> {
+    stdout: Option<unnamed_pipe::Recver>,
+    stderr: Option<unnamed_pipe::Recver>,
+    stdout_cap: BoundedCapture,
+    stderr_cap: BoundedCapture,
+    buffer: [u8; 8192],
+    forwarder: Option<&'a mut ChunkForwarder>,
+}
+
+impl<'a> OutputDrain<'a> {
+    fn new(
+        stdout: Option<unnamed_pipe::Recver>,
+        stderr: Option<unnamed_pipe::Recver>,
+        forwarder: Option<&'a mut ChunkForwarder>,
+    ) -> Self {
+        let keep = per_stream_keep();
+        Self {
+            stdout,
+            stderr,
+            stdout_cap: BoundedCapture::new(keep),
+            stderr_cap: BoundedCapture::new(keep),
+            buffer: [0; 8192],
+            forwarder,
+        }
+    }
+
+    fn set_nonblocking(&self) -> Result<(), String> {
+        [&self.stdout, &self.stderr]
+            .into_iter()
+            .flatten()
+            .try_for_each(set_pipe_nonblocking)
+    }
+
+    fn abort_reason(&self) -> Option<&str> {
+        self.forwarder
+            .as_deref()
+            .and_then(ChunkForwarder::abort_reason)
+    }
+
+    fn partial_error(
+        &self,
+        mut message: String,
+        encoding: &'static Encoding,
+        fallback: Option<&'static Encoding>,
+    ) -> String {
+        append_partial_output(
+            &mut message,
+            &self.stdout_cap,
+            &self.stderr_cap,
+            encoding,
+            fallback,
+        );
+        message
+    }
+
+    /// Drain both pipes and flush time-due forwarded output.
+    fn drain_both(&mut self) -> (bool, bool) {
+        let stdout_done = self.drain(OutStream::Stdout);
+        let stderr_done = self.drain(OutStream::Stderr);
+        if let Some(forwarder) = self.forwarder.as_deref_mut() {
+            forwarder.tick();
+        }
+        (stdout_done, stderr_done)
+    }
+
+    /// Drain available bytes; `true` on EOF or no reader.
+    fn drain(&mut self, stream: OutStream) -> bool {
+        let (reader, capture) = match stream {
+            OutStream::Stdout => (&mut self.stdout, &mut self.stdout_cap),
+            OutStream::Stderr => (&mut self.stderr, &mut self.stderr_cap),
+        };
+        let Some(reader) = reader.as_mut() else {
+            return true;
+        };
+        drain_pipe_impl(
+            reader,
+            capture,
+            &mut self.buffer,
+            self.forwarder.as_deref_mut(),
+            stream,
+        )
+    }
+
+    fn finish(self, status: std::process::ExitStatus) -> std::process::Output {
+        std::process::Output {
+            status,
+            stdout: self.stdout_cap.into_bytes(),
+            stderr: self.stderr_cap.into_bytes(),
+        }
+    }
 }
 
 /// Append one chunk to `cap` and forward it for live streaming.
@@ -411,28 +450,4 @@ fn append_partial_output(
             msg.push_str(&crate::truncation_marker(skipped, cap.total(), None));
         }
     }
-}
-
-/// Kill and reap the child (its whole tree if `kill_tree`) and build an error
-/// message with the reason and any partial output.
-#[allow(clippy::too_many_arguments)] // 8 params; a context struct would churn 4 call sites
-fn kill_and_error(
-    child: &mut std::process::Child,
-    pid: u32,
-    kill_tree: bool,
-    stdout: &BoundedCapture,
-    stderr: &BoundedCapture,
-    encoding: &'static Encoding,
-    fallback: Option<&'static Encoding>,
-    reason: &str,
-) -> String {
-    if kill_tree {
-        kill_process_tree(pid);
-    } else {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    let mut msg = reason.to_string();
-    append_partial_output(&mut msg, stdout, stderr, encoding, fallback);
-    msg
 }

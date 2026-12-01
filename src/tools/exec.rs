@@ -5,10 +5,12 @@ use interprocess::unnamed_pipe;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::decode_plain_with_fallback;
+use super::job::ProcessJob;
 use super::limits::truncate_output;
 use super::tool::{STDIN_CHUNK, STDIN_POLL_INTERVAL};
 
@@ -118,6 +120,44 @@ pub(crate) fn signal_process_tree(pid: u32, signal: ProcessSignal) {
 /// Forcibly kill a process and its entire descendant tree.
 pub(crate) fn kill_process_tree(pid: u32) {
     signal_process_tree(pid, ProcessSignal::Kill);
+}
+
+/// A spawned child plus the job object owning its whole tree.
+pub(crate) struct TrackedChild {
+    pub(crate) child: std::process::Child,
+    /// `Some` only where the OS offers job objects (Windows).
+    job: Option<Arc<ProcessJob>>,
+}
+
+impl TrackedChild {
+    /// Wrap a child spawned elsewhere; tree termination falls back to the OS.
+    pub(crate) fn plain(child: std::process::Child) -> Self {
+        Self { child, job: None }
+    }
+
+    /// Spawn `cmd` into a fresh job, where the OS has one.
+    pub(crate) fn spawn(cmd: &mut std::process::Command) -> std::io::Result<Self> {
+        let job = ProcessJob::create();
+        let child = cmd.spawn()?;
+        if let Some(job) = job.as_ref() {
+            job.try_assign(child.id());
+        }
+        Ok(Self { child, job })
+    }
+
+    /// Kill the child (its tree when `kill_tree`) and reap it.
+    pub(crate) fn terminate(&mut self, kill_tree: bool) {
+        if kill_tree {
+            kill_process_tree(self.child.id());
+        } else {
+            let _ = self.child.kill();
+        }
+        // The job also catches descendants that tree enumeration missed.
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.wait();
+    }
 }
 
 /// One live process's parent and, on Linux, process-group ids.

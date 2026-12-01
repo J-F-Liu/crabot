@@ -404,6 +404,43 @@ fn forwards_all_bytes() {
     assert_eq!(joined(&out).len(), 300 * 1024);
 }
 
+/// The repeat guard ignores stdout entirely: a file dump or `sort` output
+/// with repeated lines must never abort.
+#[test]
+fn repeat_guard_ignores_stdout() {
+    let (f, _out) = forwarder();
+    let mut f = f.watch_stderr_repeats();
+    for _ in 0..3000 {
+        push_stdout(&mut f, b"same output\n");
+    }
+    f.finish();
+    assert!(f.abort_reason().is_none());
+    assert!(!f.abort_token().unwrap().is_cancelled());
+}
+
+/// Two identical stderr lines are not the three-copy row.
+#[test]
+fn repeat_guard_ignores_two_stderr_lines() {
+    let (f, _out) = forwarder();
+    let mut f = f.watch_stderr_repeats();
+    for _ in 0..2 {
+        f.push(OutStream::Stderr, b"same error\n");
+    }
+    assert!(f.abort_reason().is_none());
+}
+
+/// Three identical stderr lines trip the guard immediately.
+#[test]
+fn repeat_guard_trips_on_stderr() {
+    let (f, _out) = forwarder();
+    let mut f = f.watch_stderr_repeats();
+    for _ in 0..3 {
+        f.push(OutStream::Stderr, b"same error\n");
+    }
+    assert!(f.abort_reason().is_some());
+    assert!(f.abort_token().unwrap().is_cancelled());
+}
+
 // ── StreamingCap ─────────────────────────────────────────────
 
 #[test]

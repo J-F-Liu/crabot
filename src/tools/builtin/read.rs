@@ -325,11 +325,9 @@ pub(super) fn execute(args: &Value, workspace: &Path) -> Result<String, String> 
     Ok(out)
 }
 
-/// Truncate `s` to at most `max_bytes` bytes, landing on a valid UTF-8
-/// character boundary.
+/// Truncate `s` to at most `max_bytes` bytes on a character boundary.
 fn truncate_at_boundary(s: &str, max_bytes: usize) -> &str {
-    let end = max_bytes.min(s.len());
-    &s[..s.floor_char_boundary(end)]
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 // ── helpers ──────────────────────────────────────────────────────────

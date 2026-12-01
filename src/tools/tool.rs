@@ -24,6 +24,9 @@ pub const CANCEL_REASON: &str = "Cancelled by user";
 /// drain (the forwarder lock) before reporting without partial output.
 pub(crate) const CAPTURE_GRACE: Duration = Duration::from_secs(2);
 
+/// Grace before a forced kill; cancellation skips it and callers drain output.
+pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
+
 /// Stdin chunk size for [`write_stdin_bounded`](super::write_stdin_bounded):
 /// a cancelled/timed-out input stops within one chunk.
 pub(crate) const STDIN_CHUNK: usize = 16 * 1024;
