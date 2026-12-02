@@ -259,6 +259,7 @@ fn render_text_turn(turn: &Turn, i: usize, ctx: &RenderCtx<'_>, out: &mut String
     let role_label = turn.role_label();
     // Bubble and badge CSS classes both match the lowercased role label.
     let css_class = role_label.to_lowercase();
+    let has_content = !tc.content.trim().is_empty();
     // Display label follows the UI language; the CSS class stays English.
     let display_label = ctx.lang.tr(role_label);
 
@@ -289,9 +290,14 @@ fn render_text_turn(turn: &Turn, i: usize, ctx: &RenderCtx<'_>, out: &mut String
         render_turn_header(display_label, &css_class, None, &turn.timestamp, out);
         w!(out, "</div>");
     }
+    let distinct = if tc.reasoning.is_some() && has_content {
+        " content-distinct"
+    } else {
+        ""
+    };
     w!(
         out,
-        "<div class=\"content markdown\">{}</div>",
+        "<div class=\"content markdown{distinct}\">{}</div>",
         markdown_to_html(&tc.content)
     );
     w!(out, "</div>");
@@ -759,7 +765,7 @@ body {
 }
 .dialog-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px 10px; }
 
-.bubble { border-radius: 12px; padding: 8px 12px; }
+.bubble { border-radius: 12px; padding: 8px 10px; }
 .bubble.user { background: var(--user-bg); }
 .bubble.assistant, .bubble.system { background: var(--assistant-bg); }
 .bubble.tool { background: var(--tool-bg); border-radius: 8px; }
@@ -778,6 +784,7 @@ body {
 .badge-tool { color: var(--tool-badge); }
 
 .content { margin-top: 8px; }
+.content.content-distinct { border: 1px solid var(--primary); border-radius: 6px; padding: 10px; }
 
 .reasoning > summary { list-style: none; }
 .reasoning > summary::-webkit-details-marker { display: none; }
@@ -785,7 +792,7 @@ body {
   background: var(--reasoning-bg);
   border: 1px solid var(--reasoning-border);
   border-radius: 6px;
-  padding: 6px 10px;
+  padding: 10px;
   margin-top: 8px;
   font-size: 13px;
 }
@@ -830,7 +837,7 @@ body {
 .tool-preview { display: none; flex-direction: column; gap: 4px; margin-top: 8px; }
 details.tool-item:not([open]) + .tool-preview { display: flex; }
 
-.arg-row { display: flex; gap: 8px; align-items: baseline; }
+.arg-row { display: flex; gap: 8px; align-items: baseline; padding: 0 10px; }
 .arg-key { color: var(--tool-accent); font-weight: 700; font-size: 12px; white-space: nowrap; }
 .arg-value {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;

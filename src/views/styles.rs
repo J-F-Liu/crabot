@@ -459,6 +459,18 @@ pub(crate) fn reasoning_box_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Accent outline around an answer shown alongside reasoning.
+pub(crate) fn content_box_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: color_accent(),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Small role badge (User / Assistant / Tool).
 pub(crate) fn role_badge_style(role: &str) -> impl Fn(&Theme) -> container::Style + '_ {
     let fg = match role {

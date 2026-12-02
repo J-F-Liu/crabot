@@ -262,7 +262,7 @@ pub(super) fn builtin_tools_page<'a>(state: &'a SettingsState) -> Element<'a, Se
             SettingsEvent::BuiltinTools(BuiltinToolsEvent::SaveBuiltinTools),
         ),
     ]
-    .spacing(8)
+    .spacing(6)
     .boxed()
 }
 
@@ -289,7 +289,7 @@ fn num_input<'a>(
     text_input(placeholder, value)
         .on_input(on_input)
         .width(Length::Fixed(110.0))
-        .padding(3)
+        .padding(2)
         .size(13)
         .boxed()
 }
@@ -332,9 +332,9 @@ fn agent_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
                 ),
             ),
         ]
-        .spacing(6),
+        .spacing(4),
     )
-    .padding([6, 12])
+    .padding([8, 12])
     .style(form_card_style)
     .width(Length::Fill)
     .boxed()
@@ -366,7 +366,12 @@ fn network_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
     let lang = state.language;
     container(
         column![
-            section_title(lang.tr("Network")),
+            row![
+                section_title(lang.tr("Network")),
+                iced::widget::Space::new().width(Length::Fill),
+                hint(lang.tr("Takes effect on restart.")),
+            ]
+            .align_y(Alignment::Center),
             proxy_toggle_row(
                 state.working_use_system_proxy_llm,
                 lang.tr("LLM traffic via system proxy"),
@@ -379,11 +384,10 @@ fn network_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
                 lang.tr("Fetch, custom HTTP tools, bash curl/wget, and child processes."),
                 BuiltinToolsEvent::ToggleUseSystemProxyTools,
             ),
-            hint(lang.tr("Takes effect on restart.")),
         ]
-        .spacing(8),
+        .spacing(6),
     )
-    .padding([6, 12])
+    .padding([8, 12])
     .style(form_card_style)
     .width(Length::Fill)
     .boxed()
@@ -410,7 +414,7 @@ fn tool_limits_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
     let (left_fields, right_fields) = ToolLimitField::ALL.split_at(8);
     let column_rows = |fields: &[ToolLimitField]| {
         column(fields.iter().copied().map(|f| limit_row(state, f)))
-            .spacing(4)
+            .spacing(3)
             .width(Length::FillPortion(1))
     };
 
@@ -419,9 +423,9 @@ fn tool_limits_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
             section_title(lang.tr("Tool Limits")),
             row![column_rows(left_fields), column_rows(right_fields)].spacing(12),
         ]
-        .spacing(6),
+        .spacing(4),
     )
-    .padding([6, 12])
+    .padding([8, 12])
     .style(form_card_style)
     .width(Length::Fill)
     .boxed()
@@ -454,11 +458,11 @@ fn task_models_card<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> 
             ))
             .size(11)
             .color(color_muted()),
-            column(rows).spacing(4),
+            column(rows).spacing(3),
         ]
-        .spacing(6),
+        .spacing(4),
     )
-    .padding([6, 12])
+    .padding([8, 12])
     .style(form_card_style)
     .width(Length::Fill)
     .boxed()

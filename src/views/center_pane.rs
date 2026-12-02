@@ -34,7 +34,7 @@ use crabot::i18n::Lang;
 use super::icons;
 use super::session_tabs::localize_tab_label;
 use super::styles::{
-    assistant_bubble_style, bordered_bar_style, chip_style, icon_button_style,
+    assistant_bubble_style, bordered_bar_style, chip_style, content_box_style, icon_button_style,
     menu_container_style, menu_item_style, pane_center, reasoning_box_style, role_badge_style,
     sel_default, sel_markdown, sel_muted, session_header_style, tool_bubble_style,
     user_bubble_style,
@@ -413,7 +413,7 @@ fn wrap_bubble<'a>(
 ) -> Element<'a, CenterPaneEvent> {
     container(content)
         .width(Fill)
-        .padding([8, 12])
+        .padding([8, 10])
         .style(style)
         .boxed()
 }
@@ -833,6 +833,8 @@ fn text_turn_block<'a>(
     }
 
     // ── body: reasoning + content ──
+    // Accent-outline the answer only when reasoning is shown beside it.
+    let distinguish_content = tc.reasoning.is_some() && !tc.content.trim().is_empty();
     if let Some(reasoning) = &tc.reasoning {
         // Default expanded; badge-row click toggles collapse.
         if !ctx.expanded_turns.contains(&(i, 0)) {
@@ -852,9 +854,9 @@ fn text_turn_block<'a>(
                     .style(reasoning_box_style)
                     .width(Length::Fill)
                     .padding(Padding {
-                        top: 6.0,
+                        top: 10.0,
                         right: 10.0,
-                        bottom: 6.0,
+                        bottom: 10.0,
                         left: 10.0,
                     })
                     .boxed(),
@@ -862,19 +864,32 @@ fn text_turn_block<'a>(
         }
     }
     // Search hits stay selectable as plain text; otherwise prefer markdown.
-    if ctx.search_query.trim().is_empty()
+    let content_body: Element<'_, CenterPaneEvent> = if ctx.search_query.trim().is_empty()
         && let Some(md) = &tc.content_md
         && (!is_plain_text(md) || tc.has_url)
     {
-        content_col = content_col.push(markdown_element(md, 14.0, ctx));
+        markdown_element(md, 14.0, ctx)
     } else {
-        content_col = content_col.push(
-            selectable(&tc.content, ctx.search_query)
-                .size(14.0 * ctx.font_scale)
-                .style(sel_default)
-                .boxed(),
-        );
-    }
+        selectable(&tc.content, ctx.search_query)
+            .size(14.0 * ctx.font_scale)
+            .style(sel_default)
+            .boxed()
+    };
+    let content_body = if distinguish_content {
+        container(content_body)
+            .style(content_box_style)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 10.0,
+                right: 10.0,
+                bottom: 10.0,
+                left: 10.0,
+            })
+            .boxed()
+    } else {
+        content_body
+    };
+    content_col = content_col.push(content_body);
 
     wrap_bubble(content_col, bubble_style)
 }
@@ -1167,7 +1182,7 @@ pub(crate) fn center_pane<'a>(
                     column(dialog_blocks).spacing(8),
                 ]
                 .spacing(8)
-                .padding(14),
+                .padding(8),
             )
             .height(Fill)
             .direction(Direction::Vertical(

@@ -428,15 +428,19 @@ fn arg_row<'a, M: Clone + 'static>(
     font_scale: f32,
     search_query: &str,
 ) -> Element<'a, M> {
-    row![
-        text(format!("{}:", key))
-            .size(12.0 * font_scale)
-            .color(color_tool_accent())
-            .font(bold_font()),
-        Space::new().width(8),
-        mono_selectable(value, search_query, font_scale, sel_default),
-    ]
-    .spacing(0)
+    container(
+        row![
+            text(format!("{}:", key))
+                .size(12.0 * font_scale)
+                .color(color_tool_accent())
+                .font(bold_font()),
+            Space::new().width(8),
+            mono_selectable(value, search_query, font_scale, sel_default),
+        ]
+        .spacing(0),
+    )
+    .padding([0, 10])
+    .width(Fill)
     .boxed()
 }
 
@@ -660,7 +664,7 @@ fn offset_limit_row<M: Clone + 'static>(
         font_scale,
         sel_muted,
     ))
-    .padding([4, 8])
+    .padding([4, 10])
     .style(tool_content_box)
     .boxed()
 }
