@@ -118,6 +118,30 @@ fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
+/// Default tool-grid columns for one MCP server.
+const DEFAULT_MCP_COLUMNS: usize = 3;
+
+/// Persisted setting for one MCP server: enabled flag plus tool-grid UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerSetting {
+    /// Whether the server is enabled in the session.
+    pub enabled: bool,
+    /// Tool-grid width in columns; clamped to 1..=3 when applied.
+    pub columns: usize,
+    /// Whether the server's tool grid is collapsed.
+    pub collapsed: bool,
+}
+
+impl Default for McpServerSetting {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            columns: DEFAULT_MCP_COLUMNS,
+            collapsed: false,
+        }
+    }
+}
+
 /// All persistable app-level state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -144,8 +168,8 @@ pub struct Settings {
     pub recent_workspaces: Vec<(PathBuf, bool)>,
     /// Font scale factor for center pane dialog blocks (0.5 .. 2.0).
     pub font_scale: f32,
-    /// Enabled MCP servers: server name → enabled.
-    pub mcp_servers: IndexMap<String, bool>,
+    /// MCP servers: server name → enabled flag and tool-grid prefs.
+    pub mcp_servers: IndexMap<String, McpServerSetting>,
     /// Enabled agent tools: tool name → enabled.
     pub agent_tools: IndexMap<String, bool>,
     /// Leftover text in the user prompt input box, restored on startup.
@@ -265,14 +289,16 @@ impl Settings {
         enabled_tools: &HashSet<String>,
         enabled_mcp_servers: &HashSet<String>,
     ) {
-        self.mcp_servers.retain(|name, enabled| {
-            *enabled || registry.mcp_servers.iter().any(|s| &s.name == name)
+        self.mcp_servers.retain(|name, setting| {
+            setting.enabled || registry.mcp_servers.iter().any(|s| &s.name == name)
         });
         self.agent_tools
             .retain(|name, enabled| *enabled || registry.all_names().any(|n| n == name));
         for server in &registry.mcp_servers {
-            let enabled = enabled_mcp_servers.contains(&server.name);
-            self.mcp_servers.insert(server.name.clone(), enabled);
+            self.mcp_servers
+                .entry(server.name.clone())
+                .or_default()
+                .enabled = enabled_mcp_servers.contains(&server.name);
         }
         for name in registry.all_names() {
             let enabled = enabled_tools.contains(name);

@@ -7,6 +7,7 @@ use iced::{
 
 use super::icons;
 use crate::tools::mcp::{DiscoverFailure, McpTool};
+use crabot::settings::McpServerSetting;
 
 pub const BUILTIN_TOOLS: &str = "Builtin Tools";
 pub const CUSTOM_TOOLS: &str = "Custom Tools";
@@ -49,6 +50,27 @@ impl Default for ToolListState {
 }
 
 impl ToolListState {
+    /// Restore per-server MCP grid widths and collapse flags from settings.
+    pub(crate) fn with_mcp_prefs<'a, S: AsRef<str> + 'a>(
+        servers: impl IntoIterator<Item = (S, &'a McpServerSetting)>,
+    ) -> Self {
+        let mut state = Self::default();
+        for (server, setting) in servers {
+            let server = server.as_ref().to_string();
+            state.mcp_columns.insert(server.clone(), setting.columns);
+            if setting.collapsed {
+                state.mcp_collapsed_servers.insert(server);
+            }
+        }
+        state
+    }
+
+    /// Write one server's grid width and collapse flag back into its setting.
+    pub(crate) fn save_mcp_prefs(&self, server: &str, setting: &mut McpServerSetting) {
+        setting.columns = self.mcp_columns_for(server);
+        setting.collapsed = !self.mcp_server_expanded(server);
+    }
+
     /// Grid width for one MCP server, clamped to 1..=3 columns.
     pub(crate) fn mcp_columns_for(&self, server: &str) -> usize {
         self.mcp_columns

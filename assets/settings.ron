@@ -15,9 +15,8 @@
     recent_workspaces: [],
     font_scale: 1.0,
     mcp_servers: {
-        "deepseek-web-tools": false,
-        "exa": true,
-        "codebase": false,
+        "exa": (enabled: true, columns: 3, collapsed: false),
+        "codegraph": (enabled: false, columns: 1, collapsed: false),
     },
     agent_tools: {
         "read": true,

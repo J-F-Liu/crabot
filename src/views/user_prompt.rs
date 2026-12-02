@@ -38,7 +38,7 @@ pub(crate) fn user_prompt_view<'a>(
     // Blank input sends nothing, so the button shows that instead of failing silently.
     let can_send = !user_prompt.is_blank() || !attachments.is_empty();
 
-    let tab_bar = crate::views::tab_bar(WorkMode::all().iter().map(|mode| {
+    let workmode_bar = crate::views::segmented_tab_bar(WorkMode::all().iter().map(|mode| {
         (
             mode.label(lang).to_string(),
             *mode == workmode,
@@ -123,7 +123,7 @@ pub(crate) fn user_prompt_view<'a>(
                 .on_toggle(PromptEvent::ToggleWorkMode)
                 .style(crate::views::primary_checkbox)
                 .wrapping(Wrapping::None),
-            tab_bar,
+            workmode_bar,
         ]
         .spacing(8)
         .align_y(Alignment::Center),

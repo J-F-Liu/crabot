@@ -5,9 +5,14 @@ use crabot::model::{Model, ModelConfig, ModelList};
 use iced::{
     Alignment, Border, Element, Fill, Widget as _,
     border::Radius,
-    mouse,
-    widget::{button, column, mouse_area, row, svg, text, toggler},
+    widget::{button, column, row, svg, text},
 };
+
+/// Pick-list value that turns thinking off, replacing the old toggle.
+const THINKING_NONE: &str = "none";
+
+/// Pick-list value keeping thinking on for a model that offers no levels.
+const THINKING_DEFAULT: &str = "default";
 
 /// Pick-list entry pairing a provider id with its display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +33,6 @@ pub(crate) enum Event {
     SelectModelConfig(String),
     SelectProvider(String),
     SelectModel(String),
-    ToggleThinking(bool),
     SelectThinkingLevel(String),
     OpenSettings,
 }
@@ -85,57 +89,18 @@ pub(crate) fn model_config_view<'a>(
         .map(|p| p.models.iter().collect())
         .unwrap_or_default();
     let selected_model = selected_config.and_then(|cfg| provided_models.get_model(cfg));
+    let (level_options, selected_level) = thinking_picker(selected_config, selected_model);
 
-    let supported = selected_model.is_some_and(|m| m.thinking);
-    let thinking_enabled = selected_config.is_some_and(|cfg| cfg.thinking);
-    let thinking_level = selected_config.and_then(|cfg| {
-        selected_model.and_then(|m| {
-            m.thinking_levels
-                .iter()
-                .position(|l| *l == cfg.thinking_level)
+    let thinking_row: Element<_> = row![
+        text(lang.tr("Thinking Level")).size(14),
+        styled_pick_list(level_options, Some(selected_level), |level| {
+            Event::SelectThinkingLevel(level.to_string())
         })
-    });
-
-    let toggle: Element<_> = if supported {
-        toggler(thinking_enabled)
-            .on_toggle(Event::ToggleThinking)
-            .style(crate::views::primary_toggler)
-            .boxed()
-    } else {
-        mouse_area(toggler(false).style(crate::views::primary_toggler))
-            .interaction(mouse::Interaction::None)
-            .boxed()
-    };
-
-    let thinking_row: Element<_> = if supported {
-        let levels: &[String] = selected_model.map(|m| &*m.thinking_levels).unwrap_or(&[]);
-        let selected_level = thinking_level.and_then(|i| levels.get(i));
-        let level_picker: Element<_> = if levels.is_empty() {
-            iced::widget::Space::new().width(Fill).height(30.0).boxed()
-        } else {
-            styled_pick_list(levels, selected_level, Event::SelectThinkingLevel)
-                .width(Fill)
-                .boxed()
-        };
-        row![
-            text(lang.tr("Thinking")).size(14).width(60.0),
-            toggle,
-            text(lang.tr("Level")).size(14),
-            level_picker,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .boxed()
-    } else {
-        row![
-            text(lang.tr("Thinking")).size(14).width(60.0),
-            toggle,
-            iced::widget::Space::new().width(Fill).height(30.0),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .boxed()
-    };
+        .width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .boxed();
 
     column![
         header_row,
@@ -216,20 +181,20 @@ pub(crate) fn update(
             switch_model(cfg, &model);
             return true;
         }
-        Event::ToggleThinking(enabled) => {
-            if let Some(cfg) = provided_models.get_config_mut(selected_model)
-                && cfg.thinking != enabled
-            {
-                cfg.thinking = enabled;
-                return true;
-            }
-        }
         Event::SelectThinkingLevel(level) => {
-            if let Some(cfg) = provided_models.get_config_mut(selected_model)
-                && cfg.thinking_level != level
-            {
-                cfg.thinking_level = level;
-                return true;
+            if let Some(cfg) = provided_models.get_config_mut(selected_model) {
+                // `none` turns thinking off; `default` keeps it on without a level.
+                let thinking = level != THINKING_NONE;
+                let thinking_level = if level == THINKING_DEFAULT {
+                    String::new()
+                } else {
+                    level
+                };
+                if cfg.thinking != thinking || cfg.thinking_level != thinking_level {
+                    cfg.thinking = thinking;
+                    cfg.thinking_level = thinking_level;
+                    return true;
+                }
             }
         }
         Event::OpenSettings => {
@@ -246,4 +211,33 @@ fn switch_model(cfg: &mut ModelConfig, model: &Model) {
     if !previous.is_empty() && model.thinking_levels.contains(&previous) {
         cfg.thinking_level = previous;
     }
+}
+
+/// Pick-list entries and current value for the thinking row: `none` is off, a
+/// level keeps thinking on, `default` is on for a model without levels.
+fn thinking_picker<'a>(
+    config: Option<&'a ModelConfig>,
+    model: Option<&'a Model>,
+) -> (Vec<&'a str>, &'a str) {
+    let supports = model.is_some_and(|m| m.thinking);
+    let mut options = vec![THINKING_NONE];
+    if supports {
+        let levels: Vec<&str> = model
+            .into_iter()
+            .flat_map(|m| m.thinking_levels.iter().map(String::as_str))
+            .filter(|level| *level != THINKING_NONE)
+            .collect();
+        if levels.is_empty() {
+            options.push(THINKING_DEFAULT);
+        } else {
+            options.extend(levels);
+        }
+    }
+
+    let selected = match config.filter(|cfg| supports && cfg.thinking) {
+        Some(cfg) if cfg.thinking_level.is_empty() => THINKING_DEFAULT,
+        Some(cfg) => cfg.thinking_level.as_str(),
+        None => THINKING_NONE,
+    };
+    (options, selected)
 }

@@ -48,4 +48,4 @@ pub(crate) use settings::{
 pub(crate) use styles::DividerState;
 pub(crate) use styles::divider;
 pub(crate) use system_prompt::{build_md_file_options, build_workspace_options};
-pub(crate) use tab_bar::{scrollable_tab_bar, tab_bar};
+pub(crate) use tab_bar::{scrollable_tab_bar, segmented_tab_bar};

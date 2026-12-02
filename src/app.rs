@@ -799,7 +799,7 @@ impl App {
         let enabled_mcp_servers: HashSet<_> = saved
             .mcp_servers
             .iter()
-            .filter(|(_, enabled)| **enabled)
+            .filter(|(_, setting)| setting.enabled)
             .map(|(name, _)| name.clone())
             .collect();
         let tools = ToolState {
@@ -810,7 +810,7 @@ impl App {
             mcp_pending: HashSet::new(),
             mcp_discovery_epoch: HashMap::new(),
             mcp_known_tools: HashMap::new(),
-            tool_list_state: ToolListState::default(),
+            tool_list_state: ToolListState::with_mcp_prefs(saved.mcp_servers.iter()),
         };
         let enabled_tools_count = tools.enabled_tools.len();
         let enabled_mcp_count = tools.enabled_mcp_servers.len();
@@ -1138,6 +1138,13 @@ impl App {
             &self.tools.enabled_tools,
             &self.tools.enabled_mcp_servers,
         );
+        let prefs = &self.tools.tool_list_state;
+        for server in &self.tools.tool_registry.mcp_servers {
+            let Some(setting) = settings.mcp_servers.get_mut(&server.name) else {
+                continue;
+            };
+            prefs.save_mcp_prefs(&server.name, setting);
+        }
         settings.user_prompt = self.prompt.user_prompt.text();
         // stdio mode is host-driven; don't persist the toggle into settings.
         if !self.acp.stdio {

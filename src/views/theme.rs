@@ -31,7 +31,7 @@ struct ModeColors {
     recessed: Color,
     /// Session header bar.
     header: Color,
-    /// Dialogs and modals.
+    /// Modal and settings-dialog cards.
     dialog: Color,
     /// Decorative borders and dividers.
     border: Color,

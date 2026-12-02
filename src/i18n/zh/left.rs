@@ -47,7 +47,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("Session", "会话"),
     // ── model config (model_config.rs) ──
     ("Open Settings", "打开设置"),
-    ("Level", "级别"),
+    ("Thinking Level", "思考级别"),
     // ── tool sections (tool_list.rs) ──
     ("MCP Tools", "MCP 工具"),
     ("Select All", "全选"),

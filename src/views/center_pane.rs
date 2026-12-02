@@ -40,8 +40,8 @@ use super::styles::{
     user_bubble_style,
 };
 use super::theme::{
-    CRABOT_DIALOG_RADIUS, color_accent, color_code_bg, color_code_border, color_code_text,
-    color_danger_text, color_dialog_bg, color_muted, color_success, color_surface,
+    CRABOT_DIALOG_RADIUS, color_accent, color_card, color_code_bg, color_code_border,
+    color_code_text, color_danger_text, color_muted, color_success, color_surface,
     color_tool_accent, thin_vertical,
 };
 use super::tool_message::{
@@ -253,7 +253,8 @@ fn dialog_delete_action(index: usize, visible: bool) -> Element<'static, CenterP
 
 fn dialog_container_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(color_dialog_bg().into()),
+        // Match the center pane so dark themes do not stack an extra card layer.
+        background: Some(color_card().into()),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -1146,7 +1147,7 @@ pub(crate) fn center_pane<'a>(
             if !turn_blocks.is_empty() {
                 content = content.push(
                     container(column(turn_blocks).spacing(8))
-                        .padding(Padding::new(10.0).top(8.0))
+                        .padding(8.0)
                         .width(Fill)
                         .boxed(),
                 );
@@ -1182,7 +1183,7 @@ pub(crate) fn center_pane<'a>(
                     column(dialog_blocks).spacing(8),
                 ]
                 .spacing(8)
-                .padding(8),
+                .padding(0),
             )
             .height(Fill)
             .direction(Direction::Vertical(

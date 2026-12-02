@@ -9,12 +9,12 @@
             qualify_tool_names: false,
         ),
         (
-            name: "codebase",
+            name: "codegraph",
             transport: Stdio(
-                cmd: "codebase-memory-mcp",
+                cmd: "codegraph serve --mcp",
                 env_vars: {},
             ),
-            qualify_tool_names: true,
+            qualify_tool_names: false,
         ),
     ],
 )

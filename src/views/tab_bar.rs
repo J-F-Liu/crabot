@@ -19,8 +19,32 @@ const TAB_RADIUS: Radius = Radius {
     bottom_left: 0.0,
 };
 
-/// Top-rounded tab button: accent when active, accent-hover on hover, surface otherwise.
-fn tab_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Standalone top-rounded tab, or a square segment joined into one control.
+#[derive(Clone, Copy)]
+enum TabVariant {
+    Classic,
+    Segmented,
+}
+
+impl TabVariant {
+    fn border(self) -> Border {
+        let radius = match self {
+            Self::Classic => TAB_RADIUS,
+            Self::Segmented => Radius::default(),
+        };
+        Border {
+            color: color_border(),
+            width: 1.0,
+            radius,
+        }
+    }
+}
+
+/// Accent when active, accent-hover on hover, surface otherwise.
+fn tab_style(
+    active: bool,
+    variant: TabVariant,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let background = if active {
@@ -30,37 +54,52 @@ fn tab_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
         } else {
             color_surface()
         };
-        let text_color = if active || hovered {
-            color_on_accent()
-        } else {
-            color_text_strong()
-        };
 
         button::Style {
             background: Some(Background::Color(background)),
-            text_color,
-            border: Border {
-                color: color_border(),
-                width: 1.0,
-                radius: TAB_RADIUS,
+            text_color: if active || hovered {
+                color_on_accent()
+            } else {
+                color_text_strong()
             },
+            border: variant.border(),
             ..button::Style::default()
         }
     }
 }
 
-/// Build a row of tabs from `(label, active, message)` triples.
+fn tab_button<'a, M: Clone + 'a>(
+    (label, active, on_press): (String, bool, M),
+    variant: TabVariant,
+) -> Element<'a, M> {
+    button(text(label).size(13))
+        .on_press(on_press)
+        .padding([4, 10])
+        .width(Length::Shrink)
+        .style(tab_style(active, variant))
+        .boxed()
+}
+
+/// Build a row of standalone tabs from `(label, active, message)` triples.
 pub(crate) fn tab_bar<'a, M: Clone + 'a>(
     tabs: impl IntoIterator<Item = (String, bool, M)>,
 ) -> Element<'a, M> {
-    row(tabs.into_iter().map(|(label, active, on_press)| {
-        button(text(label).size(13))
-            .on_press(on_press)
-            .padding([4, 10])
-            .width(Length::Shrink)
-            .style(tab_style(active))
-    }))
+    row(tabs
+        .into_iter()
+        .map(|tab| tab_button(tab, TabVariant::Classic)))
     .spacing(2)
+    .align_y(Alignment::Center)
+    .boxed()
+}
+
+/// Build a joined segmented control from `(label, active, message)` triples.
+pub(crate) fn segmented_tab_bar<'a, M: Clone + 'a>(
+    tabs: impl IntoIterator<Item = (String, bool, M)>,
+) -> Element<'a, M> {
+    row(tabs
+        .into_iter()
+        .map(|tab| tab_button(tab, TabVariant::Segmented)))
+    .spacing(-1.0) // overlap adjacent 1px borders into a single divider
     .align_y(Alignment::Center)
     .boxed()
 }
