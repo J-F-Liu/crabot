@@ -2,6 +2,7 @@
 //! target, unparsable files are moved aside, and a lock serializes
 //! read-merge-write cycles between instances.
 
+use std::fs::TryLockError;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -104,26 +105,28 @@ pub fn with_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
         }
     };
     // Only the advisory lock matters; the file's contents are unused.
-    let mut lock = fd_lock::RwLock::new(file);
     let deadline = Instant::now() + LOCK_WAIT;
-    // Named binding: the guard must outlive `f`.
-    let _guard = loop {
-        match lock.try_write() {
-            Ok(guard) => break Some(guard),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+    let locked = loop {
+        match file.try_lock() {
+            Ok(()) => break true,
+            Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     tracing::warn!(path = %path.display(), "lock still held, writing unlocked");
-                    break None;
+                    break false;
                 }
                 std::thread::sleep(LOCK_POLL);
             }
-            Err(e) => {
+            Err(TryLockError::Error(e)) => {
                 tracing::warn!(path = %path.display(), "cannot lock file: {e}");
-                break None;
+                break false;
             }
         }
     };
-    f()
+    let result = f();
+    if locked {
+        let _ = file.unlock();
+    }
+    result
 }
 
 /// Move an unparsable file aside so the next save cannot destroy it.
@@ -142,5 +145,32 @@ fn quarantine(path: &Path) {
         Err(e) => {
             tracing::error!(path = %path.display(), "failed to move unparsable file aside: {e}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn with_lock_waits_for_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ron");
+        let holder_path = path.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            with_lock(&holder_path, || {
+                ready_tx.send(()).unwrap();
+                thread::sleep(LOCK_WAIT + LOCK_POLL * 5);
+            });
+        });
+
+        ready_rx.recv().unwrap();
+        let started = Instant::now();
+        with_lock(&path, || {});
+        assert!(started.elapsed() >= LOCK_WAIT / 2);
+        holder.join().unwrap();
     }
 }

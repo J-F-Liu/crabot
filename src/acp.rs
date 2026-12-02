@@ -22,7 +22,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification, ContentBlock,
     ContentChunk, InitializeRequest, InitializeResponse, MessageId, NewSessionRequest,
     NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
@@ -115,7 +115,7 @@ pub(crate) fn events() -> BoxStream<'static, ()> {
 /// Build a fresh agent connection for each ACP client connection.
 fn build_agent_connection() -> impl ConnectTo<Client> {
     Agent
-        .builder()
+        .v1()
         .name("crabot")
         // initialize — advertise v1 only; `loadSession` stays unset (false)
         // because this bridge cannot replay session history yet.

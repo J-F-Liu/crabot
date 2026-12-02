@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use indexmap::IndexMap;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, ContentBlock, Implementation,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
     ResourceContents,
 };
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt as _};
@@ -343,7 +343,7 @@ static MCP_CONNECTIONS: LazyLock<Mutex<HashMap<String, (u64, McpConnection)>>> =
 /// State for an MCP connection.
 pub struct McpConnection {
     /// Keep the service alive so the connection persists.
-    _service: RunningService<RoleClient, ClientInfo>,
+    _service: RunningService<RoleClient, ClientConfig>,
     /// Peer handle for making tool calls / listing tools.
     pub peer: Peer<RoleClient>,
 }
@@ -392,9 +392,9 @@ pub fn has_connection(server_name: &str) -> bool {
     crate::lock(&MCP_CONNECTIONS).contains_key(server_name)
 }
 
-/// Build a `ClientInfo` for the MCP handshake.
-fn make_client_info() -> ClientInfo {
-    ClientInfo::new(
+/// Build a `ClientConfig` for the MCP handshake.
+fn make_client_config() -> ClientConfig {
+    ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::from_build_env(),
     )
@@ -430,7 +430,7 @@ impl DiscoverFailure {
 }
 
 /// Wrap a live service as a retained connection.
-fn connection(service: RunningService<RoleClient, ClientInfo>) -> McpConnection {
+fn connection(service: RunningService<RoleClient, ClientConfig>) -> McpConnection {
     McpConnection {
         peer: service.peer().clone(),
         _service: service,
@@ -474,7 +474,7 @@ async fn connect_stdio(
         .spawn()
         .map(|(proc, _)| proc)
         .map_err(|e| F::Spawn.with(format!("Spawn failed: {e}")))?;
-    let service = make_client_info()
+    let service = make_client_config()
         .serve(transport)
         .await
         .map_err(|e| F::Connect.with(format!("Handshake failed: {e}")))?;
@@ -510,7 +510,7 @@ async fn connect_http(
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(custom_headers);
     let transport = StreamableHttpClientTransport::from_config(config);
-    let service = make_client_info()
+    let service = make_client_config()
         .serve(transport)
         .await
         .map_err(|e| DiscoverFailure::Connect.with(format!("Handshake failed: {e}")))?;

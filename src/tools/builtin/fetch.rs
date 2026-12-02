@@ -247,7 +247,7 @@ fn extract_article(html: &str, url: &str) -> Option<Article> {
 /// Convert extracted article HTML to Markdown, prefixed with the title.
 fn article_markdown(article: &Article) -> Result<String, String> {
     let body = htmd::HtmlToMarkdown::new()
-        .convert(&article.content)
+        .convert(&article.content[..])
         .map_err(|e| format!("Failed to convert article HTML to Markdown: {e}"))?;
     let title = article.title.trim();
     if title.is_empty() {
