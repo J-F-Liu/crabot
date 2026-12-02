@@ -6,6 +6,7 @@ use iced::{
     widget::{Space, button, container, mouse_area, row, scrollable, svg, text},
 };
 
+use super::PANE_HEADER_HEIGHT;
 use super::icons::{
     CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE, PANEL_RIGHT_CLOSE, PANEL_RIGHT_OPEN, PLUS, icon_action,
     with_tooltip,
@@ -16,12 +17,10 @@ use crate::app::{ConversationState, SessionEndStatus, SessionTab, conversation::
 use crate::{CenterPaneEvent, ConversationEvent};
 use crabot::i18n::Lang;
 
-/// Height of the tab bar, in logical pixels.
-const BAR_HEIGHT: f32 = 30.0;
 /// Vertical padding above the tabs inside the bar (tabs extend to the bar's bottom edge).
 const BAR_VPAD: f32 = 3.0;
 /// Height of a single tab — fills the bar down to its bottom border.
-const TAB_HEIGHT: f32 = BAR_HEIGHT - BAR_VPAD;
+const TAB_HEIGHT: f32 = PANE_HEADER_HEIGHT - BAR_VPAD;
 /// Edge length of the square close button inside a tab.
 const CLOSE_SIZE: f32 = 16.0;
 /// Widget id for the tab bar scrollable — used to programmatically scroll it.
@@ -88,7 +87,7 @@ pub(crate) fn session_tabs(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(BAR_HEIGHT))
+    .height(Length::Fixed(PANE_HEADER_HEIGHT))
     .padding(Padding::new(0.0).top(BAR_VPAD).horizontal(4.0))
     .style(bordered_bar_style)
     .boxed()

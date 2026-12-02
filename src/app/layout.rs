@@ -98,6 +98,9 @@ fn set_right_pane_width(app: &mut App, width: f32) {
     app.settings.right_pane_width = width;
     if width > 0.0 {
         app.layout.right_pane_restore_width = width;
+    } else {
+        // A hidden pane drops its scroll state; drop the pinned-header mirrors too.
+        app.pane_pinned = Default::default();
     }
 }
 

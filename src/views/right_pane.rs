@@ -2,21 +2,26 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use iced::{
-    Alignment, Element, Fill, Font, Length, Widget, alignment, font, padding,
-    widget::{Space, button, column, container, row, rule, scrollable, text, toggler},
+    Alignment, Color, Element, Fill, Font, Length, Padding, Widget, alignment, font, padding,
+    widget::{
+        Space, button, column, container, opaque, row, rule, scrollable, stack, text, toggler,
+    },
 };
 
+use super::PANE_HEADER_HEIGHT;
 use super::icons;
 use super::session_tabs::localize_tab_label;
 use super::styles::{
     link_button, pane_side, primary_button, primary_toggler, secondary_button, sel_primary,
 };
 use super::theme::{
-    color_danger_text, color_info, color_muted, color_success, thin_horizontal, thin_vertical,
+    THIN_SCROLLBAR_WIDTH, color_danger_text, color_info, color_muted, color_success,
+    thin_horizontal, thin_vertical,
 };
 use crate::RightPaneEvent;
 use crate::acp::AcpState;
 use crate::app::{QueuedTask, SessionTab};
+use crate::widgets::scroll_pin::scroll_pin;
 use crabot::i18n::Lang;
 use crabot::model::{ModelConfig, TokenAmount};
 use crabot::tools::{
@@ -65,6 +70,33 @@ impl Default for PaneSections {
     }
 }
 
+/// Right-pane headers scrolled past the top, mirrored as pinned summaries.
+#[derive(Debug, Default)]
+pub(crate) struct PanePinned {
+    context_window: bool,
+    token_usage: bool,
+}
+
+impl PanePinned {
+    /// Whether `section` is pinned.
+    pub(crate) fn pinned(&self, section: PaneSection) -> bool {
+        match section {
+            PaneSection::ContextWindow => self.context_window,
+            PaneSection::TokenUsage => self.token_usage,
+            _ => false,
+        }
+    }
+
+    /// Pin or unpin a section.
+    pub(crate) fn set(&mut self, section: PaneSection, pinned: bool) {
+        match section {
+            PaneSection::ContextWindow => self.context_window = pinned,
+            PaneSection::TokenUsage => self.token_usage = pinned,
+            _ => {}
+        }
+    }
+}
+
 const BOLD: Font = Font {
     weight: font::Weight::Bold,
     ..Font::DEFAULT
@@ -80,9 +112,12 @@ fn with_trailing<'a>(
         .boxed()
 }
 
-/// Label-value row with the value right-aligned via a fill spacer.
+/// Inset label-value row with the value right-aligned.
 fn token_row<'a>(label: &'a str, value: String) -> Element<'a, RightPaneEvent> {
-    with_trailing(text(label).size(16), text(value).size(16).font(MONO))
+    inset(with_trailing(
+        text(label).size(16),
+        text(value).size(16).font(MONO),
+    ))
 }
 
 /// Token-derived display value, or an em dash when usage is unknown.
@@ -92,6 +127,29 @@ fn token_text(tokens: Option<&TokenAmount>, value: impl FnOnce(&TokenAmount) -> 
 
 fn section_header(title: Cow<'static, str>) -> Element<'static, RightPaneEvent> {
     text(title).size(14).font(BOLD).boxed()
+}
+
+/// Horizontal padding shared by content rows and pinned mirrors.
+fn content_padding() -> Padding {
+    padding::left(16).right(20)
+}
+
+/// Pad scrolled content horizontally; rules stay full-width.
+fn inset<'a>(
+    content: impl Widget<RightPaneEvent, iced::Theme, iced::Renderer> + 'a,
+) -> Element<'a, RightPaneEvent> {
+    container(content)
+        .width(Fill)
+        .padding(content_padding())
+        .boxed()
+}
+
+/// Full-width section rule that stops before the thin scrollbar.
+fn pane_rule() -> Element<'static, RightPaneEvent> {
+    container(rule::horizontal(1))
+        .width(Fill)
+        .padding(padding::right(THIN_SCROLLBAR_WIDTH))
+        .boxed()
 }
 
 /// Small text button used for the Revert / Revert All actions.
@@ -114,6 +172,69 @@ fn collapsible_header(
         section_header(title),
         collapse_toggle(expanded, section, lang),
     )
+}
+
+/// Mirror a header as a pinned summary once it crosses the viewport top.
+fn sticky_header(
+    header: Element<'static, RightPaneEvent>,
+    section: PaneSection,
+) -> Element<'static, RightPaneEvent> {
+    scroll_pin(
+        header,
+        RightPaneEvent::SectionPinned(section, true),
+        RightPaneEvent::SectionPinned(section, false),
+    )
+}
+
+/// Collapsed header mirror displayed while its section is scrolled away.
+fn pinned_header(title: Cow<'static, str>) -> Element<'static, RightPaneEvent> {
+    container(section_header(title))
+        .width(Fill)
+        .padding(content_padding().vertical(3))
+        .boxed()
+}
+
+/// Collapsed/expanded title of the context-window section.
+fn context_window_title(
+    cw: Option<u32>,
+    tokens: Option<&TokenAmount>,
+    expanded: bool,
+    lang: Lang,
+) -> Cow<'static, str> {
+    match (cw, tokens) {
+        (Some(cw), Some(tokens)) if !expanded => Cow::Owned(
+            lang.tr("Context window: {:.1}%")
+                .replace("{:.1}%", &format!("{:.1}%", tokens.context_fill_ratio(cw))),
+        ),
+        (Some(cw), _) => Cow::Owned(
+            lang.tr("Context window ({cw})")
+                .replace("{cw}", &cw.to_string()),
+        ),
+        (None, _) => Cow::Borrowed(lang.tr("Context window")),
+    }
+}
+
+/// Collapsed title of the token-usage section.
+fn token_usage_title(expanded: bool, cost: &str, lang: Lang) -> Cow<'static, str> {
+    if expanded {
+        Cow::Borrowed(lang.tr("Token Usage"))
+    } else {
+        Cow::Owned(lang.tr("Token Usage: {}").replace("{}", cost))
+    }
+}
+
+/// Current ACP server status and its display color.
+fn acp_status(acp: &AcpState, lang: Lang) -> (String, Color) {
+    if acp.stdio {
+        // Host-spawned transport — no HTTP address to show.
+        (lang.tr("stdio (host-spawned)").to_string(), color_info())
+    } else {
+        match (&acp.error, acp.running) {
+            (Some(error), _) => (error.clone(), color_danger_text()),
+            (None, true) => (format!("http://{}", acp.addr), color_success()),
+            (None, false) => (lang.tr("Starting…").to_string(), color_muted()),
+        }
+    }
 }
 
 /// Expand/collapse chevron button used by collapsible sections.
@@ -177,7 +298,6 @@ fn todo_section(todo_items: &[TodoItem], lang: Lang) -> Option<Element<'static, 
         .collect();
     Some(
         column![
-            rule::horizontal(1),
             section_header(Cow::Borrowed(lang.tr("Todo List"))),
             column(rows).spacing(3),
         ]
@@ -257,6 +377,7 @@ pub(crate) fn right_pane<'a>(
     model: Option<&ModelConfig>,
     tab: &'a SessionTab,
     sections: &PaneSections,
+    pinned: &PanePinned,
     processes: &[process::RunningProcess],
     task_queue: &'a VecDeque<QueuedTask>,
     dark_mode: bool,
@@ -264,6 +385,7 @@ pub(crate) fn right_pane<'a>(
     lang: Lang,
 ) -> Element<'a, RightPaneEvent> {
     let session = &tab.session;
+    let formatted_cost = session.formatted_cost();
     let latest_usage = session.latest_usage();
     let token_amount = latest_usage.as_ref();
     let todo_items: Vec<TodoItem> = tab
@@ -275,25 +397,24 @@ pub(crate) fn right_pane<'a>(
     let mut items: Vec<Element<'_, RightPaneEvent>> = Vec::new();
 
     // ── context window ──
-    items.push(rule::horizontal(1).boxed());
+    items.push(pane_rule());
+    // Kept in the scrolled body so the header rule never moves when ACP is on.
+    if acp.enabled {
+        let (status, color) = acp_status(acp, lang);
+        items.push(inset(text(status).size(12).color(color)));
+    }
     let cw = context_window.filter(|&cw| cw > 0);
     let expanded = sections.context_window;
     // Collapsed shows only the fill ratio; expanded shows the raw size.
-    let header = match (cw, token_amount) {
-        (Some(cw), Some(tokens)) if !expanded => lang
-            .tr("Context window: {:.1}%")
-            .replace("{:.1}%", &format!("{:.1}%", tokens.context_fill_ratio(cw))),
-        (Some(cw), _) => lang
-            .tr("Context window ({cw})")
-            .replace("{cw}", &cw.to_string()),
-        (None, _) => lang.tr("Context window").to_string(),
-    };
-    items.push(collapsible_header(
-        Cow::from(header),
-        expanded,
+    items.push(inset(sticky_header(
+        collapsible_header(
+            context_window_title(cw, token_amount, expanded, lang),
+            expanded,
+            PaneSection::ContextWindow,
+            lang,
+        ),
         PaneSection::ContextWindow,
-        lang,
-    ));
+    )));
     if expanded {
         items.push(token_row(
             lang.tr("Prompt tokens:"),
@@ -314,22 +435,17 @@ pub(crate) fn right_pane<'a>(
     }
 
     // ── cumulative token usage and cost ──
-    items.push(rule::horizontal(1).boxed());
+    items.push(pane_rule());
     let expanded = sections.token_usage;
-    items.push(collapsible_header(
-        if expanded {
-            Cow::Borrowed(lang.tr("Token Usage"))
-        } else {
-            // Collapsed shows only the session cost.
-            Cow::from(
-                lang.tr("Token Usage: {}")
-                    .replace("{}", &session.formatted_cost()),
-            )
-        },
-        expanded,
+    items.push(inset(sticky_header(
+        collapsible_header(
+            token_usage_title(expanded, &formatted_cost, lang),
+            expanded,
+            PaneSection::TokenUsage,
+            lang,
+        ),
         PaneSection::TokenUsage,
-        lang,
-    ));
+    )));
     if expanded {
         items.push(token_row(
             lang.tr("Input tokens:"),
@@ -349,11 +465,8 @@ pub(crate) fn right_pane<'a>(
                 session.tokens.cache_write.to_string(),
             ));
         }
-        items.push(token_row(
-            lang.tr("Session cost:"),
-            session.formatted_cost(),
-        ));
-        items.push(rule::horizontal(1).boxed());
+        items.push(token_row(lang.tr("Session cost:"), formatted_cost.clone()));
+        items.push(pane_rule());
         items.push(token_row(
             lang.tr("Num Requests:"),
             session.requests.to_string(),
@@ -365,14 +478,15 @@ pub(crate) fn right_pane<'a>(
 
     // ── todo items ──
     if let Some(section) = todo_section(&todo_items, lang) {
-        items.push(section);
+        items.push(pane_rule());
+        items.push(inset(section));
     }
 
     // ── running processes ──
     if !processes.is_empty() {
         let expanded = sections.processes;
-        items.push(rule::horizontal(1).boxed());
-        items.push(collapsible_header(
+        items.push(pane_rule());
+        items.push(inset(collapsible_header(
             if expanded {
                 Cow::Borrowed(lang.tr("Running Processes"))
             } else {
@@ -385,9 +499,9 @@ pub(crate) fn right_pane<'a>(
             expanded,
             PaneSection::Processes,
             lang,
-        ));
+        )));
         if expanded {
-            items.push(process_section(processes, lang));
+            items.push(inset(process_section(processes, lang)));
         }
     }
 
@@ -403,28 +517,28 @@ pub(crate) fn right_pane<'a>(
                     .replace("{}", &task_queue.len().to_string()),
             )
         };
-        items.push(rule::horizontal(1).boxed());
-        items.push(collapsible_header(
+        items.push(pane_rule());
+        items.push(inset(collapsible_header(
             header,
             expanded,
             PaneSection::TaskQueue,
             lang,
-        ));
+        )));
         if expanded {
-            items.push(task_queue_section(task_queue, lang));
+            items.push(inset(task_queue_section(task_queue, lang)));
         }
     }
 
     // ── accessed files ──
     if !session.accessed.files.is_empty() {
         let expanded = sections.accessed_files;
-        items.push(rule::horizontal(1).boxed());
-        items.push(collapsible_header(
+        items.push(pane_rule());
+        items.push(inset(collapsible_header(
             Cow::Borrowed(lang.tr("Accessed Files")),
             expanded,
             PaneSection::AccessedFiles,
             lang,
-        ));
+        )));
         if expanded {
             let files: Vec<_> = session
                 .accessed
@@ -432,26 +546,25 @@ pub(crate) fn right_pane<'a>(
                 .iter()
                 .map(|p| file_row(p, session.accessed_this_round(p)))
                 .collect();
-            items.push(column(files).spacing(2).boxed());
+            items.push(inset(column(files).spacing(2).boxed()));
         }
     }
 
     // ── modified files ──
     if !session.modified.files.is_empty() {
         let expanded = sections.modified_files;
-        items.push(rule::horizontal(1).boxed());
-        // Revert All is available only when snapshots exist and the session is
-        // idle; then the list is always shown expanded.
+        items.push(pane_rule());
+        // Revert All needs snapshots and an idle session; then always expanded.
         let show_revert_all = !tab.snapshot_files.is_empty() && !tab.running();
         let trailing: Element<RightPaneEvent> = if show_revert_all {
             revert_button(lang.tr("Revert All"), RightPaneEvent::RevertAll)
         } else {
             collapse_toggle(expanded, PaneSection::ModifiedFiles, lang)
         };
-        items.push(with_trailing(
+        items.push(inset(with_trailing(
             section_header(Cow::Borrowed(lang.tr("Modified Files"))),
             trailing,
-        ));
+        )));
         if expanded || show_revert_all {
             let tip = lang.tr("Diff snapshot vs. current file in VS Code");
             let files: Vec<_> = session
@@ -479,23 +592,55 @@ pub(crate) fn right_pane<'a>(
                     }
                 })
                 .collect();
-            items.push(column(files).spacing(2).boxed());
+            items.push(inset(column(files).spacing(2).boxed()));
         }
         if let Some(err) = &tab.modified_files_error {
-            items.push(
+            items.push(inset(
                 container(with_trailing(
                     text(err.as_str()).size(12).color(color_danger_text()),
                     revert_button("\u{00d7}", RightPaneEvent::DismissRevertError),
                 ))
-                .padding(padding::top(2))
-                .boxed(),
-            );
+                .padding(padding::top(2)),
+            ));
         }
     }
 
-    let col = column(items).spacing(8);
+    let col = column(items).spacing(8).width(Fill);
 
-    // ── top toggles: ACP Server left of Dark theme, plus a status line ──
+    // ── collapsed mirrors of headers scrolled past the top ──
+    let mut pinned_rows: Vec<Element<'_, RightPaneEvent>> = Vec::new();
+    if pinned.pinned(PaneSection::ContextWindow) {
+        pinned_rows.push(pinned_header(context_window_title(
+            cw,
+            token_amount,
+            false,
+            lang,
+        )));
+    }
+    if pinned.pinned(PaneSection::TokenUsage) {
+        pinned_rows.push(pinned_header(token_usage_title(
+            false,
+            &formatted_cost,
+            lang,
+        )));
+    }
+    if !pinned_rows.is_empty() {
+        // Mirror the section rule above the rows and close with a bottom rule.
+        pinned_rows.insert(0, rule::horizontal(1).boxed());
+        pinned_rows.push(rule::horizontal(1).boxed());
+    }
+    // Block clicks on the mirror and leave the thin scrollbar uncovered.
+    let pinned_bar = row![
+        opaque(
+            container(column(pinned_rows).spacing(2))
+                .width(Fill)
+                .style(pane_side),
+        ),
+        Space::new().width(THIN_SCROLLBAR_WIDTH),
+    ]
+    .width(Fill);
+
+    // ── top toggles ──
     fn toggle_group(
         label: &'static str,
         active: bool,
@@ -526,25 +671,12 @@ pub(crate) fn right_pane<'a>(
         ),
     ]
     .align_y(Alignment::Center)
-    .padding(padding::top(12).right(16).left(16));
-    let mut header: iced::widget::Column<Element<'a, RightPaneEvent>> = column![toggles].spacing(4);
-    if acp.enabled {
-        let (status, color) = if acp.stdio {
-            // Host-spawned transport — no HTTP address to show.
-            (lang.tr("stdio (host-spawned)").to_string(), color_info())
-        } else {
-            match (&acp.error, acp.running) {
-                (Some(error), _) => (error.clone(), color_danger_text()),
-                (None, true) => (format!("http://{}", acp.addr), color_success()),
-                (None, false) => (lang.tr("Starting…").to_string(), color_muted()),
-            }
-        };
-        header = header.push(
-            container(text(status).size(12).color(color))
-                .padding(padding::left(16).right(16))
-                .boxed(),
-        );
-    }
+    .padding(padding::right(16).left(16));
+    // Match the tab bar's height for a continuous top edge.
+    let header = container(toggles)
+        .width(Fill)
+        .height(Length::Fixed(PANE_HEADER_HEIGHT))
+        .align_y(alignment::Vertical::Center);
 
     let footer = container(
         button(text(lang.tr("Restart")).size(14))
@@ -556,11 +688,17 @@ pub(crate) fn right_pane<'a>(
     .align_x(alignment::Horizontal::Center)
     .padding(padding::bottom(12));
 
-    let body: Element<'_, RightPaneEvent> =
-        scrollable(container(col.padding(padding::all(20).left(16).top(8))))
+    // Keep the scrollable's tree slot stable so pinning never resets its offset.
+    let scrolled: Element<'_, RightPaneEvent> =
+        scrollable(container(col).padding(padding::bottom(20)))
             .direction(thin_vertical())
             .height(Fill)
             .boxed();
+    let body: Element<'_, RightPaneEvent> = stack![scrolled, pinned_bar.boxed()]
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .boxed();
 
     container(column![header, body, footer])
         .width(Length::Fixed(pane_width))

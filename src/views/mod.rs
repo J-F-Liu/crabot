@@ -20,6 +20,9 @@ pub mod tool_view;
 pub mod update;
 pub mod user_prompt;
 
+/// Height of the top bar shared by the center tab bar and the right pane header.
+pub(crate) const PANE_HEADER_HEIGHT: f32 = 30.0;
+
 // Re-export the style functions for external callers.
 pub(crate) use styles::{
     muted_dropdown_style, primary_button, primary_checkbox, primary_toggler, secondary_button,
@@ -36,7 +39,7 @@ pub(crate) use left_pane::left_pane;
 pub(crate) use modal::{
     delete_dialog_modal, revert_all_modal, stop_subtask_modal, workspace_modal,
 };
-pub(crate) use right_pane::{PaneSection, PaneSections, right_pane};
+pub(crate) use right_pane::{PanePinned, PaneSection, PaneSections, right_pane};
 pub(crate) use search_bar::SearchEvent;
 pub(crate) use settings::{
     NEW_LABEL_INPUT_ID, NEW_MODEL_ID_INPUT_ID, NEW_PROVIDER_NAME_INPUT_ID, SettingsEvent,

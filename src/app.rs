@@ -21,8 +21,8 @@ use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 use prompt::FilepathEntry;
 
 use crate::views::{
-    DividerState, PaneSection, PaneSections, center_pane, divider, left_pane, right_pane,
-    session_list::SessionEntry, theme, tool_list::ToolListState,
+    DividerState, PanePinned, PaneSection, PaneSections, center_pane, divider, left_pane,
+    right_pane, session_list::SessionEntry, theme, tool_list::ToolListState,
 };
 use crate::widgets::selection_scope::selection_scope;
 use crate::widgets::textarea::{self, TextArea};
@@ -443,6 +443,8 @@ pub(crate) struct App {
     pub settings_dialog: crate::views::SettingsState,
     /// Right-pane section expand/collapse state, shared across all tabs.
     pub pane_sections: PaneSections,
+    /// Right-pane headers scrolled past the top, mirrored as pinned summaries.
+    pub pane_pinned: PanePinned,
     /// Running-process snapshot shown in the right pane, refreshed once per
     /// registry change via [`Message::ProcessTick`].
     pub running_processes: Vec<tools::process::RunningProcess>,
@@ -705,6 +707,8 @@ pub(crate) enum RightPaneEvent {
     DismissRevertError,
     /// Expand or collapse a right-pane section.
     ToggleSection(PaneSection),
+    /// A section header crossed the scroll viewport's top edge.
+    SectionPinned(PaneSection, bool),
 }
 
 // ── Root Message ──────────────────────────────────────────────────
@@ -732,6 +736,8 @@ pub(crate) enum Message {
     DismissRevertError,
     /// Expand or collapse a right-pane section.
     TogglePaneSection(PaneSection),
+    /// Pin or unpin a right-pane section header scrolled past the top.
+    PaneSectionPinned(PaneSection, bool),
     /// Managed process started/exited; refresh the cached right-pane list.
     ProcessTick,
     /// Emitted at each local midnight to refresh date-dependent state.
@@ -897,6 +903,7 @@ impl App {
             settings_saved,
             settings_dialog: crate::views::SettingsState::default(),
             pane_sections: PaneSections::default(),
+            pane_pinned: PanePinned::default(),
             running_processes: Vec::new(),
             acp: crate::acp::AcpState::new(acp_server_enabled),
             snapshot_locks: HashMap::new(),
@@ -1040,6 +1047,10 @@ impl App {
                     PaneSection::ModifiedFiles => &mut self.pane_sections.modified_files,
                 };
                 *expanded = !*expanded;
+                Task::none()
+            }
+            Message::PaneSectionPinned(section, pinned) => {
+                self.pane_pinned.set(section, pinned);
                 Task::none()
             }
             // Refresh the cached list once per registry change; the view
@@ -1301,6 +1312,7 @@ impl App {
                     model,
                     self.conversation.viewing(),
                     &self.pane_sections,
+                    &self.pane_pinned,
                     &self.running_processes,
                     &self.conversation.task_queue,
                     theme::is_dark(),
@@ -1317,6 +1329,9 @@ impl App {
                     RightPaneEvent::OpenDiff(path) => Message::OpenDiff(path),
                     RightPaneEvent::DismissRevertError => Message::DismissRevertError,
                     RightPaneEvent::ToggleSection(section) => Message::TogglePaneSection(section),
+                    RightPaneEvent::SectionPinned(section, pinned) => {
+                        Message::PaneSectionPinned(section, pinned)
+                    }
                     RightPaneEvent::ToggleAcpServer(enabled) => {
                         Message::Acp(crate::acp::AcpMessage::Toggle(enabled))
                     }

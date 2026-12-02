@@ -374,8 +374,13 @@ pub(crate) fn current_themes() -> (Theme, Theme) {
     (theme, markdown)
 }
 
+/// Width of the thin scrollbars used across the UI.
+pub(crate) const THIN_SCROLLBAR_WIDTH: f32 = 4.0;
+
 fn thin_scrollbar() -> Scrollbar {
-    Scrollbar::new().width(4).scroller_width(4)
+    Scrollbar::new()
+        .width(THIN_SCROLLBAR_WIDTH)
+        .scroller_width(THIN_SCROLLBAR_WIDTH)
 }
 
 /// Thin vertical scrollbar direction for all scrollable widgets.
