@@ -507,7 +507,7 @@ impl CustomTool {
     }
 
     /// Environment variables referenced by this tool's request templates.
-    fn referenced_env_names(&self) -> Vec<String> {
+    pub(crate) fn referenced_env_names(&self) -> Vec<String> {
         let ToolKind::Http(request) = &self.kind else {
             return Vec::new();
         };

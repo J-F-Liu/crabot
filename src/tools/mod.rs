@@ -73,6 +73,7 @@ pub use tool::{
 pub use schema::{decode_stringified_args, make_strict_schema};
 
 // ── registry ────────────────────────────────────────────────────────
+pub(crate) use registry::BUILTIN_NAMES;
 pub use registry::{ToolRegistry, build_tools, unknown_tool_message};
 
 // ── cargo registry ──────────────────────────────────────────────────
@@ -114,6 +115,9 @@ pub use limits::{
 
 // ── proxy ───────────────────────────────────────────────────────────
 pub use proxy::{configure_proxy, llm_proxy_enabled, tools_proxy_active};
+
+// ── http ────────────────────────────────────────────────────────────
+pub(crate) use http::ensure_http_url;
 
 // ── exec ────────────────────────────────────────────────────────────
 #[cfg(windows)]

@@ -12,19 +12,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            binary: crabot
             archive: crabot-linux-x86_64.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
-            binary: crabot
             archive: crabot-macos-aarch64.tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
-            binary: crabot
             archive: crabot-macos-x86_64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            binary: crabot.exe
             archive: crabot-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
 
@@ -45,18 +41,18 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --bins --target ${{ matrix.target }}
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czf ${{ github.workspace }}/${{ matrix.archive }} ${{ matrix.binary }}
+          tar -czf ${{ github.workspace }}/${{ matrix.archive }} crabot crabot-config-check
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         run: |
-          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.binary }} -DestinationPath ${{ matrix.archive }}
+          Compress-Archive -Path 'target/${{ matrix.target }}/release/crabot.exe','target/${{ matrix.target }}/release/crabot-config-check.exe' -DestinationPath ${{ matrix.archive }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -1,4 +1,4 @@
-// build.rs — Embed assets/images/icon.ico as a Windows executable icon resource.
+// build.rs — Embed assets/images/icon.ico in the crabot Windows executable.
 
 use std::env;
 
@@ -10,5 +10,5 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/images/icon.ico");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/images/icon.ico");
-    res.compile().unwrap();
+    res.compile_for("crabot").unwrap();
 }

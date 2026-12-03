@@ -38,6 +38,7 @@ A single window with a resizable left pane (model config, system-prompt sections
 | `src/chat.rs`, `src/session.rs`                       | Conversation UI types; timestamped history, JSONL persistence, todos     |
 | `src/model.rs`, `src/model_database.rs`               | Model/provider/task-model types; embedded model database generated from models.dev/models-cn |
 | `src/settings.rs`, `src/setup.rs`, `src/workspace.rs` | Persisted settings; first-boot seeding and logging; workspace scanning   |
+| `src/config.rs`, `src/bin/crabot-config-check.rs`     | Read-only config validation and its console checker                      |
 | `src/user.rs`, `src/i18n.rs`, `src/fonts.rs`          | Work modes, user prompt, and attachments; translations; CJK font handling |
 | `src/acp.rs`                                          | ACP bridge for external editor clients                                   |
 | `assets/`                                             | Bundled preambles, skills, default config, images                        |

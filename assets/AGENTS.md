@@ -2,7 +2,7 @@
 
 Crabot is a native desktop coding agent written in Rust. Its configuration lives in `~/.crabot/`, which is also the suggested default workspace (`$HOME/.crabot/` on Linux/macOS, `%USERPROFILE%\.crabot\` on Windows).
 
-This file guides an agent that edits Crabot's configuration directly: read the file before changing it, keep its RON valid, preserve everything you were not asked to change, and restart Crabot so the change takes effect.
+This file guides an agent that edits Crabot's configuration directly: read the file before changing it, keep its RON valid, run `crabot-config-check` after RON edits, preserve everything you were not asked to change, and restart Crabot so the change takes effect.
 
 ## Configuration files
 
@@ -36,7 +36,7 @@ This file guides an agent that edits Crabot's configuration directly: read the f
    - unknown keys are silently ignored, so a misspelled field does not fail the load; check names against this guide.
 4. **Use absolute paths and resolve `$HOME` yourself.** `read`, `write`, and `edit` do not expand `~` or environment variables. Run `echo "$HOME"` with the `bash` tool once, then use the printed path.
 5. **Keep secrets out of files when possible.** In `models.ron`, `api_key` is an environment variable name when that variable exists and a literal key otherwise. In HTTP custom tools, `{env.VAR}` reads an environment variable. MCP headers have no environment template, so warn the user before writing a key there.
-6. **Verify from the files and logs.** Re-read the edited file, and after restarting check `logs/crabot.log.<date>` for a parse error.
+6. **Verify before restarting.** After editing any config RON file, run `crabot-config-check` (`crabot-config-check.exe` on Windows). It checks all four files without modifying them and reports invalid RON, unknown fields, and unusable custom tools, MCP servers, and model references to stdout; it exits nonzero on any error. Files reported as `MISSING` will be created on first launch and are not errors. Rerun until it exits `0`, then restart and check `logs/crabot.log.<date>` for runtime failures the checker cannot see, such as an unreachable MCP server, a missing command, or a `{env.VAR}` the app's environment does not provide.
 
 ## models.ron
 
@@ -140,7 +140,7 @@ Custom tools are CLI commands or HTTP API calls exposed to the model under a cho
 
 ### Activate and test
 
-1. Template mistakes are not detected at startup and surface only when the tool is called; test the rendered command or request manually before relying on it.
+1. Run `crabot-config-check` after editing `tools.ron`; it can catch and report template errors. Also test the rendered command or request manually.
 2. Restart Crabot. A new custom tool is enabled by default for sessions started afterwards; a session keeps the tools it last sent, so start a new session to use it. The enabled set comes from `agent_tools`, where a missing custom tool defaults to enabled.
 
 ## MCP servers (mcp.ron)

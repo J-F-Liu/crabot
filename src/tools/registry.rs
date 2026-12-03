@@ -12,6 +12,38 @@ use super::builtin::{
 use super::tool::{Tool, ToolRef};
 use super::{custom, mcp};
 
+/// Declare the built-in tools once, generating [`BUILTIN_NAMES`] alongside them.
+macro_rules! builtin_tools {
+    ($todo:ident; $($name:literal => $tool:expr),+ $(,)?) => {
+        /// Names of the built-in tools, in registry order.
+        pub(crate) const BUILTIN_NAMES: &[&str] = &[$($name),+];
+
+        /// The built-in tools, in registry order.
+        fn builtin_tools($todo: &todo::TodoList) -> Vec<ToolRef> {
+            vec![$($tool),+]
+        }
+    };
+}
+
+builtin_tools! {
+    todo_items; // name of the generated fn's shared todo list parameter
+    "read" => Arc::new(read::ReadTool),
+    "write" => Arc::new(write::WriteTool),
+    "edit" => Arc::new(edit::EditTool),
+    "find" => Arc::new(find::FindTool),
+    "search" => Arc::new(search::SearchTool),
+    "bash" => Arc::new(bash::BashTool),
+    "process" => Arc::new(process::ProcessTool),
+    "ask" => Arc::new(ask::AskTool),
+    "todo" => Arc::new(todo::TodoTool::new(Arc::clone(todo_items))),
+    "task" => Arc::new(task::TaskTool),
+    "renew" => Arc::new(renew::RenewTool),
+    "fetch" => Arc::new(fetch::FetchTool),
+    "screenshot" => Arc::new(screenshot::ScreenshotTool),
+    "send_input" => Arc::new(send_input::SendInputTool),
+    "crate_source" => Arc::new(crate_source::CrateSourceTool),
+}
+
 /// Owned registry of all tools (built-in, custom, and MCP-discovered).
 pub struct ToolRegistry {
     pub builtin: Vec<ToolRef>,
@@ -28,27 +60,10 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     /// Create a new registry pre-populated with the fifteen built-in tools.
     pub fn new() -> Self {
-        let todo_items: todo::TodoList = todo::create_todo_list(Vec::new());
-        let builtin: Vec<ToolRef> = vec![
-            Arc::new(read::ReadTool),
-            Arc::new(write::WriteTool),
-            Arc::new(edit::EditTool),
-            Arc::new(find::FindTool),
-            Arc::new(search::SearchTool),
-            Arc::new(bash::BashTool),
-            Arc::new(process::ProcessTool),
-            Arc::new(ask::AskTool),
-            Arc::new(todo::TodoTool::new(Arc::clone(&todo_items))),
-            Arc::new(task::TaskTool),
-            Arc::new(renew::RenewTool),
-            Arc::new(fetch::FetchTool),
-            Arc::new(screenshot::ScreenshotTool),
-            Arc::new(send_input::SendInputTool),
-            Arc::new(crate_source::CrateSourceTool),
-        ];
+        let todo_items = todo::create_todo_list(Vec::new());
         Self {
-            builtin_names: builtin.iter().map(|t| t.name().to_string()).collect(),
-            builtin,
+            builtin: builtin_tools(&todo_items),
+            builtin_names: BUILTIN_NAMES.iter().map(|name| name.to_string()).collect(),
             custom: Vec::new(),
             mcp: Vec::new(),
             custom_names: Vec::new(),
@@ -60,7 +75,7 @@ impl ToolRegistry {
     /// Replace the custom tools, dropping names already owned by a built-in.
     pub fn register_custom(&mut self, mut tool_list: custom::ToolList) {
         tool_list.custom_tools.retain(|tool| {
-            let shadowed = self.builtin_names.contains(&tool.name);
+            let shadowed = BUILTIN_NAMES.contains(&tool.name.as_str());
             if shadowed {
                 tracing::warn!(
                     tool = %tool.name,
@@ -101,7 +116,7 @@ impl ToolRegistry {
 
     /// Whether a built-in, custom, or MCP tool other than `except_server` claims `name`.
     fn claims_name(&self, name: &str, except_server: Option<&str>) -> bool {
-        self.builtin_names.iter().any(|n| n == name)
+        BUILTIN_NAMES.contains(&name)
             || self.custom_names.iter().any(|n| n == name)
             || self
                 .mcp
