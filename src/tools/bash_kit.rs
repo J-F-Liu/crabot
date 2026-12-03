@@ -2612,33 +2612,148 @@ async fn build_vfs(
 /// Commands that print the files they name; `sed` needs its own option walk.
 const PRINT_COMMANDS: &[&str] = &["cat", "head", "tail", "less", "more", "nl", "tac"];
 
-/// Workspace files whose text a script printed, from the literal arguments of
-/// its content-printing commands. Deliberately incomplete: variables, globs,
-/// and `cd`-relative paths are skipped.
+/// Replayed shell cwd; `current` is `None` once a dynamic `cd` hides it.
+#[derive(Clone)]
+struct Cwd {
+    current: Option<PathBuf>,
+    previous: Option<PathBuf>,
+}
+
+impl Cwd {
+    /// Replay one literal `cd`; a dynamic or invalid target hides the cwd.
+    fn apply_cd(&mut self, command: &AnalyzedCommand, mounts: &[RealMount], home: Option<&Path>) {
+        let next = command
+            .literal_args()
+            .and_then(|args| match cd_target(&args)? {
+                CdTarget::Home => home.map(Path::to_path_buf),
+                CdTarget::Previous => self.previous.clone(),
+                CdTarget::Dir(dir) => operand_host_path(dir, self.current.as_deref(), mounts, home),
+            });
+        self.previous = self.current.take();
+        self.current = next;
+    }
+}
+
+/// Files printed by content commands, replaying literal `cd`s in source order.
+/// Variables, globs, and non-literal `cd` targets remain unsupported.
 fn printed_files(analysis: &ScriptAnalysis, workspace: &Path, mounts: &[RealMount]) -> Vec<String> {
     let Ok(root) = dunce::canonicalize(workspace) else {
         return Vec::new();
     };
+    let home = home_host_path();
     let mut files = Vec::new();
     let mut seen = HashSet::new();
+    let mut direct = Cwd {
+        current: Some(root.clone()),
+        previous: None,
+    };
+    // A substitution runs in a child shell: its cwd changes must not leak out.
+    let mut substitution: Option<Cwd> = None;
     for command in &analysis.commands {
-        // A function body may never run, so its arguments prove nothing.
+        // A function body may never run.
         if command.context == CommandPlacement::FunctionBody {
             continue;
         }
-        let Some(operands) = file_operands(command) else {
-            continue;
+        let substituted = command.context == CommandPlacement::Substitution;
+        let scope = if substituted {
+            substitution.get_or_insert_with(|| direct.clone())
+        } else {
+            &mut direct
         };
-        for arg in operands {
-            let Some(path) = arg_file(arg, workspace, mounts, &root) else {
-                continue;
-            };
-            if files.len() < MAX_TRACKED_FILES && seen.insert(path.clone()) {
-                files.push(path);
+        if command.name.as_deref() == Some("cd") {
+            scope.apply_cd(command, mounts, home.as_deref());
+        } else if let Some(operands) = file_operands(command) {
+            for arg in operands {
+                let Some(path) = arg_file(
+                    arg,
+                    scope.current.as_deref(),
+                    mounts,
+                    home.as_deref(),
+                    &root,
+                ) else {
+                    continue;
+                };
+                if files.len() < MAX_TRACKED_FILES && seen.insert(path.clone()) {
+                    files.push(path);
+                }
             }
+        }
+        if !substituted {
+            substitution = None;
         }
     }
     files
+}
+
+/// Destination of a literal `cd`.
+enum CdTarget<'a> {
+    Home,
+    Previous,
+    Dir(&'a str),
+}
+
+/// Target of a literal `cd`; `None` for a usage error or unknown option.
+fn cd_target<'a>(args: &[&'a str]) -> Option<CdTarget<'a>> {
+    let mut operand = None;
+    let mut previous = false;
+    let mut options = true;
+    for arg in args {
+        if options {
+            match *arg {
+                "--" => options = false,
+                "-L" | "-P" | "-e" | "-@" => {}
+                "-" => {
+                    previous = true;
+                    options = false;
+                }
+                flag if flag.starts_with('-') => return None,
+                dir => {
+                    operand = Some(dir);
+                    options = false;
+                }
+            }
+        } else if operand.replace(*arg).is_some() {
+            return None;
+        }
+    }
+    match (previous, operand) {
+        (true, None) => Some(CdTarget::Previous),
+        (true, Some(_)) => None,
+        (false, None) => Some(CdTarget::Home),
+        (false, Some(dir)) => Some(CdTarget::Dir(dir)),
+    }
+}
+
+/// Host path of a literal operand, expanding `~` and resolving mounts/`base`.
+fn operand_host_path(
+    arg: &str,
+    base: Option<&Path>,
+    mounts: &[RealMount],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if arg.is_empty() {
+        return None;
+    }
+    if arg.starts_with('~') {
+        return tilde_path(arg, home);
+    }
+    let path = Path::new(arg);
+    if arg.starts_with('/') {
+        mount_table::host_path_of(&normalize_path(path), mounts, cfg!(windows))
+    } else if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        base.map(|base| base.join(path))
+    }
+}
+
+/// `~`/`~/…` from the seeded HOME; `None` for `~user` or a missing home.
+fn tilde_path(arg: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = match arg.strip_prefix('~')? {
+        "" => "",
+        rest => rest.strip_prefix('/')?,
+    };
+    home.map(|home| home.join(rest))
 }
 
 /// File operands of a tracked printing command, or `None` when untracked.
@@ -2726,16 +2841,15 @@ fn sed_file_operands(args: &[Option<String>]) -> Option<Vec<&str>> {
     Some(operands.into_iter().skip(skip).collect())
 }
 
-/// Workspace-relative path of a literal argument that resolves to a file under `root`.
-fn arg_file(arg: &str, workspace: &Path, mounts: &[RealMount], root: &Path) -> Option<String> {
-    let path = Path::new(arg);
-    let host = if arg.starts_with('/') {
-        mount_table::host_path_of(&normalize_path(path), mounts, cfg!(windows))?
-    } else if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        workspace.join(path)
-    };
+/// Workspace-relative path of a literal operand under `root`, via `cwd`.
+fn arg_file(
+    arg: &str,
+    cwd: Option<&Path>,
+    mounts: &[RealMount],
+    home: Option<&Path>,
+    root: &Path,
+) -> Option<String> {
+    let host = operand_host_path(arg, cwd, mounts, home)?;
     let host = dunce::canonicalize(host).ok()?;
     let relative = host.strip_prefix(root).ok().filter(|_| host.is_file())?;
     let path = super::convert_path_to_unix_style(relative);
