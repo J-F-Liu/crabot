@@ -204,6 +204,8 @@ pub fn ensure_default_files() {
     seed_bundled_file(&crabot_dir, "tools.ron");
     seed_bundled_file(&crabot_dir, "mcp.ron");
     seed_bundled_file(&crabot_dir, "settings.ron");
+    // The default workspace's agent guide; user edits survive upgrades.
+    seed_bundled_file(&crabot_dir, "AGENTS.md");
 }
 
 /// Copy missing files from a bundled `assets/<name>` directory into
