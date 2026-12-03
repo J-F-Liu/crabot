@@ -72,12 +72,47 @@ fn is_retryable_reqwest(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
 }
 
+/// Provider error type for an exhausted quota that retrying cannot fix.
+const EXCEEDED_QUOTA_TYPE: &str = "exceeded_current_quota_error";
+
+/// Whether the body names an exhausted quota (`error.type`, else top-level `type`).
+fn is_exceeded_quota_body(body: &serde_json::Value) -> bool {
+    body.pointer("/error/type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| body.get("type").and_then(serde_json::Value::as_str))
+        == Some(EXCEEDED_QUOTA_TYPE)
+}
+
+/// Raw text body carried by a failed provider response, when genai kept one.
+fn response_body(e: &genai::Error) -> Option<&str> {
+    match e {
+        genai::Error::HttpError { body, .. } => Some(body),
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::ResponseFailedStatus { body, .. } => Some(body),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a 429 says the quota is exhausted, so retrying cannot help.
+fn is_exceeded_quota(e: &genai::Error) -> bool {
+    e.status()
+        .is_some_and(|status| status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        && response_body(e)
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+            .is_some_and(|body| is_exceeded_quota_body(&body))
+}
+
 /// Whether an SSE `error` payload carries a retryable code.
 /// The code may sit at the top level or under `error`, as a number or a string.
+/// An exhausted-quota type is never retryable.
 fn is_retryable_body(body: &serde_json::Value) -> bool {
-    body_error_code(body)
-        .and_then(|code| code.trim().parse().ok())
-        .is_some_and(is_retryable_code)
+    !is_exceeded_quota_body(body)
+        && body_error_code(body)
+            .and_then(|code| code.trim().parse().ok())
+            .is_some_and(is_retryable_code)
 }
 
 /// What the retry layer should do with a transient failure.
@@ -98,6 +133,10 @@ pub(super) fn retry_hint(e: &genai::Error) -> Option<RetryHint> {
         return retry_hint(inner);
     }
     let headers = e.headers();
+    // A 429 quota exhaustion never recovers by waiting, whatever the headers say.
+    if is_exceeded_quota(e) {
+        return None;
+    }
     // `x-should-retry` overrides the status heuristic in both directions.
     let retryable = match headers.and_then(should_retry_header) {
         Some(decision) => decision,
@@ -210,12 +249,9 @@ fn provider_reason(error: &genai::Error) -> Option<String> {
                 (reason, code) => reason.or(code),
             }
         }
-        genai::Error::HttpError { body, .. } => reason_from_text(body),
-        genai::Error::WebModelCall { webc_error, .. }
-        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
-            genai::webc::Error::ResponseFailedStatus { body, .. } => reason_from_text(body),
-            _ => None,
-        },
+        genai::Error::HttpError { .. }
+        | genai::Error::WebModelCall { .. }
+        | genai::Error::WebAdapterCall { .. } => response_body(error).and_then(reason_from_text),
         genai::Error::ChatResponseGeneration { cause, .. }
         | genai::Error::WebStream { cause, .. } => last_line(cause),
         _ => None,
