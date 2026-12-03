@@ -1,5 +1,7 @@
 //! Assembles the system prompt from the enabled left-pane sections.
 
+use crabot::tools::ToolRegistry;
+
 use crate::app::prompt;
 use crate::app::{PromptOptions, PromptWorkspaceState};
 
@@ -7,11 +9,15 @@ use crate::app::{PromptOptions, PromptWorkspaceState};
 const DEFAULT_PROMPT: &str = "You are a helpful software engineer assistant.";
 
 /// Build the prompt for `options`, reading the selected preamble and skills.
-pub(crate) fn build(state: &PromptWorkspaceState, options: &PromptOptions) -> String {
+pub(crate) fn build(
+    state: &PromptWorkspaceState,
+    options: &PromptOptions,
+    registry: &ToolRegistry,
+) -> String {
     let preamble = options
         .preamble_enabled
         .then(|| prompt::load_prompt_file(&state.preamble_options, &options.selected_preamble));
-    compose(state, options, preamble.as_deref())
+    compose(state, options, preamble.as_deref(), registry)
 }
 
 /// Like [`build`], but with a caller-provided preamble (`None` omits it).
@@ -22,6 +28,7 @@ pub(crate) fn compose(
     state: &PromptWorkspaceState,
     options: &PromptOptions,
     preamble: Option<&str>,
+    registry: &ToolRegistry,
 ) -> String {
     let mut prompt = String::new();
     if let Some(content) = preamble {
@@ -39,6 +46,12 @@ pub(crate) fn compose(
             &mut prompt,
             &prompt::load_prompt_files(&state.skills_options, &options.selected_skills),
         );
+    }
+    // Enabled MCP servers inject their usage guidance into the prompt.
+    for server in &registry.mcp_servers {
+        if options.enabled_mcp_servers.contains(&server.name) {
+            push_section(&mut prompt, &server.prompt);
+        }
     }
     if options.workspace_enabled && options.workspace.is_dir() {
         let path = crabot::tools::convert_path_to_unix_style(&options.workspace);

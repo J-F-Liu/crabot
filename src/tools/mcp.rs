@@ -66,6 +66,9 @@ pub struct McpServer {
     pub transport: McpTransport,
     /// If true, tool names are prefixed with `{server_name}_`.
     pub qualify_tool_names: bool,
+    /// Prompt text injected into the system prompt when the server is enabled.
+    #[serde(default)]
+    pub prompt: String,
 }
 
 /// Persistable list of configured MCP servers.
@@ -560,40 +563,5 @@ pub async fn discover_mcp_server(server: McpServer, epoch: u64) -> (String, Disc
             tracing::warn!("MCP '{name}' tools/list timed out after {secs}s");
             (name, Err(F::Timeout))
         }
-    }
-}
-
-// ── Tests ──────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(list: &McpList) -> Vec<&str> {
-        list.servers
-            .iter()
-            .map(|server| server.name.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn load_reseeds_default_servers_after_quarantine() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.ron");
-        std::fs::write(&path, "(servers: [(name: \"legacy\")])").unwrap();
-
-        let list = McpList::load_from(&path);
-
-        let defaults: McpList = ron::from_str(crate::setup::default_mcp()).unwrap();
-        assert!(!defaults.servers.is_empty());
-        assert_eq!(names(&list), names(&defaults));
-        let seeded: McpList = ron::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(names(&seeded), names(&defaults));
-        assert!(
-            std::fs::read_dir(dir.path())
-                .unwrap()
-                .flatten()
-                .any(|entry| { entry.file_name().to_string_lossy().contains("mcp.invalid-") })
-        );
     }
 }

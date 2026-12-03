@@ -847,9 +847,14 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
     }
     // Compose from the tab's own options, not the live pane's.
     let tab_options = &app.conversation.session_tabs[tab_pos].pane;
-    let system_prompt = preamble
-        .as_deref()
-        .map(|preamble| system::compose(&app.prompt, tab_options, Some(preamble)));
+    let system_prompt = preamble.as_deref().map(|preamble| {
+        system::compose(
+            &app.prompt,
+            tab_options,
+            Some(preamble),
+            &app.tools.tool_registry,
+        )
+    });
     let user_prompt = UserPrompt::new(None, spawn.prompt, spawn.workspace_tree);
     launch_dialog(app, tab_pos, &spawn.model, user_prompt, system_prompt)
 }
@@ -1281,7 +1286,7 @@ pub(crate) fn start_dialog(
     // Needs `&app`, so build it before re-borrowing the tab below.
     let system_prompt = match system_prompt_override {
         Some(override_prompt) => override_prompt,
-        None => system::build(&app.prompt, &options),
+        None => system::build(&app.prompt, &options, &app.tools.tool_registry),
     };
 
     // Re-borrow for the remaining setup.

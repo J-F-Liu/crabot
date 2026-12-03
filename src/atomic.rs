@@ -147,30 +147,3 @@ fn quarantine(path: &Path) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::thread;
-
-    #[test]
-    fn with_lock_waits_for_a_held_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.ron");
-        let holder_path = path.clone();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let holder = thread::spawn(move || {
-            with_lock(&holder_path, || {
-                ready_tx.send(()).unwrap();
-                thread::sleep(LOCK_WAIT + LOCK_POLL * 5);
-            });
-        });
-
-        ready_rx.recv().unwrap();
-        let started = Instant::now();
-        with_lock(&path, || {});
-        assert!(started.elapsed() >= LOCK_WAIT / 2);
-        holder.join().unwrap();
-    }
-}

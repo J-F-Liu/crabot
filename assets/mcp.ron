@@ -15,6 +15,7 @@
                 env_vars: {},
             ),
             qualify_tool_names: false,
+            prompt: "`codegraph_explore` tool's `projectPath` param accept Windows style drive letter, e.g. `D:/Rust/project`, don't pass MSYS style like `/d/Rust/project`.",
         ),
     ],
 )

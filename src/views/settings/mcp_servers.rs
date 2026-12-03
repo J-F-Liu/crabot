@@ -319,6 +319,7 @@ pub(super) fn update(state: &mut SettingsState, event: McpEvent) {
                     env_vars: IndexMap::new(),
                 },
                 qualify_tool_names: false,
+                prompt: String::new(),
             });
             state.expanded_mcp = Some(state.working_mcp.servers.len() - 1);
         }

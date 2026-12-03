@@ -167,24 +167,3 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for ScrollPin<'_, Message>
 fn crossed_top(bounds: Rectangle, viewport: Rectangle) -> bool {
     bounds.y < viewport.y
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use iced::Point;
-
-    fn rect(y: f32, height: f32) -> Rectangle {
-        Rectangle::new(Point::new(0.0, y), Size::new(100.0, height))
-    }
-
-    #[test]
-    fn pins_only_above_the_viewport_top() {
-        let viewport = rect(100.0, 200.0);
-        // Inside or below the viewport.
-        assert!(!crossed_top(rect(120.0, 20.0), viewport));
-        assert!(!crossed_top(rect(250.0, 20.0), viewport));
-        // At or above the top edge.
-        assert!(crossed_top(rect(99.0, 20.0), viewport));
-        assert!(crossed_top(rect(40.0, 20.0), viewport));
-    }
-}

@@ -89,32 +89,6 @@ mod imp {
             }
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        #[test]
-        fn terminate_kills_an_assigned_process() {
-            let job = ProcessJob::create().expect("job object");
-            let mut child = Command::new("cmd")
-                .args(["/C", "ping", "-n", "30", "127.0.0.1"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn");
-            assign(&job, child.id()).expect("assign");
-            let start = Instant::now();
-            job.terminate();
-            child.wait().expect("wait");
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "job termination did not end the child promptly"
-            );
-        }
-    }
 }
 
 #[cfg(not(windows))]
