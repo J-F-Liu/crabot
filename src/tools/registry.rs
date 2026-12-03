@@ -111,13 +111,40 @@ impl ToolRegistry {
                 .any(|tool| tool.name == name)
     }
 
-    /// Names of the tools listed for `server`, empty when it is not listed yet.
-    pub fn mcp_tool_names(&self, server: &str) -> HashSet<String> {
+    /// Tools listed for `server`, or `None` while it has no listing.
+    fn mcp_group(&self, server: &str) -> Option<&[mcp::McpTool]> {
         self.mcp
             .iter()
             .find(|(name, _)| name == server)
-            .map(|(_, tools)| tools.iter().map(|t| t.name.clone()).collect())
+            .map(|(_, tools)| tools.as_slice())
+    }
+
+    /// Names of the tools listed for `server`, empty when it is not listed yet.
+    pub fn mcp_tool_names(&self, server: &str) -> HashSet<String> {
+        self.mcp_group(server)
+            .map(|tools| tools.iter().map(|t| t.name.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Whether any of `server`'s own listed tools is in `enabled`; a name
+    /// another built-in, custom, or MCP tool claims does not count.
+    pub fn mcp_server_has_enabled_tools(&self, server: &str, enabled: &HashSet<String>) -> bool {
+        self.mcp_group(server).is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                enabled.contains(&tool.name) && !self.owns_name_except(&tool.name, server)
+            })
+        })
+    }
+
+    /// Servers that list `tool` as their own: a name a built-in, custom, or
+    /// other MCP server also claims belongs to that tool's checkbox instead.
+    pub fn mcp_servers_owning<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.mcp
+            .iter()
+            .filter(move |(server, tools)| {
+                tools.iter().any(|t| t.name == tool) && !self.owns_name_except(tool, server)
+            })
+            .map(|(server, _)| server.as_str())
     }
 
     /// Return a clone of all custom tool names.

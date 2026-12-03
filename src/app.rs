@@ -198,6 +198,22 @@ impl ToolState {
             },
         )
     }
+
+    /// Discovery task for `server` when it needs a connection: none while one
+    /// is in flight, and none after a failure unless `retry`.
+    pub(crate) fn ensure_connection(&mut self, server: &str, retry: bool) -> Task<Message> {
+        if self.mcp_pending.contains(server) {
+            return Task::none();
+        }
+        let failed = self.mcp_errors.contains_key(server);
+        if (failed && !retry) || (!failed && tools::mcp::has_connection(server)) {
+            return Task::none();
+        }
+        let Some(config) = self.tool_registry.find_mcp_server(server) else {
+            return Task::none();
+        };
+        self.start_discovery(config)
+    }
 }
 
 /// Scroll offsets and sizes of the tab bar, updated on scroll and arrow clicks.

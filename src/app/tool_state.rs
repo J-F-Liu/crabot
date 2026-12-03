@@ -73,6 +73,48 @@ fn reload_mcp_server(
     app.tools.start_discovery(new.clone())
 }
 
+/// Whether another tab has `server` enabled; the live pane holds this tab's.
+fn used_by_other_tab(app: &App, server: &str) -> bool {
+    app.conversation
+        .session_tabs
+        .iter()
+        .enumerate()
+        .any(|(pos, tab)| {
+            pos != app.conversation.viewing && tab.pane.enabled_mcp_servers.contains(server)
+        })
+}
+
+/// Mark `server` off for the viewing tab; a server another tab still uses
+/// keeps its connection and discovery state.
+fn disable_mcp_server(app: &mut App, server: &str) {
+    app.tools.enabled_mcp_servers.set(server.to_string(), false);
+    if used_by_other_tab(app, server) {
+        return;
+    }
+    tools::mcp::drop_connection(server);
+    app.tools.mcp_errors.remove(server);
+    app.tools.mcp_pending.remove(server);
+    // An in-flight discovery must not re-add the tools.
+    app.tools.next_epoch(server);
+}
+
+/// Disable `server` when no checked tool keeps it on.
+fn disable_if_no_tools(app: &mut App, server: &str) {
+    let registry = &app.tools.tool_registry;
+    if !registry.mcp_server_has_enabled_tools(server, &app.tools.enabled_tools) {
+        disable_mcp_server(app, server);
+    }
+}
+
+/// Uncheck a server's tools, keeping names another tool still claims.
+fn clear_mcp_tools(app: &mut App, server: &str) {
+    for name in app.tools.tool_registry.mcp_tool_names(server) {
+        if !app.tools.tool_registry.owns_name_except(&name, server) {
+            app.tools.enabled_tools.remove(&name);
+        }
+    }
+}
+
 /// Apply a saved MCP server list: drop removed servers, reload reconfigured
 /// ones, and discover new ones.
 pub(crate) fn apply_saved_mcp_servers(
@@ -107,54 +149,42 @@ pub(crate) fn apply_saved_mcp_servers(
 pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
     match event {
         ToolEvent::ToggleMcpServer(server, enabled) => {
-            // Keep the failure label while retrying: checked + reason means "trying".
-            let failed = app.tools.mcp_errors.contains_key(&server);
             if enabled {
                 app.tools.enabled_mcp_servers.set(server.clone(), true);
-                // Re-discover after a failure even if a stale connection lingers.
-                // A discovery already in flight for this server is awaited instead.
-                if !app.tools.mcp_pending.contains(&server)
-                    && (failed || !tools::mcp::has_connection(&server))
-                    && let Some(config) = app.tools.tool_registry.find_mcp_server(&server)
-                {
-                    return app.tools.start_discovery(config);
-                }
-            } else {
-                // Keep the connection while another tab enables the server
-                // (they are process-wide); bump the epoch so an in-flight
-                // discovery can't re-add the tools.
-                let still_used =
-                    app.conversation
-                        .session_tabs
-                        .iter()
-                        .enumerate()
-                        .any(|(pos, tab)| {
-                            pos != app.conversation.viewing
-                                && tab.pane.enabled_mcp_servers.contains(&server)
-                        });
-                if !still_used {
-                    tools::mcp::drop_connection(&server);
-                }
-                app.tools.enabled_mcp_servers.set(server.clone(), false);
-                app.tools.mcp_errors.remove(&server);
-                app.tools.mcp_pending.remove(&server);
-                app.tools.next_epoch(&server);
+                return app.tools.ensure_connection(&server, true);
             }
+            // Clear its tools so a stale check can't revive it on a switch.
+            disable_mcp_server(app, &server);
+            clear_mcp_tools(app, &server);
         }
         ToolEvent::ToggleAgentTool(tool_name, enabled) => {
-            app.tools.enabled_tools.set(tool_name, enabled);
+            app.tools.enabled_tools.set(tool_name.clone(), enabled);
+            let servers: Vec<String> = app
+                .tools
+                .tool_registry
+                .mcp_servers_owning(&tool_name)
+                .map(str::to_string)
+                .collect();
+            let mut tasks: Vec<Task<Message>> = Vec::new();
+            for server in servers {
+                if enabled {
+                    // A checked tool turns the server on.
+                    app.tools.enabled_mcp_servers.insert(server.clone());
+                    tasks.push(app.tools.ensure_connection(&server, false));
+                } else {
+                    disable_if_no_tools(app, &server);
+                }
+            }
+            return Task::batch(tasks);
         }
         ToolEvent::SetMcpServerTools(server, enabled) => {
-            let names = app.tools.tool_registry.mcp_tool_names(&server);
             if enabled {
+                let names = app.tools.tool_registry.mcp_tool_names(&server);
                 app.tools.enabled_tools.extend(names);
             } else {
-                // Never clear a name a built-in, custom, or other server still claims.
-                for name in names {
-                    if !app.tools.tool_registry.owns_name_except(&name, &server) {
-                        app.tools.enabled_tools.remove(&name);
-                    }
-                }
+                clear_mcp_tools(app, &server);
+                // The server follows its last checked tool off.
+                disable_if_no_tools(app, &server);
             }
         }
         ToolEvent::CycleMcpColumns(server) => app.tools.tool_list_state.cycle_mcp_columns(&server),
@@ -180,11 +210,8 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
             app.tools.mcp_pending.remove(&server);
             match result {
                 Ok(discovered) => {
-                    // Success clears failures; keep the connection only while enabled.
+                    // Success clears failures.
                     app.tools.mcp_errors.remove(&server);
-                    if !app.tools.enabled_mcp_servers.contains(&server) {
-                        tools::mcp::drop_connection(&server);
-                    }
                     // Known tools keep their state; only new ones use saved defaults.
                     let known = app
                         .tools
@@ -198,9 +225,19 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
                         .collect();
                     app.tools
                         .tool_registry
-                        .register_mcp_group(server, discovered);
+                        .register_mcp_group(server.clone(), discovered);
                     app.tools.enabled_tools.extend(added.iter().cloned());
                     sync_tab_tool_names(app, &[], &added);
+                    // Checked tools keep the server on; free a connection no tab uses.
+                    if app
+                        .tools
+                        .tool_registry
+                        .mcp_server_has_enabled_tools(&server, &app.tools.enabled_tools)
+                    {
+                        app.tools.enabled_mcp_servers.insert(server.clone());
+                    } else if !app.tools.enabled_mcp_servers.contains(&server) {
+                        disable_mcp_server(app, &server);
+                    }
                 }
                 Err(failure) => {
                     app.tools.enabled_mcp_servers.remove(&server);

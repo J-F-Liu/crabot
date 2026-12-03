@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use iced::Task;
 
+use crabot::HashSetExt;
 use crabot::session::Session;
-use crabot::tools;
 use crabot::user::WorkMode;
 
 use crate::app::{App, Message, PromptWorkspaceState, ToolState};
@@ -107,6 +107,19 @@ impl PromptOptions {
             self.seed_tools_from_session(session);
         }
     }
+
+    /// A listed server is on iff one of its tools is checked; servers still
+    /// connecting or failed keep this tab's recorded state.
+    pub(crate) fn sync_mcp_servers(&mut self, tools: &ToolState) {
+        let registry = &tools.tool_registry;
+        for (server, _) in &registry.mcp {
+            if tools.mcp_pending.contains(server) || tools.mcp_errors.contains_key(server) {
+                continue;
+            }
+            let on = registry.mcp_server_has_enabled_tools(server, &self.enabled_tools);
+            self.enabled_mcp_servers.set(server.clone(), on);
+        }
+    }
 }
 
 impl App {
@@ -161,6 +174,8 @@ impl App {
         if tab.task_path.is_some() {
             tab.pane.drop_task_filtered_tools();
         }
+        // Sessions record tools, not servers: derive each server from its tools.
+        tab.pane.sync_mcp_servers(&self.tools);
         let options = tab.pane.clone();
         // The pane workspace falls back to where the session actually ran.
         let session_ws = tab.session.workspace.clone();
@@ -213,21 +228,12 @@ impl PromptWorkspaceState {
     }
 }
 
-/// Start discovery for enabled MCP servers that have no live connection.
+/// Start discovery for enabled MCP servers that lack a live connection.
 fn connect_missing_mcp_servers(app: &mut App) -> Task<Message> {
-    let missing: Vec<tools::mcp::McpServer> = app
-        .tools
-        .enabled_mcp_servers
-        .iter()
-        .filter(|server| {
-            !app.tools.mcp_pending.contains(*server)
-                && !app.tools.mcp_errors.contains_key(*server)
-                && !tools::mcp::has_connection(server)
-        })
-        .filter_map(|server| app.tools.tool_registry.find_mcp_server(server))
-        .collect();
-    missing
-        .into_iter()
-        .map(|server| app.tools.start_discovery(server))
-        .fold(Task::none(), Task::chain)
+    let servers: Vec<String> = app.tools.enabled_mcp_servers.iter().cloned().collect();
+    Task::batch(
+        servers
+            .into_iter()
+            .map(|server| app.tools.ensure_connection(&server, false)),
+    )
 }
