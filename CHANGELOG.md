@@ -1,3 +1,23 @@
+# Crabot v1.4.0
+
+- **Desktop automation (`send_input`)** — the agent can focus a window and drive desktop apps with ordered mouse and keyboard actions: click, double-click, right-click, move, scroll, drag, type text, press key chords, and wait. Coordinates are physical pixels across the entire virtual desktop (scaled monitors included), so `screenshot` first is the intended workflow. Before acting, the call frames the pointer's screen and the target window for two seconds, then flashes the taskbar while it runs and brings Crabot back afterwards.
+- **`process` waits for a window** — the new `wait_window` action waits for a managed process or one of its children to open a visible window, optionally matching a title substring, so screenshots and automation start only once the app is ready.
+- **Custom HTTP API tools** — a custom tool can be an HTTP request (method, URL, headers, body, optional response template) instead of a CLI command. `{param}` values are percent-encoded in URLs and keep their JSON types in a JSON body, `{env.VAR}` keeps keys out of the config, `{{ if }}` handles optional fields, and response templates read `{response.field}` with a `| json` filter. The bundled defaults add `web_search` (DeepSeek Search API) and `calculator` (kalker).
+- **Drag-and-drop attachments** — files dragged from the file manager onto the window join the next prompt; legacy-encoded text is decoded, and files that are neither text nor images travel by path only, so their bytes never enter the request.
+- **Thinking Level picker** — the per-model thinking toggle gives way to one picker with `none`, `default`, and every level the model supports.
+- **Session tools restored** — sessions record the tool declarations they sent, so reopening one restores the tools it last had enabled instead of the current left-pane selection.
+- **Config checker** — the new `crabot-config-check` companion binary validates `settings.ron`, `models.ron`, `tools.ron`, and `mcp.ron` without launching the GUI. It reports invalid RON, unknown fields, broken tool templates, invalid MCP servers, and dangling model references, and exits nonzero on errors; warnings cover findings Crabot tolerates, such as a shadowed built-in tool.
+- **`bash` guard rails** — a run that repeats the same complete stderr line or a block of up to 32 lines three times in a row is aborted, and timeout, cancellation, and abort now kill the whole process tree. Shell builtins and redirects refuse writes to `.git` and `.agent/sessions`, including parent-directory deletes, alternate mount paths, and symlinked paths; bridged host commands and the real `bash` fallback remain outside this guard.
+- **`bash` file reporting** — workspace files that `bash` prints or changes (including `sed` operands) merge into the right pane's Accessed Files and Modified Files lists.
+- **Message timestamps** — user, assistant, tool, and attachment turns show their local time; timestamps are stored in the session file, survive reloads, and are searchable.
+- **Native selection and copying** — drag to select rendered Markdown, conversation text, and file lists, then `Ctrl+C`; code blocks add a hover copy button, and the workspace tree fills the pane and supports selection.
+- **Pinned right-pane summaries** — Context window and Token usage pin as compact headers while the pane scrolls, and the right-pane header rule lines up with the center tab bar.
+- **Sessions are named by their first run** — IDs, file names, and month folders reflect when the conversation actually started, not when its tab was opened.
+- **Windows console decoding** — native console tools are decoded with their OEM code page and PowerShell with its actual console code page, so localized messages no longer show replacement characters.
+- **Other fixes** — tool guidance moved into the declarations, dropping the system prompt's Tools section (and sending a one-line default prompt when every section is off); text files normalize to LF so Windows release builds no longer bake CRLF into embedded assets; message and reasoning spacing, dialog layout, and HTML export are refreshed; the renderer picker now offers Auto, Wgpu, and Software.
+
+**Full Changelog**: [`v1.3.0...v1.4.0`](https://github.com/J-F-Liu/crabot/compare/v1.3.0...v1.4.0)
+
 # Crabot v1.2.0
 
 - **Built-in `screenshot` tool** — list monitors and windows or capture a chosen one with `xcap`; the shot is saved under `.agent/screenshots/` and attached to the conversation as a picture.
