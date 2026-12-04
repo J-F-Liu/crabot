@@ -1,7 +1,5 @@
 # Crabot
 
-[![Crates.io](https://img.shields.io/crates/v/crabot.svg)](https://crates.io/crates/crabot)
-[![Downloads](https://img.shields.io/crates/d/crabot.svg)](https://crates.io/crates/crabot)
 [![CI](https://github.com/J-F-Liu/crabot/actions/workflows/rust.yml/badge.svg)](https://github.com/J-F-Liu/crabot/actions/workflows/rust.yml)
 
 <p align="center">
@@ -145,13 +143,7 @@ Choose the archive matching your platform:
 
 Extract and place both executable files (`crabot` and `crabot-config-check`) in your `PATH`.
 
-### From crates.io
-
-```sh
-cargo install crabot --locked
-```
-
-### From latest source
+### Build from source
 
 ```sh
 cargo install --git https://github.com/J-F-Liu/crabot

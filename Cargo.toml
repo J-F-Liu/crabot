@@ -6,6 +6,9 @@ default-run = "crabot"
 description = "A smart and powerful coding agent with native GUI."
 license = "MIT"
 repository = "https://github.com/J-F-Liu/crabot"
+# `iced` is a pinned git dependency without a version, so this crate is not
+# publishable to crates.io; install it from GitHub Releases or `cargo install --git`.
+publish = false
 
 [profile.release]
 opt-level = 3
