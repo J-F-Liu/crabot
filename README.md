@@ -10,22 +10,27 @@
 
 A pure-Rust native GUI coding agent using [iced](https://iced.rs) and [genai](https://crates.io/crates/genai) for multi-provider LLM.
 
-Crabot is a coding agent with a carefully designed GUI that is easier and more efficient to operate: switch the AI model, toggle the work mode, turn tools on/off, and show/hide the right pane with one click, with dropdown menus for preamble, skills, workspaces, AGENTS.md, session list, and prompt recipes.
+
+Crabot's distinguishing feature is that you define the agent yourself: the system prompt is assembled from sections you enable and pick (preamble, skills, work mode, workspace, `AGENTS.md`, date, and MCP guidance), and the tool set is a per-session combination of built-in, custom (CLI or HTTP API), and MCP tools.
+
+Each session tab keeps its own prompt-and-tool snapshot, so the same workspace can run several agents side by side with different instructions and capabilities, while every switch stays one click away — model, work mode, tool toggles, the right pane, and the dropdowns for preamble, skills, workspace, `AGENTS.md`, sessions, and prompt recipes.
+
+Every step stays visible instead of disappearing into a black box: each tool call is a card showing its arguments, live output, and result, the right pane lists the files the agent accessed and modified, and `Ctrl+F` searches the whole session — messages, reasoning, timestamps, tool names, arguments, and results — and jumps to the match.
 
 <img src="doc/images/screenshot.webp" alt="screen shot" width="800">
 <img src="doc/images/screenshot-zh.webp" alt="screen shot" width="800">
 
 ## Highlights
 
-- [x] No TUI — just a GUI, easy for everyone to use.
+- [x] An explicit context window — every section of the system prompt (preamble, skills, work mode, workspace, `AGENTS.md`, date, MCP guidance) is visible and independently toggleable, so you always know what a request carries.
+- [x] Tools you compose — built-in, custom CLI or HTTP API, and MCP tools enabled per session tab; custom and MCP tools are defined and managed in-app, and a reopened session restores the tools it last sent.
+- [x] Steps you can trace — every tool call is a card showing its arguments, live output, and result; `Ctrl+F` finds any step and jumps to it.
+- [x] Native, high-performance built-in tools.
+- [x] Built in pure Rust — single native binary, no runtime dependency, zero GC pauses.
+- [x] Each session is saved as a JSONL file in the workspace `.agent/sessions` folder, appended message by message so nothing is lost if the app closes mid-turn.
 - [x] Multi-tab sessions view — switch between concurrent sessions, or let the agent delegate subtasks to new tabs.
 - [x] Prompt attachments — attach text and image files to a prompt, with clickable inline previews in the conversation.
 - [x] Configure through dialogs — a settings dialog with 8 tab pages (User Interface, AI Models, Prompt Recipes, Builtin Tools, Custom Tools, MCP Servers, Tool Playground, About), no need to write config files by hand.
-- [x] An explicit context window, with every detail customizable.
-- [x] Native, high-performance built-in tools.
-- [x] Custom CLI or HTTP API tools and MCP server tools, defined and managed in-app.
-- [x] Built in pure Rust — single native binary, no runtime dependency, zero GC pauses.
-- [x] Each session is saved as a JSONL file in the workspace `.agent/sessions` folder, appended message by message so nothing is lost if the app closes mid-turn.
 
 If you know the structure of the LLM context window, you will appreciate the UI design of crabot.
 <p align="center">
@@ -34,35 +39,25 @@ If you know the structure of the LLM context window, you will appreciate the UI 
 
 ## Built-in Tools
 
-| Tool           | Params                                                                                             | Description                                                                                                                                                                                           |
-| -------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`         | `path`, `offset`, `limit`                                                                          | Read any file in your workspace, with smart truncation for large files; image files are sent to the model as pictures instead of bytes, downscaled and re-encoded to the image limits                 |
-| `write`        | `path`, `content`                                                                                  | Create or overwrite files, creating missing parent directories automatically                                                                                                                          |
-| `edit`         | `path`, `edits` [{`old_text`, `new_text`}]                                                         | Make precise text replacements in existing files, with conflict detection for overlapping edits                                                                                                       |
-| `find`         | `pattern`, `path`                                                                                  | Locate files by name pattern, skipping ignored files (`.gitignore`)                                                                                                                                   |
-| `search`       | `pattern`, `path`                                                                                  | Search file contents with regular expressions, skipping ignored files (`.gitignore`)                                                                                                                  |
-| `bash`         | `command`, `timeout`                                                                               | Run shell commands in your workspace via an in-process interpreter (host-bash fallback), with a timeout and instant cancellation; a run that repeats one identical line or multi-line stderr block three times in a row is aborted (stdout is never guarded); every abort kills the whole tree; detach requests (`&`, `nohup`) are refused — use the `process` tool |
-| `process`      | `action`, `command`, `pid`, `cwd`, `env`, `timeout`, `input`, `lines`, `follow`, `signal`, `title` | Manage long-running processes across tool calls — start, list, status, logs, input, wait, wait_window, stop, restart by OS `pid`                                                                      |
-| `ask`          | `question`, `options`                                                                              | Pause and ask you a question when it needs your input or approval                                                                                                                                     |
-| `todo`         | `items` [{`text`, `depth`, `status`}]                                                              | Track its task list, shown live in the right pane                                                                                                                                                     |
-| `task`         | `title`, `prompt`, `mode`, `difficulty`                                                            | Delegate a subtask to a separate session and continue once the final report comes back                                                                                                                |
-| `renew`        | `prompt`                                                                                           | Hand off to a fresh session seeded with a summary when the context window is nearly full                                                                                                              |
-| `fetch`        | `url`, `format`                                                                                    | Download web pages and convert them to clean Markdown                                                                                                                                                 |
-| `screenshot`   | `monitor`, `window`                                                                                | Capture a monitor or window as a picture attached to the conversation; omit both targets to list monitors and windows                                                                                 |
+| Tool           | Params                                                                                             | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`         | `path`, `offset`, `limit`                                                                          | Read any file in your workspace, with smart truncation for large files; image files are sent to the model as pictures instead of bytes, downscaled and re-encoded to the image limits                                                                                                                                                                                                                                                                                                                                              |
+| `write`        | `path`, `content`                                                                                  | Create or overwrite files, creating missing parent directories automatically                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `edit`         | `path`, `edits` [{`old_text`, `new_text`}]                                                         | Make precise text replacements in existing files, with conflict detection for overlapping edits                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `find`         | `pattern`, `path`                                                                                  | Locate files by name pattern, skipping ignored files (`.gitignore`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `search`       | `pattern`, `path`                                                                                  | Search file contents with regular expressions, skipping ignored files (`.gitignore`)                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `bash`         | `command`, `timeout`                                                                               | Run shell commands in your workspace via an in-process interpreter (host-bash fallback), with a timeout and instant cancellation; a run that repeats one identical line or multi-line stderr block three times in a row is aborted (stdout is never guarded); every abort kills the whole tree; detach requests (`&`, `nohup`) are refused — use the `process` tool                                                                                                                                                                |
+| `process`      | `action`, `command`, `pid`, `cwd`, `env`, `timeout`, `input`, `lines`, `follow`, `signal`, `title` | Manage long-running processes across tool calls — start, list, status, logs, input, wait, wait_window, stop, restart by OS `pid`                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `ask`          | `question`, `options`                                                                              | Pause and ask you a question when it needs your input or approval                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `todo`         | `items` [{`text`, `depth`, `status`}]                                                              | Track its task list, shown live in the right pane                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `task`         | `title`, `prompt`, `mode`, `difficulty`                                                            | Delegate a subtask to a separate session and continue once the final report comes back                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `renew`        | `prompt`                                                                                           | Hand off to a fresh session seeded with a summary when the context window is nearly full                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `fetch`        | `url`, `format`                                                                                    | Download web pages and convert them to clean Markdown                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `screenshot`   | `monitor`, `window`                                                                                | Capture a monitor or window as a picture attached to the conversation; omit both targets to list monitors and windows                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `send_input`   | `actions` [{`type`, ...}], `window_id`                                                             | Drive the desktop with mouse and keyboard actions (click, drag, scroll, type text, press key chords, wait) in one call; pass `window_id` (from `screenshot` or `process` `wait_window`) whenever the input targets another application — it is activated first, so clicks, keys, and typed text reach that window instead of whichever one has focus. Coordinates are absolute physical screen pixels across every monitor, so screenshot first. The call first frames the pointer's screen and the target window for two seconds. |
-| `crate_source` | `crate`                                                                                            | Resolve a crate's locked source directory from `Cargo.lock` without scanning the cache; `name@version` picks an exact or partial version, and missing crates.io sources include a download URL        |
+| `crate_source` | `crate`                                                                                            | Resolve a crate's locked source directory from `Cargo.lock` without scanning the cache; `name@version` picks an exact or partial version, and missing crates.io sources include a download URL                                                                                                                                                                                                                                                                                                                                     |
 
 Beyond the built-ins, you can add your own **custom CLI or HTTP API tools** and connect **MCP servers** (Stdio or HTTP) to expose their tools — everything is managed in-app and toggleable per session tab.
-
-The in-process interpreter refuses writes to `.git` and `.agent/sessions` from shell builtins and redirects — including parent-directory deletes and ancestor replacement, alternate VFS spellings such as `/tmp/<workspace>`, and paths through symlinked parents. This is a guard against accidental damage, not a sandbox boundary: bridged host commands, the real `bash -c` fallback, and the file tools run outside that VFS and can still write those directories.
-
-The `screenshot` tool is backed by [XCap](https://crates.io/crates/xcap). On Linux, building Crabot needs `pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev`, and the binary needs the PipeWire, XCB, XRandR, and GBM runtime libraries. On macOS, grant Crabot Screen Recording permission.
-
-Before it acts, `send_input` frames the pointer's screen and the target window for two seconds with always-on-top overlays, closes them when the actions start, flashes the taskbar while they run, and brings Crabot back when they end. A native Wayland surface cannot place such windows, so it skips the frame; under XWayland the frame still works.
-
-The `send_input` tool is backed by [enigo](https://crates.io/crates/enigo). Coordinates are physical pixels of the whole virtual desktop, so a window on a scaled second monitor is addressed by its real position and size. On macOS, grant Crabot Accessibility permission; on Linux, a running X11 server or XWayland display is required. Pass `window_id` to activate the target window before any input; on Windows and X11 it is brought to the foreground, while on macOS only the owning application is activated, so a multi-window app may show another window.
-
-Grep-style tool output is normalized before it enters the conversation: a run of lines that share a file path (`path:12:text`, plus `path-12-text` context lines from `-A/-B/-C`) collapses into a `path:` heading followed by the original line numbers and text, so no repetition is paid for twice. What you read in the UI, in the session file, and in the HTML export is exactly what was sent to the model; the live stream stays raw.
 
 ## Custom Tools
 
@@ -81,7 +76,7 @@ The prompt editor's **Attachment ▾** menu adds text or image files to the next
 
 ## Context Window & Sessions
 
-Crabot's most distinctive feature is the explicit context window: every component — preamble, skills, workspace, rules, date — is visible and independently toggleable; with every section off, a one-line default prompt is sent instead of an empty one. Requests are append-only, keeping the request prefix stable across turns so the provider's server-side prompt cache is reused. The center-pane conversation view also lets you follow the model's chain of thought, which is handy for important tasks.
+Crabot's context window is fully explicit: every component — preamble, work mode, skills, MCP guidance, workspace, `AGENTS.md`, date — is visible and independently toggleable; with every section off, a one-line default prompt is sent instead of an empty one. The tool declarations follow the same rule: a request carries exactly the tools enabled for that tab, mixed from built-in, custom, and MCP sources. Both the prompt options and the enabled tools belong to the session tab, so switching tabs restores its own model, preamble, skills, work mode, workspace, and tool switches, and reopening a saved session restores the tools it last sent. Requests are append-only, keeping the request prefix stable across turns so the provider's server-side prompt cache is reused. The center-pane conversation view also lets you follow the model's chain of thought, which is handy for important tasks.
 
 To keep context lean, a few habits help:
 
@@ -111,11 +106,11 @@ To keep context lean, a few habits help:
 
 ### Mouse
 
-| Gesture                  | Action                                                      |
-| ------------------------ | ----------------------------------------------------------- |
-| Drag across a message    | Select rendered Markdown or plain text (`Ctrl+C` copies it) |
-| Drag files onto the app  | Attach them to the next prompt                              |
-| `Ctrl+Click` a link      | Open the link in your default browser                       |
+| Gesture                 | Action                                                      |
+| ----------------------- | ----------------------------------------------------------- |
+| Drag across a message   | Select rendered Markdown or plain text (`Ctrl+C` copies it) |
+| Drag files onto the app | Attach them to the next prompt                              |
+| `Ctrl+Click` a link     | Open the link in your default browser                       |
 
 ### Prompt & inputs
 
@@ -148,7 +143,7 @@ Choose the archive matching your platform:
 - **macOS** (ARM64): `crabot-macos-aarch64.tar.gz`
 - **Windows** (x86_64): `crabot-windows-x86_64.zip`
 
-Extract and place the binary in your `PATH`.
+Extract and place both executable files (`crabot` and `crabot-config-check`) in your `PATH`.
 
 ### From crates.io
 
@@ -167,4 +162,22 @@ cargo install --git https://github.com/J-F-Liu/crabot
 
 ```sh
 cargo install --git https://github.com/J-F-Liu/crabot --features python
+```
+
+### Validate configuration files
+
+`crabot-config-check` checks `settings.ron`, `models.ron`, `tools.ron`, and `mcp.ron`
+in `~/.crabot/` without starting the GUI or modifying any files. It prints every
+finding to stdout and exits with status `0` when the existing files load as
+intended, or `1` when a file is unreadable or invalid RON, contains an unknown
+field, or defines a custom tool, MCP server, or model Crabot cannot use. Files
+that do not exist yet are reported as `MISSING` and do not fail the check: Crabot
+seeds the bundled defaults on first launch. Findings Crabot tolerates, such as a
+custom tool shadowing a built-in, are reported as `WARN`.
+Pass a directory to check another configuration, and use `--help` for the full
+usage; an unusable command line or explicit directory exits with status `2`. The
+checker is installed alongside `crabot`.
+
+```sh
+cargo run --release --bin crabot-config-check
 ```
