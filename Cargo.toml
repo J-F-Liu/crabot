@@ -2,7 +2,6 @@
 name = "crabot"
 version.workspace = true
 edition.workspace = true
-default-run = "crabot"
 description = "A smart and powerful coding agent with native GUI."
 license.workspace = true
 repository.workspace = true
@@ -11,7 +10,7 @@ repository.workspace = true
 publish = false
 
 [workspace]
-members = ["crates/crabot-tools"]
+members = ["crates/crabot-tools", "crates/crabot-config"]
 
 [workspace.package]
 version = "1.4.0"
@@ -85,9 +84,9 @@ python = ["crabot-tools/python"]
 [dependencies]
 # Tool infrastructure (built-in/custom/MCP tools); re-exported as `crabot::tools`.
 crabot-tools = { path = "crates/crabot-tools" }
+# Persisted config schema; re-exported as `crabot::config`/`model`/`settings`/`i18n`.
+crabot-config = { path = "crates/crabot-config" }
 serde.workspace = true
-# Report unknown config-file fields instead of silently ignoring typos.
-serde_ignored = "0.1"
 serde_json.workspace = true
 chrono.workspace = true
 rfd = "0.18"
@@ -114,7 +113,6 @@ ignore.workspace = true
 dunce.workspace = true
 gh-emoji = "1.0.8"
 ron.workspace = true
-shell-words.workspace = true
 pulldown-cmark.workspace = true
 include_dir = "0.7.4"
 http.workspace = true
@@ -150,7 +148,6 @@ base64 = "0.23.1"
 libc.workspace = true
 
 [target."cfg(windows)".dependencies]
-windows-registry.workspace = true
 # Only the GUI side needs these (taskbar attention and notice frames); the
 # process/job/pointer Windows APIs moved with the tools crate.
 windows-sys = { workspace = true, features = [

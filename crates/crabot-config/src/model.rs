@@ -1,0 +1,346 @@
+//! Persisted model/provider schema and the values shared with the GUI runtime.
+
+use arrayvec::ArrayString;
+use chrono::{Datelike, Timelike};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+// ── ModelList ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelList {
+    /// All known providers, keyed by `provider_id`.
+    pub providers: IndexMap<String, Provider>,
+    /// All known model configs, keyed by the config label.
+    pub models: IndexMap<String, ModelConfig>,
+}
+
+impl ModelList {
+    pub fn ensure_valid_label(&self, label: &str) -> String {
+        if self.models.contains_key(label) {
+            return label.to_owned();
+        }
+        match self.models.keys().next() {
+            Some(label) => label.clone(),
+            None if label.is_empty() => "Model".to_owned(),
+            None => label.to_owned(),
+        }
+    }
+
+    pub fn get_config(&self, label: &str) -> Option<&ModelConfig> {
+        self.models
+            .get(label)
+            .or_else(|| self.models.values().next())
+    }
+
+    pub fn get_config_mut(&mut self, label: &str) -> Option<&mut ModelConfig> {
+        if !label.is_empty() && !self.models.contains_key(label) {
+            self.models
+                .insert(label.to_string(), ModelConfig::default());
+        }
+        self.models.get_mut(label)
+    }
+
+    pub fn get_provider(&self, label: &str) -> Option<&Provider> {
+        let config = self.get_config(label)?;
+        self.providers.get(&config.provider_id)
+    }
+
+    pub fn get_model(&self, config: &ModelConfig) -> Option<&Model> {
+        let provider = self.providers.get(&config.provider_id)?;
+        provider
+            .models
+            .iter()
+            .find(|model| model.id == config.model_id)
+    }
+
+    pub fn get_model_info(&self, config: &ModelConfig) -> Option<ModelInfo> {
+        let provider = self.providers.get(&config.provider_id)?;
+        let model = provider.models.iter().find(|m| m.id == config.model_id)?;
+        Some(ModelInfo {
+            base_url: provider.base_url.clone(),
+            api_type: provider.api_type.clone(),
+            api_key: provider.api_key.clone(),
+            auth: provider.auth.clone(),
+            headers: provider.headers.clone(),
+            extra_body: provider.extra_body.clone(),
+            strict: provider.strict_mode,
+            model_id: model.id.clone(),
+            max_tokens: model.max_tokens,
+            thinking: config.thinking,
+            thinking_level: config.thinking_level.clone(),
+            vision: model.input.iter().any(|m| m.eq_ignore_ascii_case("image")),
+        })
+    }
+
+    /// Persist to `~/.crabot/models.ron`.
+    ///
+    /// Loading lives in the app (`crabot::model::load_models`), which seeds the
+    /// bundled `assets/models.ron` on first boot.
+    pub fn save(&self) {
+        save_models_to_ron(self);
+    }
+}
+
+// ── Provider ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Provider {
+    pub name: String,
+    pub base_url: String,
+    pub api_type: String,
+    pub auth: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub strict_mode: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Extra request-body JSON merged into every provider payload.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra_body: String,
+    pub models: Vec<Model>,
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name)
+    }
+}
+
+// ── Model ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub thinking: bool,
+    pub thinking_levels: Vec<String>,
+    pub input: Vec<String>,
+    pub context_window: u32,
+    pub max_tokens: u32,
+    pub cost: Cost,
+    /// All pricing offers (different currencies / providers).
+    #[serde(default, skip)]
+    pub offers: Vec<Cost>,
+}
+
+impl std::fmt::Display for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name)
+    }
+}
+
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+// ── ModelConfig / TaskModels ────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelConfig {
+    pub provider_id: String,
+    pub model_id: String,
+    pub thinking: bool,
+    pub thinking_level: String,
+    #[serde(default)]
+    pub context_window: u32,
+}
+
+impl ModelConfig {
+    /// Whether the config selects no provider/model — used to signal
+    /// "inherit the parent session's model" in `TaskModels`.
+    pub fn is_empty(&self) -> bool {
+        self.provider_id.is_empty() || self.model_id.is_empty()
+    }
+
+    /// Overlay `model`'s defaults (id, thinking, level, context window).
+    pub fn apply_model(&mut self, model: &Model) {
+        self.model_id = model.id.clone();
+        self.thinking = model.thinking;
+        self.thinking_level = model.thinking_levels.first().cloned().unwrap_or_default();
+        self.context_window = model.context_window;
+    }
+}
+
+/// Difficulty tiers for the `task` tool, each mapped to a [`TaskModels`] entry.
+/// Defined with the tool's schema; re-exported for the model configuration.
+pub use crabot_tools::TaskTier;
+
+/// Sub-agent models for the `task` tool, one per tier; an empty config inherits
+/// the parent session's model.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskModels {
+    pub easy: ModelConfig,
+    pub hard: ModelConfig,
+}
+
+impl TaskModels {
+    /// The configured model for a tier.
+    pub fn get_config(&self, tier: TaskTier) -> &ModelConfig {
+        match tier {
+            TaskTier::Easy => &self.easy,
+            TaskTier::Hard => &self.hard,
+        }
+    }
+
+    /// Set the model config for a difficulty tier.
+    pub fn set_config(&mut self, tier: TaskTier, config: ModelConfig) {
+        match tier {
+            TaskTier::Easy => self.easy = config,
+            TaskTier::Hard => self.hard = config,
+        }
+    }
+}
+
+/// Resolved connection/runtime info for one configured model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub base_url: String,
+    pub api_type: String,
+    pub api_key: String,
+    /// `apiKey` (send the key) or `none` (no auth); other values fall back to genai.
+    pub auth: String,
+    pub headers: BTreeMap<String, String>,
+    /// Provider-specific request-body JSON, merged by genai's `extra_body`.
+    pub extra_body: String,
+    pub strict: bool,
+    pub model_id: String,
+    /// Output token cap; 0 means unset (provider/genai default applies).
+    pub max_tokens: u32,
+    pub thinking: bool,
+    pub thinking_level: String,
+    /// Whether the model accepts image input (from its input modalities).
+    pub vision: bool,
+}
+
+// ── Cost / TokenAmount ──────────────────────────────────────────────
+
+pub type Currency = ArrayString<8>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    #[serde(default)]
+    pub currency: Currency,
+    /// Double cost during Beijing-time peak hours (09:00–12:00, 14:00–18:00).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub double_on_peak_hour: bool,
+    /// Offer source (e.g. "openrouter", "litellm", "bailian").
+    #[serde(default, skip)]
+    pub source: String,
+}
+
+impl Cost {
+    /// Calculate cost breakdown from token usage.
+    /// Prices are per million tokens; token counts are raw integers.
+    pub fn calculate(&self, tokens: &TokenAmount) -> f64 {
+        let input_cost = tokens.input as f64 / 1_000_000.0 * self.input;
+        let cached_read_cost = tokens.cache_read as f64 / 1_000_000.0 * self.cache_read;
+        let cache_write_cost = tokens.cache_write as f64 / 1_000_000.0 * self.cache_write;
+        let output_cost = tokens.output as f64 / 1_000_000.0 * self.output;
+        let mut total = input_cost + cached_read_cost + cache_write_cost + output_cost;
+        if self.double_on_peak_hour && is_beijing_peak_hour() {
+            total *= 2.0;
+        }
+        total
+    }
+}
+
+/// Accumulated token counts for a session or single response.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct TokenAmount {
+    /// total input tokens (cached + uncached + cache-write)
+    pub prompt: i32,
+    /// fresh input tokens
+    pub input: i32,
+    pub output: i32,
+    /// Thinking tokens included in `output`; displayed separately, not billed twice.
+    #[serde(default)]
+    pub reasoning: i32,
+    pub cache_read: i32,
+    #[serde(default)]
+    pub cache_write: i32,
+}
+
+impl TokenAmount {
+    /// Extract token counts from a `genai::chat::Usage`.
+    pub fn from_genai(usage: &genai::chat::Usage) -> Self {
+        let prompt_details = usage.prompt_tokens_details.as_ref();
+        let cache_read = prompt_details.and_then(|d| d.cached_tokens).unwrap_or(0);
+        let cache_write = prompt_details
+            .and_then(|d| d.cache_creation_tokens)
+            .unwrap_or(0);
+        let prompt = usage.prompt_tokens.unwrap_or(0);
+        let input = (prompt - cache_read - cache_write).max(0);
+        let reasoning = usage
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|d| d.reasoning_tokens)
+            .unwrap_or(0);
+        Self {
+            prompt,
+            input,
+            reasoning,
+            cache_read,
+            cache_write,
+            output: usage.completion_tokens.unwrap_or(0),
+        }
+    }
+    /// Estimated next-turn context use: last prompt plus latest output.
+    pub fn context_fill_ratio(&self, context_window_size: u32) -> f32 {
+        (self.prompt + self.output) as f32 * 100.0 / context_window_size as f32
+    }
+    /// Accumulate `incoming` into `self` in place.
+    pub fn accumulate(&mut self, incoming: &TokenAmount) {
+        self.prompt = incoming.prompt;
+        self.input += incoming.input;
+        self.reasoning += incoming.reasoning;
+        self.cache_read += incoming.cache_read;
+        self.cache_write += incoming.cache_write;
+        self.output += incoming.output;
+    }
+}
+
+/// Map common ISO 4217 currency codes to their symbols.
+pub fn currency_symbol(currency: &str) -> &str {
+    match currency {
+        "USD" => "$",
+        "CNY" => "¥",
+        "EUR" => "€",
+        "GBP" => "£",
+        other => other,
+    }
+}
+
+/// Peak hours in Beijing time (UTC+8): Mon–Fri 09:00–12:00 and 14:00–18:00.
+fn is_beijing_peak_hour() -> bool {
+    let beijing = chrono::Utc::now() + chrono::Duration::hours(8);
+    // Weekday only: Mon = 0 … Fri = 4; Sat/Sun are always off-peak.
+    beijing.weekday().num_days_from_monday() < 5
+        && matches!(beijing.hour(), 9 | 10 | 11 | 14 | 15 | 16 | 17)
+}
+
+/// True when the field equals the default (`false`) and can be omitted from output.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+// ── RON save ────────────────────────────────────────────────────────
+
+fn models_ron_path() -> PathBuf {
+    crabot_tools::setup::config_dir().join("models.ron")
+}
+
+fn save_models_to_ron(list: &ModelList) {
+    let path = models_ron_path();
+    if let Err(e) = crabot_tools::atomic::save_ron(&path, list, ron::ser::PrettyConfig::default()) {
+        tracing::error!(path = %path.display(), "failed to save models.ron: {e}");
+    }
+}

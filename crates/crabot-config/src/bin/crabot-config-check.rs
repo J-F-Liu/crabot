@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crabot::{config, setup};
+use crabot_config::{config, config_dir};
 
 const USAGE: &str = "\
 Usage: crabot-config-check [--] [DIR]
@@ -129,7 +129,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
     let explicit = dir.is_some();
     Ok(Command::Check {
-        dir: dir.unwrap_or_else(setup::config_dir),
+        dir: dir.unwrap_or_else(config_dir),
         explicit,
     })
 }

@@ -146,14 +146,16 @@ Extract and place both executable files (`crabot` and `crabot-config-check`) in 
 ### Build from source
 
 ```sh
-cargo install --git https://github.com/J-F-Liu/crabot
+cargo install --git https://github.com/J-F-Liu/crabot crabot
+# The standalone config checker (no GUI build).
+cargo install --git https://github.com/J-F-Liu/crabot crabot-config
 ```
 
 `python`/`python3` use the host interpreter. To bundle CPython 3.14 (Wasm,
 ~45 MB larger binary) for hosts without one:
 
 ```sh
-cargo install --git https://github.com/J-F-Liu/crabot --features python
+cargo install --git https://github.com/J-F-Liu/crabot crabot --features python
 ```
 
 ### Validate configuration files
@@ -167,9 +169,11 @@ that do not exist yet are reported as `MISSING` and do not fail the check: Crabo
 seeds the bundled defaults on first launch. Findings Crabot tolerates, such as a
 custom tool shadowing a built-in, are reported as `WARN`.
 Pass a directory to check another configuration, and use `--help` for the full
-usage; an unusable command line or explicit directory exits with status `2`. The
-checker is installed alongside `crabot`.
+usage; an unusable command line or explicit directory exits with status `2`.
+The checker ships in the release archives; when building from source, install
+it separately with `cargo install --git https://github.com/J-F-Liu/crabot crabot-config`
+(it builds without the GUI stack).
 
 ```sh
-cargo run --release --bin crabot-config-check
+cargo run --release --package crabot-config --bin crabot-config-check
 ```

@@ -1246,6 +1246,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
+ "crabot-config",
  "crabot-tools",
  "dunce",
  "flate2",
@@ -1269,9 +1270,7 @@ dependencies = [
  "ron",
  "semver",
  "serde",
- "serde_ignored",
  "serde_json",
- "shell-words",
  "strum",
  "tar",
  "tempfile",
@@ -1281,11 +1280,30 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "which",
- "windows-registry",
  "windows-sys 0.61.2",
  "winresource",
  "x11rb",
  "zip",
+]
+
+[[package]]
+name = "crabot-config"
+version = "1.4.0"
+dependencies = [
+ "arrayvec",
+ "chrono",
+ "crabot-tools",
+ "genai",
+ "http",
+ "indexmap 2.14.2",
+ "reqwest",
+ "ron",
+ "serde",
+ "serde_ignored",
+ "shell-words",
+ "tempfile",
+ "tracing",
+ "windows-registry",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ Crabot is a pure-Rust native GUI coding agent built with [iced](https://iced.rs)
 
 Everything configurable is meant to be visible and toggleable in the UI: model, work mode, tools, and the individual components of the system prompt.
 
-The repository is a two-crate Cargo workspace: `crabot-tools` (`crates/crabot-tools`) holds all tool infrastructure and depends on neither iced nor wgpu, and `crabot` (the GUI app) re-exports it as `crabot::tools`, so existing `crate::tools::*` paths keep working. Tool code and its tests therefore build without the GUI stack; `cargo test -p crabot-tools` is the fast loop for tool work.
+The repository is a three-crate Cargo workspace: `crabot-tools` (`crates/crabot-tools`) holds all tool infrastructure, `crabot-config` (`crates/crabot-config`) holds the persisted settings/model schema, the UI language tables, and read-only RON validation, and `crabot` (the GUI app) re-exports them as `crabot::tools`, `crabot::config`, `crabot::model`, `crabot::settings`, and `crabot::i18n`, so existing `crate::*` paths keep working. Neither support crate depends on iced or wgpu, so their code and tests build without the GUI stack; `cargo test -p crabot-tools` and `cargo test -p crabot-config` are the fast loops.
 
 ## Architecture
 
@@ -39,14 +39,16 @@ A single window with a resizable left pane (model config, system-prompt sections
 | `crates/crabot-tools/src/`                            | Tool trait, registry, built-ins, custom/MCP tools, HTTP plumbing, `atomic` config I/O and `setup` defaults (no GUI dependencies) |
 | `crates/crabot-tools/assets/`                         | Default `tools.ron` and `mcp.ron`, seeded to `~/.crabot/` on first boot |
 | `src/chat.rs`, `src/session.rs`                       | Conversation UI types; timestamped history, JSONL persistence, todos     |
-| `src/model.rs`, `src/model_database.rs`               | Model/provider/task-model types; embedded model database generated from models.dev/models-cn |
-| `src/settings.rs`, `src/setup.rs`, `src/workspace.rs` | Persisted settings; first-boot seeding and logging; workspace scanning   |
-| `src/config.rs`, `src/bin/crabot-config-check.rs`     | Read-only config validation and its console checker                      |
-| `src/user.rs`, `src/i18n.rs`, `src/fonts.rs`          | Work modes, user prompt, and attachments; translations; CJK font handling |
+| `crates/crabot-config/src/`                            | Persisted settings/model schema, language tables, and RON validation (no GUI dependencies) |
+| `crates/crabot-config/src/model.rs` (schema), `src/model.rs` (app-only loaders), `src/model_database.rs` | Model/provider/task-model schema; runtime load/fetch helpers; embedded model database generated from models.dev/models-cn |
+| `crates/crabot-config/src/settings.rs`, `src/setup.rs`, `src/workspace.rs` | Persisted settings; first-boot seeding and logging; workspace scanning   |
+| `crates/crabot-config/src/config.rs`, `crates/crabot-config/src/bin/crabot-config-check.rs` | Read-only config validation and its console checker                      |
+| `src/user.rs`, `crates/crabot-config/src/i18n.rs`, `src/fonts.rs` | Work modes, user prompt, and attachments; translations; CJK font handling |
 | `src/acp.rs`                                          | ACP bridge for external editor clients                                   |
 | `assets/`                                             | Bundled preambles, skills, default settings/models/AGENTS.md, images     |
 | `examples/`                                           | `update_models` regenerates the model database; session stats and JSONL conversion |
 | `crates/crabot-tools/tests/`                          | Tool integration tests (`bash`, `process`, `tools`, `edit`, `find`, `fetch`, `normalize`, `custom_http`, `bounded_capture`) |
+| `crates/crabot-config/tests/`                         | Config validation tests (missing/invalid/unknown/tool/MCP/model cases)   |
 | `tests/`                                              | App-level integration tests (`session`, `chat`)                          |
 
 ## Tool System
@@ -73,13 +75,13 @@ Built-ins: `read`, `write`, `edit` (file I/O with pagination, truncation, and ov
 - **Tool output normalization:** grep-style runs that repeat a file path (`path:12:text`, `path-12-text` for context) collapse into a `path:` heading plus the original `line…` tails (`crates/crabot-tools/src/normalize.rs`), applied once in `build_tool_result` so the model, the UI, the session file, and the HTML export all carry the same text; the live stream stays raw.
 - **Images & attachments:** history stores only path markers. Images pasted into the prompt are saved under `.agent/attachments/` by `src/app/paste.rs`, and files dragged onto the window are classified by extension, then both follow the same marker flow. When a request is built, `src/llm/attachment.rs` reads text attachments (bounded by the `read` limit and truncated with a marker), references non-text, non-image files by path only, and `src/llm/image.rs` encodes images under a per-request allowance, spending it on the newest pictures and degrading the rest to a text notice; chat previews are decoded lazily in `src/app/conversation.rs`.
 - **Model database:** `assets/models.json` is generated from models.dev/models-cn by `cargo run --example update_models`; don't hand-edit it.
-- **Crate boundary:** `crabot-tools` must not gain a dependency on the GUI crate. Facts only the app knows arrive by injection or parameters instead of imports: `main` calls `tools::set_app_title(crabot::app_title())`, `ImageBudget::for_model` takes the provider `api_type` string, and items that tools own but the app also names (`TaskTier`, the error envelope, `atomic`, the `setup` defaults) are re-exported from `crabot::model`, `crabot::chat`, `crabot::atomic`, and `crabot::setup` so their legacy paths keep working.
+- **Crate boundary:** `crabot-tools` must not gain a dependency on the GUI crate, and `crabot-config` depends only on `crabot-tools` plus GUI-free libraries. Facts only the app knows arrive by injection or parameters instead of imports: `main` calls `tools::set_app_title(crabot::app_title())`, `ImageBudget::for_model` takes the provider `api_type` string, and items that support crates own but the app also names (`TaskTier`, the error envelope, `atomic`, the `setup` defaults) are re-exported from `crabot::model`, `crabot::chat`, `crabot::atomic`, and `crabot::setup` so their legacy paths keep working.
 - **Style:** short, purposeful comments; keep functions small and names meaningful; run `cargo fmt` and `cargo clippy` before wrapping up.
 
 ## Repository
 
-- **Commands:** `cargo build --release`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`, `cargo test --workspace`.
-- **Tests:** `cargo test -p crabot-tools` runs the tool suite without building iced (the fast loop for tool work); `cargo test -p crabot` covers sessions and chat. The `bash` tests need a real `bash` on `PATH` (Git Bash on Windows) and fail with `program not found` without one, whatever the code says.
-- **CI:** `.github/workflows/rust.yml` (push/PR → `cargo build --release` + `cargo clippy --workspace --all-targets -- -D warnings`), `.github/workflows/release.yml` (`v*` tag → GitHub Release). The lint step selects the whole workspace, so both crates' warnings fail CI; the build compiles the tools crate as the app's dependency.
+- **Commands:** `cargo build --release --workspace --bins`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`, `cargo test --workspace`.
+- **Tests:** `cargo test -p crabot-tools` runs the tool suite without building iced (the fast loop for tool work); `cargo test -p crabot-config` runs the config validation suite without the GUI stack; `cargo test -p crabot` covers sessions and chat. The `bash` tests need a real `bash` on `PATH` (Git Bash on Windows) and fail with `program not found` without one, whatever the code says.
+- **CI:** `.github/workflows/rust.yml` (push/PR → `cargo build --release --workspace --bins` + `cargo clippy --workspace --all-targets -- -D warnings`), `.github/workflows/release.yml` (`v*` tag → GitHub Release). The lint step selects the whole workspace, so every crate's warnings fail CI; the build compiles `crabot-config` and its checker alongside the tools crate and app.
 - **Ignored:** `/target`, `/tmp`, `/.agent`, and local tooling directories (`/.reasonix`, `/.codebase-memory`, `/.codegraph`, `justfile`, `reasonix.toml`, `nul`).
 - **`AGENTS.md`** at the workspace root is auto-detected by crabot and can be injected into the system prompt — keep it accurate and concise.

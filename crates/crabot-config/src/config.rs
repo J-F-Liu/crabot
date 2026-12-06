@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use http::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 
+use crabot_tools::custom::ToolList;
+use crabot_tools::mcp::{McpList, McpServer, McpTransport};
+use crabot_tools::{BUILTIN_NAMES, ensure_http_url};
+
 use crate::model::{ModelConfig, ModelList, TaskTier};
 use crate::settings::Settings;
-use crate::tools::custom::ToolList;
-use crate::tools::mcp::{McpList, McpServer, McpTransport};
-use crate::tools::{BUILTIN_NAMES, ensure_http_url};
 
 const SETTINGS_FILE: &str = "settings.ron";
 const MODELS_FILE: &str = "models.ron";
@@ -121,7 +122,7 @@ fn report_ignored(path: &Path, ignored: Vec<String>, report: &mut Report) {
 }
 
 /// Deserialize RON text with the same default options as
-/// [`crate::atomic::load_ron`], returning the value and the fields serde
+/// [`crabot_tools::atomic::load_ron`], returning the value and the fields serde
 /// ignored (also on failure, so a typo in a required field is reported next
 /// to the missing-field error).
 fn parse_ron<T: DeserializeOwned>(text: &str) -> Result<(T, Vec<String>), (String, Vec<String>)> {

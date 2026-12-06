@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crabot_tools::{ToolLimits, ToolRegistry};
+
 use crate::i18n::Lang;
 use crate::model::TaskModels;
-use crate::tools::{ToolLimits, ToolRegistry};
 
 /// Chat text-size zoom bounds, shared by the settings slider and Ctrl+/-.
 pub const FONT_SCALE_MIN: f32 = 0.5;
@@ -270,14 +271,14 @@ macro_rules! merge_untouched {
 impl Settings {
     /// Path to `~/.crabot/settings.ron`.
     pub fn path() -> PathBuf {
-        crate::setup::config_dir().join("settings.ron")
+        crabot_tools::setup::config_dir().join("settings.ron")
     }
 
     /// Load settings from disk, returning defaults when the file is missing or
     /// unparsable; a malformed file is moved aside and its `.bak` is used when
     /// available.
     pub fn load() -> Self {
-        crate::atomic::load_ron(&Self::path()).unwrap_or_default()
+        crabot_tools::atomic::load_ron(&Self::path()).unwrap_or_default()
     }
 
     /// Refresh `mcp_servers` / `agent_tools` from the live registry. Unknown
@@ -325,16 +326,16 @@ impl Settings {
     /// untouched, so the caller can retry with the same baseline.
     pub fn save_merged(&self, baseline: &Settings) -> std::io::Result<Settings> {
         let path = Self::path();
-        crate::atomic::with_lock(&path, || {
+        crabot_tools::atomic::with_lock(&path, || {
             // `load_ron` moves an unparsable file aside instead of overwriting it.
-            let disk = crate::atomic::load_ron::<Settings>(&path);
+            let disk = crabot_tools::atomic::load_ron::<Settings>(&path);
             let merged = match &disk {
                 Some(disk) if disk != baseline => merge_settings(baseline, self, disk),
                 _ => self.clone(),
             };
             // Skip the write (and its mtime bump) when the file already holds this.
             if disk.as_ref() != Some(&merged) {
-                crate::atomic::save_ron(&path, &merged, ron::ser::PrettyConfig::default())?;
+                crabot_tools::atomic::save_ron(&path, &merged, ron::ser::PrettyConfig::default())?;
             }
             Ok(merged)
         })

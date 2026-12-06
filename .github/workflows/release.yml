@@ -41,7 +41,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release
-        run: cargo build --release --bins --target ${{ matrix.target }}
+        run: cargo build --release --workspace --bins --target ${{ matrix.target }}
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'

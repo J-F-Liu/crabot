@@ -13,8 +13,8 @@
 //! - Keep key strings in plain ASCII English; translations are UTF-8.
 
 pub mod center;
+pub mod chrome;
 pub mod left;
-pub mod main;
 pub mod right;
 pub mod settings;
 
@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 /// All area tables, in lookup-priority order (earlier wins).
 const TABLES: &[&[(&str, &str)]] = &[
-    main::TABLE,
+    chrome::TABLE,
     left::TABLE,
     center::TABLE,
     right::TABLE,

@@ -1,4 +1,4 @@
-//! Translations for app-level chrome: modals, update banner, window chrome.
+//! Translations for app-level chrome: dialogs, update banner, notices, window chrome.
 //! See `crate::i18n::zh` for conventions. Add new pairs here as you wrap
 //! strings with `lang.tr("...")`.
 

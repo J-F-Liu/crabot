@@ -1,0 +1,31 @@
+[package]
+name = "crabot-config"
+version.workspace = true
+edition.workspace = true
+description = "Crabot's persisted configuration schema and RON validation, free of the GUI stack."
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+crabot-tools = { path = "../crabot-tools" }
+serde.workspace = true
+# Report unknown config-file fields instead of silently ignoring typos.
+serde_ignored = "0.1"
+ron.workspace = true
+http.workspace = true
+indexmap.workspace = true
+shell-words.workspace = true
+# `reqwest::Url` keeps MCP URL validation in step with `ensure_http_url`.
+reqwest.workspace = true
+arrayvec = { version = "0.7.8", features = ["serde"] }
+chrono.workspace = true
+# `TokenAmount::from_genai` reads provider usage from the shared model types.
+genai.workspace = true
+tracing.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-registry.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

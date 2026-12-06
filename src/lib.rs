@@ -2,15 +2,16 @@
 #![warn(clippy::significant_drop_in_scrutinee)]
 
 pub mod chat;
-pub mod config;
-pub mod i18n;
 pub mod model;
 pub mod model_database;
 pub mod session;
-pub mod settings;
 pub mod setup;
 pub mod user;
 pub mod workspace;
+
+// The config schema lives in its own crate so the console checker builds
+// without the GUI stack; re-exported here to keep the legacy module paths.
+pub use crabot_config::{config, i18n, settings};
 
 // The tool infrastructure lives in its own crate so tool tests build without
 // the GUI stack; re-exported here to keep the legacy `crate::tools::*` paths.
