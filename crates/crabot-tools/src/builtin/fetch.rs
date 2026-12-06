@@ -1,0 +1,289 @@
+use std::path::Path;
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+use dom_smoothie::{Article, Config, Readability};
+use serde_json::{Value, json};
+
+use crate::{
+    CANCEL_REASON, Tool, arg_str, decode_bytes, http, required_str, tool_limits, truncate_output,
+};
+
+pub struct FetchTool;
+
+impl Tool for FetchTool {
+    fn name(&self) -> &str {
+        "fetch"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch a webpage or remote document over HTTP/HTTPS. Defaults to cleaned, LLM-friendly Markdown; `format: \"text\"` returns extracted plain text and `format: \"html\"` raw markup. Use HTML only when page structure or raw markup is required."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "The HTTP or HTTPS URL to fetch."
+                },
+                "format": {
+                    "type": "string",
+                    "description": "The format of the returned content.",
+                    "enum": ["markdown", "text", "html"]
+                }
+            },
+            "required": ["url"]
+        })
+    }
+
+    fn execute_inner(
+        &self,
+        args: &Value,
+        _workspace: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        execute(args, cancel)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Markdown,
+    Text,
+    Html,
+}
+
+/// Content classification derived from the response's Content-Type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Html,
+    /// JSON, plain text, Markdown, XML — returned verbatim.
+    Text,
+    Unsupported,
+}
+
+pub(super) fn execute(args: &Value, cancel: &CancellationToken) -> Result<String, String> {
+    let limits = tool_limits();
+    let max_body_bytes = limits.fetch_max_body_bytes;
+
+    let url = required_str(args, "url")?;
+    let format = match arg_str(args, "format").unwrap_or("markdown") {
+        "markdown" => Format::Markdown,
+        "text" => Format::Text,
+        "html" => Format::Html,
+        other => {
+            return Err(format!(
+                "Invalid 'format' argument '{other}' (expected markdown, text, or html)"
+            ));
+        }
+    };
+
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL '{url}': {e}"))?;
+    http::ensure_http_url(&parsed)?;
+
+    // Read at call time so runtime settings changes take effect (the client is cached).
+    let timeout = Duration::from_millis(limits.fetch_timeout_ms);
+
+    tokio::runtime::Handle::current().block_on(async {
+        // Race the HTTP request against user cancellation.
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(CANCEL_REASON.into());
+            }
+            r = http::client()?.get(parsed.clone()).timeout(timeout).send() => {
+                // reqwest embeds the URL in its error; the call args already show it.
+                r.map_err(|e| format!("Failed to fetch: {}", e.without_url()))?
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Failed to fetch: HTTP {status}"));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+
+        let body_bytes = http::read_body(resp, max_body_bytes, cancel).await?;
+
+        // Charset-aware decoding only — a fetched body is data, not terminal
+        // output, so escapes and control characters stay. Re-truncate since
+        // decoding may expand bytes (e.g. UTF-16 → UTF-8).
+        let body = truncate_body(decode_bytes(&body_bytes), max_body_bytes);
+
+        let output = match classify(mime_type(&content_type), &body) {
+            ContentKind::Html => convert_html(&body, url, format)?,
+            ContentKind::Text => body,
+            ContentKind::Unsupported => {
+                return Err(format!(
+                    "Unsupported content type '{content_type}' — only HTML, JSON, and text are supported"
+                ));
+            }
+        };
+        Ok(truncate_output(output))
+    })
+}
+
+// ── body helpers ───────────────────────────────────────────────────
+
+/// Truncate `s` to at most `max_bytes` bytes on a UTF-8 boundary.
+pub fn truncate_body(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut truncated = s;
+    let end = truncated.floor_char_boundary(max_bytes);
+    truncated.truncate(end);
+    truncated
+}
+
+/// Extract the bare MIME type from a Content-Type header value.
+pub fn mime_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or("").trim()
+}
+
+/// Classify the response content; sniff the body when the header is missing.
+pub fn classify(mime: &str, body: &str) -> ContentKind {
+    if mime.is_empty() {
+        return if looks_like_html(body) {
+            ContentKind::Html
+        } else {
+            ContentKind::Text
+        };
+    }
+    let mime = mime.to_ascii_lowercase();
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        ContentKind::Html
+    } else if is_textual_mime(&mime) {
+        ContentKind::Text
+    } else {
+        ContentKind::Unsupported
+    }
+}
+
+fn is_textual_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime == "application/xml"
+        || mime.ends_with("+xml")
+        || mime == "application/javascript"
+}
+
+/// Cheap sniff for HTML when the server omits Content-Type.
+pub fn looks_like_html(body: &str) -> bool {
+    let mut rest = body.trim_start();
+    // Skip leading HTML comments like `<!-- license banner -->`.
+    while let Some(after) = rest.strip_prefix("<!--") {
+        match after.find("-->") {
+            Some(end) => rest = after[end + 3..].trim_start(),
+            None => return false,
+        }
+    }
+    starts_with_ignore_ascii_case(rest, "<!doctype html")
+        || starts_with_ignore_ascii_case(rest, "<html")
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+// ── rendering ──────────────────────────────────────────────────────
+
+/// Render an HTML page in the requested format: raw markup, extracted plain
+/// text, or cleaned Markdown (readability extraction with a whole-page
+/// fallback).
+pub fn convert_html(html: &str, url: &str, format: Format) -> Result<String, String> {
+    if format == Format::Html {
+        return Ok(html.to_string());
+    }
+
+    if let Some(article) = extract_article(html, url) {
+        return match format {
+            Format::Text => Ok(article.text_content.trim().to_string()),
+            Format::Markdown => article_markdown(&article),
+            Format::Html => unreachable!("raw HTML handled above"),
+        };
+    }
+
+    // Readability failed or the page is not article-like: convert the whole
+    // page, dropping boilerplate tags.
+    let markdown = full_page_markdown(html)?;
+    match format {
+        Format::Text => Ok(markdown_to_text(&markdown)),
+        Format::Markdown => Ok(markdown),
+        Format::Html => unreachable!("raw HTML handled above"),
+    }
+}
+
+/// Extract the main article content via readability. Returns `None` when the
+/// page is not article-like or extraction fails.
+fn extract_article(html: &str, url: &str) -> Option<Article> {
+    let cfg = Config {
+        max_elements_to_parse: 9000,
+        ..Default::default()
+    };
+    let mut readability = Readability::new(html, Some(url), Some(cfg)).ok()?;
+    if !readability.is_probably_readable() {
+        return None;
+    }
+    let article = readability.parse().ok()?;
+    if article.content.trim().is_empty() {
+        return None;
+    }
+    Some(article)
+}
+
+/// Convert extracted article HTML to Markdown, prefixed with the title.
+fn article_markdown(article: &Article) -> Result<String, String> {
+    let body = htmd::HtmlToMarkdown::new()
+        .convert(&article.content[..])
+        .map_err(|e| format!("Failed to convert article HTML to Markdown: {e}"))?;
+    let title = article.title.trim();
+    if title.is_empty() {
+        Ok(body)
+    } else {
+        Ok(format!("# {title}\n\n{body}"))
+    }
+}
+
+/// Convert a full page to Markdown, skipping boilerplate tags.
+fn full_page_markdown(html: &str) -> Result<String, String> {
+    htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "nav", "header", "footer"])
+        .build()
+        .convert(html)
+        .map_err(|e| format!("Failed to convert page HTML to Markdown: {e}"))
+}
+
+/// Strip Markdown syntax, keeping readable plain text: inline formatting
+/// markers and link URLs are dropped, block boundaries become newlines, and
+/// list items keep a `-` bullet.
+fn markdown_to_text(markdown: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut text = String::with_capacity(markdown.len());
+    for event in Parser::new(markdown) {
+        match event {
+            Event::Text(t) | Event::Code(t) => text.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => text.push('\n'),
+            Event::Start(Tag::Item) => text.push_str("- "),
+            // Code block contents already end with a newline.
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) if !text.ends_with('\n') => text.push('\n'),
+            _ => {}
+        }
+    }
+    text.trim().to_string()
+}

@@ -217,7 +217,7 @@ pub async fn send_stream(
 
     // Publish what this route can consume, so `read` refuses an image the
     // model could not see and reports the dimensions the request will carry.
-    let image_budget = ImageBudget::for_model(&model);
+    let image_budget = ImageBudget::for_model(&model.api_type);
     set_route_images(
         tab_number,
         RouteImages {

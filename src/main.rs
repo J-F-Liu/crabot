@@ -53,6 +53,8 @@ pub fn main() -> iced::Result {
     );
     setup::ensure_default_files();
     fonts::load_system_fonts();
+    // Name the app in tool HTTP User-Agents before any client is built.
+    tools::set_app_title(crabot::app_title());
     // Apply system-proxy settings before any HTTP client is built.
     tools::configure_proxy(
         saved.use_system_proxy_for_llm,

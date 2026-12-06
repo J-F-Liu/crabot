@@ -24,26 +24,14 @@ pub fn default_models() -> &'static str {
 }
 
 /// Embedded default custom-tools configuration.
-pub fn default_tools() -> &'static str {
-    ASSETS
-        .get_file("tools.ron")
-        .and_then(|f| f.contents_utf8())
-        .unwrap_or("")
-}
+pub use crabot_tools::setup::default_tools;
 
 /// Embedded default MCP-server configuration.
-pub fn default_mcp() -> &'static str {
-    ASSETS
-        .get_file("mcp.ron")
-        .and_then(|f| f.contents_utf8())
-        .unwrap_or("")
-}
+pub use crabot_tools::setup::default_mcp;
 
 /// The crabot config directory (`~/.crabot`), falling back to a cwd-relative
 /// `.crabot` when no home directory is available.
-pub fn config_dir() -> PathBuf {
-    home::home_dir().unwrap_or_default().join(".crabot")
-}
+pub use crabot_tools::setup::config_dir;
 
 /// The default workspace path (`~/.crabot`) used when no workspace is set.
 pub fn default_workspace_path() -> PathBuf {
@@ -77,14 +65,8 @@ fn install_panic_hook(log_dir: &Path) {
     }));
 }
 
-/// Install rustls' process-level crypto provider.
-///
-/// `reqwest` is built with `rustls-no-provider` (see `Cargo.toml`), so this must
-/// run before the first HTTPS client is created. Idempotent: `install_default`
-/// only errors when a provider is already installed (bashkit installs this one).
-pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+/// Install rustls' process-level crypto provider, shared with the tool HTTP clients.
+pub use crabot_tools::setup::install_crypto_provider;
 
 /// Collapses consecutive identical records (same level, target, and fields);
 /// `iced_winit` repeats its surface error every frame while minimized.
@@ -201,8 +183,9 @@ pub fn ensure_default_files() {
 
     seed_bundled_dir(&crabot_dir, "preamble");
     seed_bundled_dir(&crabot_dir, "skills");
-    seed_bundled_file(&crabot_dir, "tools.ron");
-    seed_bundled_file(&crabot_dir, "mcp.ron");
+    // Tool/MCP defaults live in `crabot-tools`, so seed the same text it loads.
+    seed_file(&crabot_dir, "tools.ron", default_tools().as_bytes());
+    seed_file(&crabot_dir, "mcp.ron", default_mcp().as_bytes());
     seed_bundled_file(&crabot_dir, "settings.ron");
     // The default workspace's agent guide; user edits survive upgrades.
     seed_bundled_file(&crabot_dir, "AGENTS.md");
@@ -227,10 +210,15 @@ fn seed_bundled_dir(crabot_dir: &Path, name: &str) {
 
 /// Copy a bundled asset file into `~/.crabot/` if missing.
 fn seed_bundled_file(crabot_dir: &Path, name: &str) {
+    if let Some(file) = ASSETS.get_file(name) {
+        seed_file(crabot_dir, name, file.contents());
+    }
+}
+
+/// Write `contents` into `~/.crabot/<name>` if the file is missing.
+fn seed_file(crabot_dir: &Path, name: &str, contents: &[u8]) {
     let dest = crabot_dir.join(name);
-    if !dest.is_file()
-        && let Some(file) = ASSETS.get_file(name)
-    {
-        let _ = std::fs::write(&dest, file.contents());
+    if !dest.is_file() {
+        let _ = std::fs::write(&dest, contents);
     }
 }

@@ -162,39 +162,8 @@ impl ModelConfig {
 }
 
 /// Difficulty tiers for the `task` tool, each mapped to a [`TaskModels`] entry.
-#[derive(Debug, Clone, Copy)]
-pub enum TaskTier {
-    Easy,
-    Hard,
-}
-
-impl TaskTier {
-    /// All tiers, in display order.
-    pub const ALL: [TaskTier; 2] = [TaskTier::Easy, TaskTier::Hard];
-
-    /// Lowercase name, also the tool-schema value.
-    pub fn name(self) -> &'static str {
-        match self {
-            TaskTier::Easy => "easy",
-            TaskTier::Hard => "hard",
-        }
-    }
-
-    /// Display label, also its translation key.
-    pub fn label(self) -> &'static str {
-        match self {
-            TaskTier::Easy => "Easy",
-            TaskTier::Hard => "Hard",
-        }
-    }
-
-    /// Parse a schema value (case-insensitive); unknown names yield `None`.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|tier| tier.name().eq_ignore_ascii_case(name))
-    }
-}
+/// Defined with the tool's schema; re-exported for the model configuration.
+pub use crabot_tools::TaskTier;
 
 /// Sub-agent models for the `task` tool, one per tier; an empty config inherits
 /// the parent session's model.

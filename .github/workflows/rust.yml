@@ -23,4 +23,4 @@ jobs:
     - name: Build
       run: cargo build --release
     - name: Lint
-      run: cargo clippy --no-deps -- -D warnings
+      run: cargo clippy --workspace --all-targets -- -D warnings

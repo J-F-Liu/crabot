@@ -1,43 +1,9 @@
-//! Shared helpers for the integration tests.
-#![allow(dead_code)] // every test binary compiles the full API but uses a slice
+//! Shared helpers for the app-level integration tests.
+#![allow(dead_code)] // the full helper API is kept for every test binary
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, io, process};
-
-use crabot::tools::{ToolRef, await_tool};
-use tokio_util::sync::CancellationToken;
-
-/// A multi-thread runtime for tool execution (`spawn_blocking` needs it).
-pub fn test_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("test runtime")
-}
-
-/// Run a tool on a blocking thread with a runtime context, like the agent loop.
-pub fn run_tool(
-    tool: ToolRef,
-    args: serde_json::Value,
-    workspace: &Path,
-    cancel: CancellationToken,
-) -> Result<String, String> {
-    let workspace = workspace.to_path_buf();
-    test_runtime()
-        .block_on(async {
-            await_tool(tokio::task::spawn_blocking(move || {
-                tool.execute(&args, &workspace, &cancel)
-            }))
-            .await
-        })
-        .unwrap_or_else(Err)
-}
-
-/// The workspace root tools run against in tests.
-pub fn crabot_workspace() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 /// A per-instance-unique temp dir, recursively removed on drop. `path` is
 /// public so call sites stay terse.

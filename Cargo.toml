@@ -1,32 +1,30 @@
 [package]
 name = "crabot"
-version = "1.4.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 default-run = "crabot"
 description = "A smart and powerful coding agent with native GUI."
-license = "MIT"
-repository = "https://github.com/J-F-Liu/crabot"
+license.workspace = true
+repository.workspace = true
 # `iced` is a pinned git dependency without a version, so this crate is not
 # publishable to crates.io; install it from GitHub Releases or `cargo install --git`.
 publish = false
 
-[profile.release]
-opt-level = 3
+[workspace]
+members = ["crates/crabot-tools"]
 
-[features]
-# CPython 3.14 in Wasm for `python`/`python3` when the host has none: +45 MB.
-python = ["bashkit/cpython"]
+[workspace.package]
+version = "1.4.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/J-F-Liu/crabot"
 
-[dependencies]
+[workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-# Report unknown config-file fields instead of silently ignoring typos.
-serde_ignored = "0.1"
 serde_json = "1"
 chrono = "0.4"
-rfd = "0.18"
-home = "0.5"
 # `default` would enable `rustls-tls` = `reqwest/rustls`, which drags in aws-lc-rs;
-# our own reqwest entry below already enables TLS (rustls + ring) and system-proxy.
+# the shared reqwest entry below uses the ring provider installed by `crabot-tools`.
 genai = { version = "=0.7.6", default-features = false }
 futures = "0.3"
 tokio = { version = "1", features = [
@@ -38,46 +36,16 @@ tokio = { version = "1", features = [
     "process",
     "io-util",
 ] }
-iced = { git = "https://github.com/iced-rs/iced", rev = "98bd48fe011efc0ec5819fee0fa7673a7169ff11", default-features = false, features = [
-    "advanced",
-    "tokio",
-    "highlighter",
-    "markdown",
-    "image-without-codecs",
-    "svg",
-    "wgpu",
-    "vello-cpu",
-    "vello-cpu-multithreading",
-    "crisp",
-    "web-colors",
-] }
-# `image` would also pull iced's codec set (AV1/TIFF/EXR/...); our own `image`
-# dependency below enables exactly the formats this app decodes.
 indexmap = { version = "2.14.0", features = ["serde"] }
-regex = "1.12.4"
-
 ignore = "0.4.26"
 dunce = "1"
-gh-emoji = "1.0.8"
 ron = "0.12.2"
-tinytemplate = "1.2.1"
 shell-words = "1.1.1"
-# iced_widget also uses 0.12; staying here keeps a single pulldown-cmark version.
+# iced_widget also uses 0.12; one workspace entry keeps a single version.
 pulldown-cmark = "0.12"
-interprocess = "2"
-include_dir = "0.7.4"
-rmcp = { version = "3", default-features = false, features = [
-    "client",
-    "transport-child-process",
-    "transport-streamable-http-client",
-    "transport-streamable-http-client-reqwest",
-    "which-command",
-] }
 http = "1.4.2"
-arrayvec = { version = "0.7.8", features = ["serde"] }
+# Decoders used by the tools' image policy; the app adds `ico` for its window icon.
 image = { version = "0.25.10", default-features = false, features = [
-    "ico",
-    # Decoders used to probe attached image files for `read`.
     "bmp",
     "png",
     "jpeg",
@@ -93,19 +61,70 @@ reqwest = { version = "0.13.4", default-features = false, features = [
     # Honor HTTP(S)_PROXY/NO_PROXY env (seeded from the Windows system proxy).
     "system-proxy",
 ] }
-
-# reqwest runs with `rustls-no-provider`, so the process-level provider is
-# installed explicitly in `main` via `rustls::crypto::ring`.
-rustls = { version = "0.23", default-features = false, features = [
-    "ring",
-    "std",
-    "tls12",
-    "logging",
-] }
-dom_smoothie = "0.20.0"
-htmd = "0.7.0"
-open = "5.4.0"
 semver = "1.0"
+tempfile = "3.27.0"
+strum = { version = "0.28", features = ["derive"] }
+which = "8.0.6"
+tokio-util = "0.7.19"
+tracing = "0.1.44"
+libc = "0.2"
+# Keep 0.6 in step with hyper-util; 0.101 would add a second registry stack.
+windows-registry = "0.6"
+# One 0.61 stack for rfd/home/mio and the tools' Windows APIs; 0.101 would duplicate it.
+windows-sys = "0.61"
+# One 0.13 X11 stack for iced/winit/enigo and the tools' `_NET_ACTIVE_WINDOW`.
+x11rb = "0.13"
+
+[profile.release]
+opt-level = 3
+
+[features]
+# CPython 3.14 in Wasm for `python`/`python3` when the host has none: +45 MB.
+python = ["crabot-tools/python"]
+
+[dependencies]
+# Tool infrastructure (built-in/custom/MCP tools); re-exported as `crabot::tools`.
+crabot-tools = { path = "crates/crabot-tools" }
+serde.workspace = true
+# Report unknown config-file fields instead of silently ignoring typos.
+serde_ignored = "0.1"
+serde_json.workspace = true
+chrono.workspace = true
+rfd = "0.18"
+genai.workspace = true
+futures.workspace = true
+tokio.workspace = true
+iced = { git = "https://github.com/iced-rs/iced", rev = "98bd48fe011efc0ec5819fee0fa7673a7169ff11", default-features = false, features = [
+    "advanced",
+    "tokio",
+    "highlighter",
+    "markdown",
+    "image-without-codecs",
+    "svg",
+    "wgpu",
+    "vello-cpu",
+    "vello-cpu-multithreading",
+    "crisp",
+    "web-colors",
+] }
+indexmap.workspace = true
+regex = "1.12.4"
+
+ignore.workspace = true
+dunce.workspace = true
+gh-emoji = "1.0.8"
+ron.workspace = true
+shell-words.workspace = true
+pulldown-cmark.workspace = true
+include_dir = "0.7.4"
+http.workspace = true
+arrayvec = { version = "0.7.8", features = ["serde"] }
+# The app decodes the window icon itself; the shared image entry supplies the rest.
+image = { workspace = true, features = ["ico"] }
+reqwest.workspace = true
+
+open = "5.4.0"
+semver.workspace = true
 # Only `ZipArchive::new` + `extract` are used, on our own deflate release assets;
 # `deflate` would also build zopfli (a compressor) for nothing.
 zip = { version = "9.9.0", default-features = false, features = [
@@ -113,88 +132,44 @@ zip = { version = "9.9.0", default-features = false, features = [
 ] }
 flate2 = "1.1.9"
 tar = "0.4.46"
-memchr = "2"
 linkify = "0.12.0"
-bashkit = { version = "=0.22.0", default-features = false, features = [
-    "http_client",
-    "realfs",
-    # 0.17: crypto backend is explicit now (ring = default, aws-lc-rs = FIPS).
-    "ring",
-    # 0.17: named-TZ support moved behind this feature; off ⇒ `date` errors on host TZ.
-    "tzdata",
-] }
-tokio-util = "0.7.19"
-tracing = "0.1.44"
+tokio-util.workspace = true
+tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2.5"
-grep-regex = "0.1"
-grep-searcher = "0.1"
-globset = "0.4"
-encoding_rs = "0.8"
-chardetng = "1.0"
-hostname = "0.4.2"
-tempfile = "3.27.0"
-strum = { version = "0.28", features = ["derive"] }
+tempfile.workspace = true
+strum.workspace = true
 pulldown-cmark-escape = "0.11"
 agent-client-protocol = { version = "5", features = ["stdio"] }
 agent-client-protocol-http = { version = "5", features = ["server"] }
 axum = "0.8"
-which = "8.0.6"
-anstyle-parse = { version = "1.0.0", default-features = false }
+which.workspace = true
 base64 = "0.23.1"
-# Screen capture for the `screenshot` tool; Linux builds need the PipeWire/XCB dev libs.
-xcap = "0.9.8"
-# Percent-encode custom HTTP tool parameters in URLs.
-url = "2"
-enigo = "0.6.1"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target."cfg(windows)".dependencies]
-# Keep 0.6 in step with hyper-util; 0.101 would add a second registry stack.
-windows-registry = "0.6"
-# `wait_window` enumerates descendant processes via ToolHelp;
-# `bash` owns each spawned shell's tree with a job object.
-# Keep 0.61 in step with rfd/home/mio; 0.101 would pull a second windows-sys stack.
-windows-sys = { version = "0.61", features = [
-    "Win32_System_Pipes",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects",
-    "Win32_Storage_FileSystem",
+windows-registry.workspace = true
+# Only the GUI side needs these (taskbar attention and notice frames); the
+# process/job/pointer Windows APIs moved with the tools crate.
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Globalization",
-    # `send_input` moves the pointer across the virtual desktop and focuses windows.
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_System_Threading",
-    # Physical pixels for that move, whatever the process DPI awareness is.
-    "Win32_UI_HiDpi",
     # Clip notice windows to borders with `SetWindowRgn`.
     "Win32_Graphics_Gdi",
 ] }
 
 # X11/Wayland windowing and Linux theme detection only matter on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
-# `send_input` raises windows (`_NET_ACTIVE_WINDOW`) and shapes notices (`SHAPE`).
-# Keep 0.13 in step with iced/winit/enigo; 0.14 would add a second X11 stack.
-x11rb = { version = "0.13", features = ["shape"] }
+# Notice frames are shaped with the X11 `SHAPE` extension.
+x11rb = { workspace = true, features = ["shape"] }
 iced = { git = "https://github.com/iced-rs/iced", rev = "98bd48fe011efc0ec5819fee0fa7673a7169ff11", default-features = false, features = [
     "x11",
     "wayland",
     "wayland-dlopen",
     "wayland-decorations",
     "linux-theme-detection",
-] }
-
-# App-level window activation for `send_input` on macOS.
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std",
-    "libc",
-    "NSRunningApplication",
 ] }
 
 [build-dependencies]

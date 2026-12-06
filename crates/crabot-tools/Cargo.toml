@@ -1,0 +1,112 @@
+[package]
+name = "crabot-tools"
+version.workspace = true
+edition.workspace = true
+description = "Crabot's tool infrastructure: built-in, custom, and MCP tools, free of the GUI stack."
+license.workspace = true
+repository.workspace = true
+
+[features]
+# CPython 3.14 in Wasm for `python`/`python3` when the host has none: +45 MB.
+python = ["bashkit/cpython"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+home = "0.5"
+genai.workspace = true
+futures.workspace = true
+tokio.workspace = true
+indexmap.workspace = true
+ignore.workspace = true
+dunce.workspace = true
+ron.workspace = true
+tinytemplate = "1.2.1"
+shell-words.workspace = true
+pulldown-cmark.workspace = true
+interprocess = "2"
+rmcp = { version = "3", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "which-command",
+] }
+http.workspace = true
+image.workspace = true
+reqwest.workspace = true
+# reqwest runs with `rustls-no-provider`; `setup::install_crypto_provider`
+# installs this ring backend before any HTTPS client is built.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+dom_smoothie = "0.20.0"
+htmd = "0.7.0"
+semver.workspace = true
+memchr = "2"
+bashkit = { version = "=0.22.0", default-features = false, features = [
+    "http_client",
+    "realfs",
+    # 0.17: crypto backend is explicit now (ring = default, aws-lc-rs = FIPS).
+    "ring",
+    # 0.17: named-TZ support moved behind this feature; off ⇒ `date` errors on host TZ.
+    "tzdata",
+] }
+tokio-util.workspace = true
+tracing.workspace = true
+grep-regex = "0.1"
+grep-searcher = "0.1"
+globset = "0.4"
+encoding_rs = "0.8"
+chardetng = "1.0"
+hostname = "0.4.2"
+tempfile.workspace = true
+strum.workspace = true
+which.workspace = true
+anstyle-parse = { version = "1.0.0", default-features = false }
+# Screen capture for the `screenshot` tool; Linux builds need the PipeWire/XCB dev libs.
+xcap = "0.9.8"
+# Percent-encode custom HTTP tool parameters in URLs.
+url = "2"
+enigo = "0.6.1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-registry.workspace = true
+# `wait_window` enumerates descendant processes via ToolHelp;
+# `bash` owns each spawned shell's tree with a job object.
+windows-sys = { workspace = true, features = [
+    "Win32_System_Pipes",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Globalization",
+    # `send_input` moves the pointer across the virtual desktop and focuses windows.
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    # Physical pixels for that move, whatever the process DPI awareness is.
+    "Win32_UI_HiDpi",
+] }
+
+# X11/Wayland windowing for `send_input` only matters on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+# `send_input` raises windows (`_NET_ACTIVE_WINDOW`).
+x11rb.workspace = true
+
+# App-level window activation for `send_input` on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "NSRunningApplication",
+] }
