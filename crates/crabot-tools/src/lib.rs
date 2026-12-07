@@ -104,8 +104,8 @@ pub use paths::{
     workspace_key,
 };
 pub(crate) use paths::{
-    arg_str, arg_u64, convert_path_list_to_native, make_workspace_relative, required_path,
-    required_str,
+    arg_str, arg_u64, candidate_path, convert_path_list_to_native, make_workspace_relative,
+    required_path, required_str,
 };
 #[cfg(windows)]
 pub(crate) use paths::{

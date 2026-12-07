@@ -22,7 +22,7 @@ impl Tool for CrateSourceTool {
     }
 
     fn description(&self) -> &str {
-        "Locate the local source of a crate locked in the workspace `Cargo.lock`, without scanning the cache. Supports registry, git, and path dependencies; use before inspecting dependency source. Run `cargo fetch` if source is missing. Missing crates.io sources include a download URL."
+        "Locate the local source directory of a crate listed in the workspace's Cargo.lock, without scanning the cache. Supports registry, Git, and path dependencies. Use this tool before inspecting dependency source code. If the crate is not listed in Cargo.lock, or the project has no lockfile, return the newest cached source directory instead. If the source is missing, run cargo fetch and retry."
     }
 
     fn schema(&self) -> Value {
@@ -91,8 +91,9 @@ fn resolve(
     let requested = CrateSpec::parse(spec);
     check_cancel(cancel)?;
 
-    let lock_path = find_lock(workspace)
-        .ok_or_else(|| "crate_source: no Cargo.lock found; run `cargo fetch` first".to_string())?;
+    let Some(lock_path) = find_lock(workspace) else {
+        return cached_fallback(spec, &requested, None, workspace, cargo_home, cancel);
+    };
     let lock = fs::read_to_string(&lock_path)
         .map_err(|e| format!("crate_source: failed to read {}: {e}", lock_path.display()))?;
     let locked: Vec<LockedPackage> = parse_lock(&lock)
@@ -103,7 +104,14 @@ fn resolve(
         })
         .collect();
     if locked.is_empty() {
-        return Err(format!("crate_source: {spec} is not in Cargo.lock"));
+        return cached_fallback(
+            spec,
+            &requested,
+            Some(&lock_path),
+            workspace,
+            cargo_home,
+            cancel,
+        );
     }
     if locked.len() > 1 {
         let mut versions: Vec<&str> = locked
@@ -146,6 +154,37 @@ fn source_unavailable(package: &LockedPackage) -> String {
             "{message}; it is a path dependency, so check that its `path` in Cargo.toml points to an existing crate"
         ),
     }
+}
+
+/// Source of a crate no lock lists: its newest cached copy, else an error.
+fn cached_fallback(
+    spec: &str,
+    requested: &CrateSpec,
+    lock_path: Option<&Path>,
+    workspace: &Path,
+    cargo_home: &Path,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, String> {
+    let cached = cached_registry_copies(cargo_home, requested, cancel);
+    check_cancel(cancel)?;
+    cached
+        .into_iter()
+        .next()
+        .ok_or_else(|| not_resolved(spec, lock_path, workspace))
+}
+
+/// Error for a crate neither the lock nor the cargo cache provides.
+fn not_resolved(spec: &str, lock_path: Option<&Path>, workspace: &Path) -> String {
+    let searched = match lock_path {
+        Some(lock) => convert_path_to_unix_style(lock),
+        None => format!(
+            "the cargo cache (no Cargo.lock in {} or any parent)",
+            convert_path_to_unix_style(workspace)
+        ),
+    };
+    format!(
+        "crate_source: {spec} is not in {searched}; check the spelling or a renamed dependency, or run `cargo fetch` in the project that depends on it"
+    )
 }
 
 fn is_crates_io(source: &str) -> bool {
@@ -238,6 +277,17 @@ fn names_equal(left: &str, right: &str) -> bool {
     left == right || left.replace('-', "_") == right.replace('-', "_")
 }
 
+/// The `-` and `_` spellings cargo treats as the same crate name.
+fn name_spellings(name: &str) -> Vec<String> {
+    let mut spellings = vec![name.to_string()];
+    for spelling in [name.replace('-', "_"), name.replace('_', "-")] {
+        if !spellings.contains(&spelling) {
+            spellings.push(spelling);
+        }
+    }
+    spellings
+}
+
 /// Immediate subdirectories of `path`.
 fn subdirs(path: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(path) else {
@@ -254,11 +304,77 @@ fn registry_src_roots(cargo_home: &Path) -> Vec<PathBuf> {
     subdirs(&cargo_home.join("registry").join("src"))
 }
 
+/// Source directory of a locked registry package in the cargo cache.
 fn find_registry_dir(cargo_home: &Path, name: &str, version: &str) -> Option<PathBuf> {
-    registry_src_roots(cargo_home)
-        .into_iter()
-        .map(|root| root.join(format!("{name}-{version}")))
-        .find(|path| path.join("Cargo.toml").is_file())
+    let requested = CrateSpec {
+        name,
+        version: Some(version),
+    };
+    registry_src_roots(cargo_home).into_iter().find_map(|root| {
+        registry_candidates(&root, &requested)
+            .into_iter()
+            .next()
+            .map(|(_, path)| path)
+    })
+}
+
+/// Cached registry sources of a crate no lock lists, newest first.
+fn cached_registry_copies(
+    cargo_home: &Path,
+    requested: &CrateSpec,
+    cancel: &CancellationToken,
+) -> Vec<PathBuf> {
+    let mut found: Vec<(Version, PathBuf)> = Vec::new();
+    for root in registry_src_roots(cargo_home) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        found.extend(registry_candidates(&root, requested));
+    }
+    found.sort_by(|left, right| right.0.cmp(&left.0));
+    found.dedup_by(|left, right| left.0 == right.0);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The directory really holds this package, not a coincidental name prefix.
+fn manifest_matches(path: &Path, name: &str) -> bool {
+    manifest_package(&path.join("Cargo.toml")).is_some_and(|(found, _)| names_equal(&found, name))
+}
+
+/// `(version, dir)` candidates in one `registry/src` root; only name matches
+/// read their manifest.
+fn registry_candidates(root: &Path, requested: &CrateSpec) -> Vec<(Version, PathBuf)> {
+    let spellings = name_spellings(requested.name);
+    if let Some(wanted) = requested.version
+        && let Ok(exact) = Version::parse(wanted)
+    {
+        return spellings
+            .iter()
+            .map(|name| root.join(format!("{name}-{wanted}")))
+            .filter(|path| manifest_matches(path, requested.name))
+            .map(|path| (exact.clone(), path))
+            .collect();
+    }
+    let prefixes: Vec<String> = spellings.iter().map(|name| format!("{name}-")).collect();
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let rest = prefixes
+                .iter()
+                .find_map(|prefix| name.strip_prefix(prefix.as_str()))?;
+            let version = Version::parse(rest).ok()?;
+            if !requested.accepts(&version) {
+                return None;
+            }
+            let path = entry.path();
+            manifest_matches(&path, requested.name).then_some((version, path))
+        })
+        .collect()
 }
 
 fn git_checkout_dirs(cargo_home: &Path) -> Vec<PathBuf> {

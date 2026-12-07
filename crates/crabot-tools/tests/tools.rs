@@ -1297,15 +1297,17 @@ version = "0.1.0"
 
 #[test]
 fn crate_source_rejects_unknown_crates() {
+    let workspace = crabot_workspace();
     let error = run_tool(
         Arc::new(crabot_tools::crate_source::CrateSourceTool),
         json!({ "crate": "definitely_not_a_real_crate" }),
-        &crabot_workspace(),
+        &workspace,
         CancellationToken::new(),
     )
     .unwrap_err();
 
-    assert!(error.contains("not in Cargo.lock"), "{error}");
+    let lock = convert_path_to_unix_style(&workspace.join("Cargo.lock"));
+    assert!(error.contains(&lock), "{error}");
 }
 
 // ── cargo registry guard ────────────────────────────────────

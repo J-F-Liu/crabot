@@ -1,24 +1,53 @@
 //! Cargo registry root checks shared by the search tools.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::convert_path_to_unix_style;
+use super::{candidate_path, convert_path_to_unix_style};
 
 /// Agent-facing refusal for searching a whole cargo registry.
 pub(crate) const WHOLE_CARGO_REGISTRY_MESSAGE: &str = "Never search whole cargo registry";
 
 /// Cargo's home directory (`CARGO_HOME` or `~/.cargo`), resolved against `workspace`.
 pub(crate) fn cargo_home(workspace: &Path) -> PathBuf {
-    let home = std::env::var_os("CARGO_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home::home_dir().map(|home| home.join(".cargo")))
-        .unwrap_or_else(|| PathBuf::from(".cargo"));
-    if home.is_absolute() {
-        home
-    } else {
-        workspace.join(home)
+    match std::env::var_os("CARGO_HOME").filter(|value| !value.is_empty()) {
+        Some(value) => configured_home(&value, workspace),
+        None => home::home_dir()
+            .map(|home| home.join(".cargo"))
+            .unwrap_or_else(|| workspace.join(".cargo")),
     }
+}
+
+/// `CARGO_HOME` as a host path: `~` expands, MSYS `/c/...` becomes a drive path.
+fn configured_home(value: &OsStr, workspace: &Path) -> PathBuf {
+    match value.to_str() {
+        Some(text) => candidate_path(&expand_tilde(text), workspace),
+        // A non-UTF-8 value is used verbatim, relative to the workspace.
+        None => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            }
+        }
+    }
+}
+
+/// Expand a leading `~` or `~/` like a shell.
+fn expand_tilde(text: &str) -> String {
+    let Some(rest) = text.strip_prefix('~') else {
+        return text.to_string();
+    };
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return text.to_string();
+    }
+    let Some(home) = home::home_dir() else {
+        return text.to_string();
+    };
+    home.join(rest.trim_start_matches(['/', '\\']))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// True for a whole registry root, not a crate directory:

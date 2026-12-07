@@ -243,7 +243,7 @@ pub fn tmp_host_dir() -> std::path::PathBuf {
 ///
 /// Handles native absolute paths, Windows Unix‑style paths such as
 /// `/c/Users/...`, and workspace‑relative paths.
-fn candidate_path(path: &str, workspace: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn candidate_path(path: &str, workspace: &std::path::Path) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     if p.is_absolute() {
         return p.to_path_buf();
