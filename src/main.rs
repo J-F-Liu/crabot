@@ -44,6 +44,8 @@ pub fn main() -> iced::Result {
     let _log_guard = setup::init_logging();
     // Must precede any HTTP client: reqwest is built with `rustls-no-provider`.
     setup::install_crypto_provider();
+    // Seed defaults before loading settings, or the first launch misses them.
+    setup::ensure_default_files();
     let saved = crabot::settings::Settings::load();
     let backend = parse_backend(&saved.iced_backend);
     tracing::info!(
@@ -51,7 +53,6 @@ pub fn main() -> iced::Result {
         iced_backend = %saved.iced_backend,
         "crabot starting"
     );
-    setup::ensure_default_files();
     fonts::load_system_fonts();
     // Name the app in tool HTTP User-Agents before any client is built.
     tools::set_app_title(crabot::app_title());

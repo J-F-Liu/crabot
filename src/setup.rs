@@ -175,7 +175,7 @@ pub fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
     guard
 }
 
-/// On first boot, seed `~/.crabot/` with compiled-in default assets.
+/// Seed `~/.crabot/` with compiled-in defaults; must precede `Settings::load()`.
 pub fn ensure_default_files() {
     let crabot_dir = default_workspace_path();
     let _ = std::fs::create_dir_all(&crabot_dir);
