@@ -1,6 +1,6 @@
 //! Version-check banner for newer GitHub releases.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const RELEASES_URL: &str = "https://github.com/J-F-Liu/crabot/releases";
 
 /// Latest update-extraction dir: keeps the returned exe path alive until
-/// restart; replaced (and cleaned up) by the next update.
+/// restart; dropped after a successful install or replaced by the next update.
 static EXTRACT_DIR: Mutex<Option<tempfile::TempDir>> = Mutex::new(None);
 
 /// Download state machine for the "Install New Version" button.
@@ -169,14 +169,14 @@ pub(crate) async fn download_and_extract(
     Ok(exe)
 }
 
-fn extract_zip(archive: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     zip.extract(dest).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn extract_tar_gz(archive: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut tar = tar::Archive::new(gz);
@@ -185,47 +185,121 @@ fn extract_tar_gz(archive: &std::path::Path, dest: &std::path::Path) -> Result<(
 }
 
 /// Find the extracted executable inside the extraction directory.
-fn find_executable(dir: &std::path::Path) -> Result<PathBuf, String> {
+fn find_executable(dir: &Path) -> Result<PathBuf, String> {
     let exe_name = if cfg!(windows) {
         "crabot.exe"
     } else {
         "crabot"
     };
+    let bare_name = exe_name.trim_end_matches(".exe");
     for entry in walkdir(dir, 0) {
         let entry = entry.map_err(|e| e.to_string())?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if name == exe_name || name == exe_name.trim_end_matches(".exe") {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == exe_name || name == bare_name {
             return Ok(entry.path());
         }
     }
-    Err(format!("Executable '{exe_name}' not found in {dir:?}"))
+    Err(format!(
+        "executable '{exe_name}' not found in {}",
+        dir.display()
+    ))
 }
 
-/// Replace the currently running executable with a new one.
-///
-/// Strategy (works on all platforms including Windows):
-/// 1. Rename the current exe to `{{current}}.old` to free the path.
-/// 2. Copy the new exe into the original location.
-/// 3. The `{{current}}.old` leftover will be removed on the next update.
-pub(crate) fn replace_current_exe(new_exe: &std::path::Path) -> Result<(), String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Parent directory, with the path included in the error.
+fn parent_dir(path: &Path) -> Result<&Path, String> {
+    path.parent()
+        .ok_or_else(|| format!("no parent directory for {}", path.display()))
+}
 
-    let mut backup = current.clone();
-    let orig_name = backup
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    backup.set_file_name(format!("{orig_name}.old"));
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(&current, &backup).map_err(|e| e.to_string())?;
-    std::fs::copy(new_exe, &current).map_err(|e| e.to_string())?;
-    Ok(())
+/// Rename `from` to `to`, reporting both paths on failure.
+fn rename_file(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::rename(from, to)
+        .map_err(|e| format!("failed to move {} to {}: {e}", from.display(), to.display()))
+}
+
+/// Copy `from` over `to`, reporting both paths on failure.
+fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::copy(from, to)
+        .map(|_| ())
+        .map_err(|e| format!("failed to copy {} to {}: {e}", from.display(), to.display()))
+}
+
+/// Install an extracted update: copy every file beside the new exe into the
+/// running exe's directory. The current exe is renamed to `.old` first because
+/// Windows locks it; the next update removes that leftover.
+pub(crate) fn install_update(new_exe: &Path) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target_dir = parent_dir(&current)?;
+    // Companion files sit beside the archive's exe, which marks the package root.
+    let source_dir = parent_dir(new_exe)?;
+
+    let mut backup = current.clone().into_os_string();
+    backup.push(".old");
+    let backup = PathBuf::from(backup);
+    if let Err(e) = std::fs::remove_file(&backup)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %backup.display(), "failed to remove stale backup: {e}");
+    }
+    rename_file(&current, &backup)?;
+
+    let copied = copy_tree(source_dir, target_dir, new_exe)
+        .and_then(|count| copy_file(new_exe, &current).map(|()| count));
+    match copied {
+        Ok(files) => {
+            tracing::info!(
+                dir = %target_dir.display(),
+                files = files + 1,
+                "installed update files"
+            );
+            let _ = crabot::lock(&EXTRACT_DIR).take();
+            Ok(())
+        }
+        Err(e) => {
+            // Restore the original so the running app stays functional.
+            if let Err(restore) = rename_file(&backup, &current) {
+                tracing::error!(
+                    backup = %backup.display(),
+                    exe = %current.display(),
+                    "failed to restore the original executable: {restore}"
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Copy every file under `src` into `dst`, preserving relative paths and
+/// overwriting existing files; `skip` is left out. Returns the file count.
+fn copy_tree(src: &Path, dst: &Path, skip: &Path) -> Result<usize, String> {
+    let mut copied = 0;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("failed to read directory {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", src.display()))?;
+        let path = entry.path();
+        let dest = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+        if file_type.is_dir() {
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("failed to create directory {}: {e}", dest.display()))?;
+            copied += copy_tree(&path, &dest, skip)?;
+        } else if file_type.is_file() && path != skip {
+            copy_file(&path, &dest)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// Shallow recursive walk of a directory (max depth 3).
-fn walkdir(dir: &std::path::Path, depth: u32) -> Vec<Result<std::fs::DirEntry, std::io::Error>> {
+fn walkdir(dir: &Path, depth: u32) -> Vec<Result<std::fs::DirEntry, std::io::Error>> {
     let mut out = Vec::new();
     if depth > 3 {
         return out;
@@ -254,7 +328,7 @@ pub(crate) fn update_banner(
             Some(OverlayEvent::InstallUpdate),
         ),
         UpdateDownloadState::Failed => banner_button(
-            lang.tr("Download Failed"),
+            lang.tr("Update Failed"),
             13.0,
             Some(OverlayEvent::InstallUpdate),
         ),

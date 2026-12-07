@@ -73,8 +73,8 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
                 let current_exe = std::env::current_exe().ok();
                 app.settings.last_update_version = None;
                 app.save_settings();
-                if let Err(e) = update::replace_current_exe(&path) {
-                    tracing::error!("Failed to replace executable: {e}");
+                if let Err(e) = update::install_update(&path) {
+                    tracing::error!("Failed to install update: {e}");
                     app.overlay.download_state = UpdateDownloadState::Failed;
                     return Task::none();
                 }

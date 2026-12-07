@@ -43,16 +43,19 @@ jobs:
       - name: Build release
         run: cargo build --release --workspace --bins --target ${{ matrix.target }}
 
+      # README.md is staged beside the binaries so every tar implementation
+      # stores it at the archive root.
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
+          cp README.md target/${{ matrix.target }}/release/
           cd target/${{ matrix.target }}/release
-          tar -czf ${{ github.workspace }}/${{ matrix.archive }} crabot crabot-config-check
+          tar -czf ${{ github.workspace }}/${{ matrix.archive }} crabot crabot-config-check README.md
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         run: |
-          Compress-Archive -Path 'target/${{ matrix.target }}/release/crabot.exe','target/${{ matrix.target }}/release/crabot-config-check.exe' -DestinationPath ${{ matrix.archive }}
+          Compress-Archive -Path 'README.md','target/${{ matrix.target }}/release/crabot.exe','target/${{ matrix.target }}/release/crabot-config-check.exe' -DestinationPath ${{ matrix.archive }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

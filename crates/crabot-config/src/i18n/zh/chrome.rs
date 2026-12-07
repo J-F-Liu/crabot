@@ -38,7 +38,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ),
     // ── update.rs ──
     ("Install New Version", "安装新版本"),
-    ("Download Failed", "下载失败"),
+    ("Update Failed", "更新失败"),
     ("⏳ Downloading…", "⏳ 下载中…"),
     ("Restart to Update", "重启以更新"),
     (
