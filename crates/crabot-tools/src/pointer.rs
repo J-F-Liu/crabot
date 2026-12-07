@@ -73,6 +73,7 @@ fn virtual_desktop() -> Option<Rect> {
 
 /// Scale a point into the 0-65535 space injected moves use.
 #[cfg(any(windows, test))]
+#[allow(dead_code)] // Windows is the only caller.
 fn absolute(desktop: Rect, (x, y): (i32, i32)) -> (i32, i32) {
     let axis = |value: i32, origin: f32, extent: f32| {
         let span = (extent as i64 - 1).max(1);

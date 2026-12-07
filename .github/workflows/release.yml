@@ -25,7 +25,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Keep in sync with rust.yml: gbm-sys links -lgbm (from libgbm-dev)
       # unconditionally, so a missing dev package fails only at link time.
@@ -58,7 +58,7 @@ jobs:
           Compress-Archive -Path 'README.md','target/${{ matrix.target }}/release/crabot.exe','target/${{ matrix.target }}/release/crabot-config-check.exe' -DestinationPath ${{ matrix.archive }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
