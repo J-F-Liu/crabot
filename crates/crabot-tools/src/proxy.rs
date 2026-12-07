@@ -4,9 +4,13 @@
 //! only the registry, which HTTP clients never read; other platforms rely on
 //! env vars.
 
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(feature = "bashkit")]
+use std::net::SocketAddr;
+use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(feature = "bashkit")]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The HKCU `Internet Settings` key holding the system proxy.
@@ -87,6 +91,7 @@ pub fn configure_proxy(for_llm: bool, for_tools: bool) {
     }
     // Explicit env needs no probing; adopt it on this thread.
     if explicit_proxy_env() {
+        #[cfg(feature = "bashkit")]
         if for_tools {
             install_sandbox_transport();
         }
@@ -140,6 +145,7 @@ fn adopt_system_proxy(for_tools: bool) -> bool {
     }
     if for_tools {
         export_proxy_env(&proxy);
+        #[cfg(feature = "bashkit")]
         install_sandbox_transport();
     }
     true
@@ -230,6 +236,7 @@ fn export_proxy_env(proxy: &SystemProxy) {
 
 /// Install the sandbox curl/wget transport (env-driven; on failure curl
 /// stays on bashkit's direct transport).
+#[cfg(feature = "bashkit")]
 fn install_sandbox_transport() {
     match SystemProxyTransport::new() {
         Ok(transport) => {
@@ -368,10 +375,12 @@ fn proxy_host_port(url: &str) -> Option<(String, u16)> {
 
 /// reqwest transport routing sandbox curl/wget through the proxy; bashkit's
 /// allowlist/SSRF policy still runs first.
+#[cfg(feature = "bashkit")]
 struct SystemProxyTransport {
     client: reqwest::Client,
 }
 
+#[cfg(feature = "bashkit")]
 impl SystemProxyTransport {
     /// Env-driven client — reads the vars `adopt_system_proxy` exported.
     fn new() -> Result<Self, String> {
@@ -440,6 +449,7 @@ impl SystemProxyTransport {
     }
 }
 
+#[cfg(feature = "bashkit")]
 #[bashkit::async_trait]
 impl bashkit::HttpTransport for SystemProxyTransport {
     async fn execute(
@@ -500,8 +510,10 @@ impl bashkit::HttpTransport for SystemProxyTransport {
 
 /// Sandbox transport set by `adopt_system_proxy`; unset means curl/wget use
 /// bashkit's built-in direct transport.
+#[cfg(feature = "bashkit")]
 static EGRESS: OnceLock<Arc<dyn bashkit::HttpTransport>> = OnceLock::new();
 
+#[cfg(feature = "bashkit")]
 pub fn system_proxy_transport() -> Option<Arc<dyn bashkit::HttpTransport>> {
     wait_probe();
     EGRESS.get().cloned()

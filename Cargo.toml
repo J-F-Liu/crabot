@@ -78,12 +78,16 @@ x11rb = "0.13"
 opt-level = 3
 
 [features]
+# Embedded bashkit interpreter for the `bash` tool; off ⇒ host `bash -c`.
+default = ["bashkit"]
+bashkit = ["crabot-tools/bashkit"]
 # CPython 3.14 in Wasm for `python`/`python3` when the host has none: +45 MB.
-python = ["crabot-tools/python"]
+# It needs the interpreter, so it enables `bashkit`.
+python = ["bashkit", "crabot-tools/python"]
 
 [dependencies]
 # Tool infrastructure (built-in/custom/MCP tools); re-exported as `crabot::tools`.
-crabot-tools = { path = "crates/crabot-tools" }
+crabot-tools = { path = "crates/crabot-tools", default-features = false }
 # Persisted config schema; re-exported as `crabot::config`/`model`/`settings`/`i18n`.
 crabot-config = { path = "crates/crabot-config" }
 serde.workspace = true

@@ -7,8 +7,18 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# Embedded bashkit interpreter for the `bash` tool: VFS mounts, in-process
+# builtins, and workspace file reporting. Off ⇒ the tool runs host `bash -c`
+# (Git Bash on Windows). On by default: without it a real bash is required.
+default = ["bashkit"]
+bashkit = ["dep:bashkit", "dep:hostname"]
 # CPython 3.14 in Wasm for `python`/`python3` when the host has none: +45 MB.
-python = ["bashkit/cpython"]
+python = ["bashkit", "bashkit/cpython"]
+
+# The interpreter suite only applies when bashkit is compiled in.
+[[test]]
+name = "bash"
+required-features = ["bashkit"]
 
 [dependencies]
 serde.workspace = true
@@ -48,7 +58,7 @@ dom_smoothie = "0.20.0"
 htmd = "0.7.0"
 semver.workspace = true
 memchr = "2"
-bashkit = { version = "=0.22.0", default-features = false, features = [
+bashkit = { version = "=0.23.0", optional = true, default-features = false, features = [
     "http_client",
     "realfs",
     # 0.17: crypto backend is explicit now (ring = default, aws-lc-rs = FIPS).
@@ -63,7 +73,8 @@ grep-searcher = "0.1"
 globset = "0.4"
 encoding_rs = "0.8"
 chardetng = "1.0"
-hostname = "0.4.2"
+# Only the interpreter's identity seeding (`real_hostname`) needs it.
+hostname = { version = "0.4.2", optional = true }
 tempfile.workspace = true
 strum.workspace = true
 which.workspace = true

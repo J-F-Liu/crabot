@@ -8,7 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-crabot-tools = { path = "../crabot-tools" }
+# Only GUI-free, interpreter-independent items are used; keep the default
+# `bashkit` feature out of config-only builds.
+crabot-tools = { path = "../crabot-tools", default-features = false }
 serde.workspace = true
 # Report unknown config-file fields instead of silently ignoring typos.
 serde_ignored = "0.1"

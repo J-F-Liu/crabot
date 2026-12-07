@@ -101,6 +101,7 @@ pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
 }
 
 /// Decode a whole buffer as plain text with `encoding`.
+#[cfg(feature = "bashkit")]
 pub(crate) fn decode_plain(bytes: &[u8], encoding: &'static Encoding) -> String {
     decode_plain_with_fallback(bytes, encoding, None)
 }

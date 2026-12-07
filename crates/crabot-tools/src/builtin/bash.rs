@@ -6,9 +6,11 @@ use tokio_util::sync::CancellationToken;
 
 use serde_json::{Value, json};
 
+#[cfg(feature = "bashkit")]
+use crate::bash_kit;
 use crate::{
-    ChunkForwarder, OutputSink, Tool, ToolOutput, bash_kit, host_path_lists, required_str,
-    resolve_command, script_encoding, tool_limits, wait_with_timeout,
+    ChunkForwarder, OutputSink, Tool, ToolOutput, host_path_lists, required_str, resolve_command,
+    script_encoding, tool_limits, wait_with_timeout,
 };
 
 pub struct BashTool;
@@ -19,7 +21,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Backgrounding with `&`, `nohup`, or `setsid` is refused; a timeout, cancellation, or repeated-stderr abort kills the whole process tree. Use `process` for anything that must outlive the call. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
+        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Do not background work (`&`, `nohup`, `setsid`); use `process` for anything that must outlive the call. A timeout, cancellation, or repeated-stderr abort kills the whole process tree. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
     }
 
     fn schema(&self) -> Value {
@@ -76,17 +78,29 @@ fn run(
         Ok(command) => command,
         Err(error) => return ToolOutput::new(Err(error)),
     };
-    // Refuse detaches before running: a backgrounded process would burn the
-    // whole timeout and be killed on the way out.
-    if let Some(detach) = bash_kit::detach_request(command) {
-        return ToolOutput::new(Err(detach.message()));
-    }
     let limits = tool_limits();
     let timeout = Duration::from_millis(
         crate::arg_u64(args, "timeout")
             .map(|v| v.clamp(1000, limits.max_command_timeout_ms))
             .unwrap_or(limits.command_timeout_ms),
     );
+    run_script(command, workspace, timeout, cancel, sink)
+}
+
+/// Interpreter route: bashkit when it can run the script, else `bash -c`.
+#[cfg(feature = "bashkit")]
+fn run_script(
+    command: &str,
+    workspace: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    sink: Option<OutputSink>,
+) -> ToolOutput {
+    // Refuse detaches before running: a backgrounded process would burn the
+    // whole timeout and be killed on the way out.
+    if let Some(detach) = bash_kit::detach_request(command) {
+        return ToolOutput::new(Err(detach.message()));
+    }
     // Prefer bashkit's in-process interpreter; fall back to `bash -c` for
     // scripts it cannot faithfully execute.
     match bash_kit::analyze_script(command, workspace) {
@@ -104,6 +118,25 @@ fn run(
             ))
         }
     }
+}
+
+/// Host route: no interpreter compiled in, so every script runs `bash -c`.
+#[cfg(not(feature = "bashkit"))]
+fn run_script(
+    command: &str,
+    workspace: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    sink: Option<OutputSink>,
+) -> ToolOutput {
+    ToolOutput::new(execute_real_bash(
+        command,
+        workspace,
+        timeout,
+        cancel,
+        script_encoding(command),
+        sink,
+    ))
 }
 
 /// Fallback: run the command through a real `bash -c` process.

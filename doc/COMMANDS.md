@@ -3,6 +3,9 @@
 Annotated reference of every command available in the crabot `bash` tool environment.
 This environment is a custom bash build (5.2.15) in which all entries — including `json`, `csv`, `http` — are compiled-in builtins, so `compgen -b` (builtins) and `compgen -c` (commands) return the same list of 152 commands.
 
+The list describes the default `bashkit` interpreter. A build without default
+features runs the host `bash` instead, so only that shell's commands exist.
+
 - Descriptions for standard bash builtins come from `help <cmd>`.
 - Descriptions for custom builtins come from their usage strings (run the command bare to see usage).
 - `whatis`/`apropos`/man pages are not installed, so well-known tools are described from general knowledge.

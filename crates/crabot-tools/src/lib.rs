@@ -13,7 +13,9 @@ mod access;
 mod ansi; // terminal-text filter; used by `decoder`
 /// Crash-safe config file I/O, shared with the host app's config modules.
 pub mod atomic;
-/// In-process bashkit interpreter; `pub` for `tests/bash.rs`.
+/// In-process bashkit interpreter (default `bashkit` feature); `pub` for
+/// `tests/bash.rs`.
+#[cfg(feature = "bashkit")]
 pub mod bash_kit;
 pub mod custom;
 mod decoder;
@@ -34,16 +36,19 @@ mod http;
 pub mod image;
 mod job;
 mod limits;
+#[cfg(feature = "bashkit")]
 mod mount_table;
 mod normalize;
 pub mod notice;
 mod paths;
 mod pointer;
+#[cfg(feature = "bashkit")]
 mod protected_fs;
 mod proxy;
 mod registry;
 mod schema;
 mod tool;
+#[cfg(feature = "bashkit")]
 mod uname; // host's own `uname`, replacing bashkit's virtual Linux
 mod window;
 mod worker;
@@ -68,18 +73,14 @@ pub use util::{
 
 pub use context::{current_tab_number, with_tab_scope};
 pub(crate) use decoder::{
-    ByteDecoder, ChunkDecoder, PlainTextDecoder, decode_bytes, decode_plain,
-    decode_plain_with_fallback,
+    ChunkDecoder, PlainTextDecoder, decode_bytes, decode_plain_with_fallback,
 };
-pub(crate) use text_encoding::{
-    argv_encoding, console_fallback, host_command_encoding, script_encoding,
-};
+pub(crate) use text_encoding::{argv_encoding, console_fallback, script_encoding};
 
 // ── access ──────────────────────────────────────────────────────────
 pub use access::FileAccess;
 
 // ── tool ────────────────────────────────────────────────────────────
-pub(crate) use tool::CAPTURE_GRACE;
 pub use tool::{
     CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, ImageAttachment, OutputSink, Tool, ToolOutput,
     ToolRef, await_tool, image_result_path,
@@ -106,10 +107,6 @@ pub use paths::{
 pub(crate) use paths::{
     arg_str, arg_u64, candidate_path, convert_path_list_to_native, make_workspace_relative,
     required_path, required_str,
-};
-#[cfg(windows)]
-pub(crate) use paths::{
-    convert_path_to_windows_style, drive_style_to_windows, is_drive_path, map_path_list,
 };
 
 // ── image ───────────────────────────────────────────────────────────
@@ -139,15 +136,30 @@ pub use http::ensure_http_url;
 #[cfg(windows)]
 pub(crate) use exec::peek_pipe_available;
 pub(crate) use exec::{
-    ProcessSignal, StdinWriteError, TrackedChild, combine_output, create_pipe_pair, detach_child,
-    exit_code_of, format_command_output, host_path_lists, is_path_env_key, is_secret_env_key,
-    kill_process_tree, pipe_to_stdio, process_tree_pids, resolve_command, sanitize_child_env,
-    set_raw_fd_nonblocking, signal_process_tree, write_stdin_bounded,
+    ProcessSignal, StdinWriteError, TrackedChild, create_pipe_pair, detach_child, exit_code_of,
+    format_command_output, host_path_lists, is_path_env_key, pipe_to_stdio, process_tree_pids,
+    resolve_command, sanitize_child_env, set_raw_fd_nonblocking, signal_process_tree,
+    write_stdin_bounded,
 };
 
 // ── capture ─────────────────────────────────────────────────────────
+pub(crate) use capture::wait_with_timeout;
 pub use capture::{ChunkForwarder, OutStream};
-pub(crate) use capture::{timeout_message, try_lock_for, wait_with_timeout};
+
+// ── interpreter-only helpers ────────────────────────────────────────
+// `bash_kit` addresses shared helpers as `crate::<item>`.
+#[cfg(all(windows, feature = "bashkit"))]
+pub(crate) use paths::{
+    convert_path_to_windows_style, drive_style_to_windows, is_drive_path, map_path_list,
+};
+#[cfg(feature = "bashkit")]
+pub(crate) use {
+    capture::{timeout_message, try_lock_for},
+    decoder::{ByteDecoder, decode_plain},
+    exec::{combine_output, is_secret_env_key, kill_process_tree},
+    text_encoding::host_command_encoding,
+    tool::CAPTURE_GRACE,
+};
 
 // ── focus ───────────────────────────────────────────────────────────
 #[cfg(windows)]

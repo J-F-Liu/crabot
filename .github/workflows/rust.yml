@@ -24,3 +24,5 @@ jobs:
       run: cargo build --release --workspace --bins
     - name: Lint
       run: cargo clippy --workspace --all-targets -- -D warnings
+    - name: Lint without the embedded interpreter
+      run: cargo clippy -p crabot-tools --all-targets --no-default-features -- -D warnings

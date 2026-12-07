@@ -11,17 +11,19 @@
 //! and the file tools bypass this VFS by design: this is a damage guard, not a
 //! sandbox.
 
+use std::collections::HashSet;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bashkit::{
     DirEntry, DirListing, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata, ReadCharge,
     Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path,
 };
 
-use super::access::WriteLog;
+use super::convert_path_to_unix_style;
 use super::mount_table::{self, MountPoint};
+use crate::lock;
 
 /// A VFS mount point and the real host directory it maps to.
 pub(crate) struct MountRule {
@@ -46,6 +48,56 @@ fn host_key(path: impl AsRef<Path>) -> String {
         text.to_ascii_lowercase()
     } else {
         text
+    }
+}
+
+/// Most paths one list keeps; a recursive command can touch thousands.
+pub(crate) const MAX_TRACKED_FILES: usize = 200;
+
+/// Workspace files `bash` changed, first-touch ordered, deduped, capped.
+pub(crate) struct WriteLog {
+    /// Canonical host path of the workspace mount.
+    workspace: PathBuf,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    files: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl WriteLog {
+    /// `workspace` is the canonical host path of the workspace mount.
+    pub(crate) fn new(workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Record `host` as changed.
+    pub(crate) fn record(&self, host: &Path) {
+        // Only the workspace matters; shell internals, /tmp, and host mounts are noise.
+        let Ok(relative) = host.strip_prefix(&self.workspace) else {
+            return;
+        };
+        let path = convert_path_to_unix_style(relative);
+        if path.is_empty() {
+            return;
+        }
+
+        let mut state = lock(&self.state);
+        let State { files, seen } = &mut *state;
+        // Stop recording at the cap; `seen` stays bounded with the list.
+        if files.len() < MAX_TRACKED_FILES && seen.insert(path.clone()) {
+            files.push(path);
+        }
+    }
+
+    /// Changed files in first-touch order.
+    pub(crate) fn modified(&self) -> Vec<String> {
+        lock(&self.state).files.clone()
     }
 }
 

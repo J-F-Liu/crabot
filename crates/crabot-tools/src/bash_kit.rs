@@ -57,10 +57,10 @@ use bashkit::{
 };
 use encoding_rs::{Encoding, UTF_8};
 
-use super::access::{FileAccess, MAX_TRACKED_FILES, WriteLog};
+use super::access::FileAccess;
 use super::job::ProcessJob;
 use super::mount_table;
-use super::protected_fs::{MountRule, ProtectedFs};
+use super::protected_fs::{MAX_TRACKED_FILES, MountRule, ProtectedFs, WriteLog};
 use super::{
     ByteDecoder, CANCEL_REASON, ChunkForwarder, OutStream, OutputSink, ToolOutput,
     WHOLE_CARGO_REGISTRY_MESSAGE, cargo_home, is_whole_cargo_registry, resolve_path,

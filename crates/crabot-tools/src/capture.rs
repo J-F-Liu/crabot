@@ -4,6 +4,7 @@
 use encoding_rs::Encoding;
 use interprocess::unnamed_pipe;
 use std::io::Read;
+#[cfg(feature = "bashkit")]
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,7 @@ pub(crate) fn timeout_message(timeout: Duration) -> String {
 }
 
 /// Lock `m`, polling for up to `budget`; `None` if it stays held.
+#[cfg(feature = "bashkit")]
 pub(crate) fn try_lock_for<T>(m: &Mutex<T>, budget: Duration) -> Option<MutexGuard<'_, T>> {
     let deadline = Instant::now() + budget;
     loop {

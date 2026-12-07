@@ -22,6 +22,7 @@ pub const CANCEL_REASON: &str = "Cancelled by user";
 
 /// How long timeout/cancel errors wait for a detached host command's final
 /// drain (the forwarder lock) before reporting without partial output.
+#[cfg(feature = "bashkit")]
 pub(crate) const CAPTURE_GRACE: Duration = Duration::from_secs(2);
 
 /// Grace before a forced kill; cancellation skips it and callers drain output.

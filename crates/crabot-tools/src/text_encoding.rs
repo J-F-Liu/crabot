@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "bashkit")]
 use bashkit::analysis::{ScriptAnalysis, analyze_with_limits};
 use encoding_rs::{Encoding, UTF_8};
 
@@ -15,8 +16,10 @@ use super::{detach_child, host_path_lists, resolve_command, sanitize_child_env};
 
 /// Maximum nested command payloads to inspect.
 const MAX_PAYLOAD_DEPTH: usize = 8;
-/// Parser limits matching `analyze_script`.
+/// Parser limits matching `analyze_script` (interpreter builds only).
+#[cfg(feature = "bashkit")]
 const PARSER_DEPTH: usize = 100;
+#[cfg(feature = "bashkit")]
 const PARSER_FUEL: usize = 100_000;
 
 /// Probe version and console encoding, written as UTF-8 bytes.
@@ -34,6 +37,7 @@ enum PowerShell {
 }
 
 /// Detect a script's encoding from its parse, or raw tokens when parsing failed.
+#[cfg(feature = "bashkit")]
 pub(crate) fn script_encoding(
     script: &str,
     analysis: Option<&ScriptAnalysis>,
@@ -43,6 +47,12 @@ pub(crate) fn script_encoding(
         None => mentioned_powershell(script),
     };
     powershell_encoding_for(kind)
+}
+
+/// Without the interpreter there is no parse, so raw tokens decide.
+#[cfg(not(feature = "bashkit"))]
+pub(crate) fn script_encoding(script: &str) -> &'static Encoding {
+    powershell_encoding_for(mentioned_powershell(script))
 }
 
 /// Encoding for a directly spawned process or shell wrapper.
@@ -151,6 +161,7 @@ fn mentioned_powershell(text: &str) -> Option<PowerShell> {
 }
 
 /// Find PowerShell in command positions and literal eval/exec/shell payloads.
+#[cfg(feature = "bashkit")]
 fn analyzed_powershell(analysis: &ScriptAnalysis, depth: usize) -> Option<PowerShell> {
     let mut found = None;
     for command in &analysis.commands {
@@ -182,10 +193,13 @@ fn payload_powershell(text: &str, depth: usize) -> Option<PowerShell> {
     if text.is_empty() {
         return None;
     }
-    match analyze_with_limits(text, PARSER_DEPTH, PARSER_FUEL) {
-        Ok(analysis) => analyzed_powershell(&analysis, depth),
-        Err(_) => mentioned_powershell(text),
+    #[cfg(feature = "bashkit")]
+    if let Ok(analysis) = analyze_with_limits(text, PARSER_DEPTH, PARSER_FUEL) {
+        return analyzed_powershell(&analysis, depth);
     }
+    #[cfg(not(feature = "bashkit"))]
+    let _ = depth;
+    mentioned_powershell(text)
 }
 
 /// Find PowerShell in a host argv and any shell payload.
