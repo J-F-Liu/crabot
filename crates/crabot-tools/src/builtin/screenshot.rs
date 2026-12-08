@@ -36,7 +36,7 @@ impl Tool for ScreenshotTool {
     }
 
     fn description(&self) -> &str {
-        "Capture and attach a monitor or window picture. Omit both targets to list monitors and windows. `monitor`: 0-based index, name substring, or \"primary\"; `window`: title, app name, or ID. Saves to `.agent/screenshots/` and downscales automatically."
+        "Capture and attach a monitor or window picture. Pass `null` for both targets (or omit them) to list monitors and windows. `monitor`: 0-based index, name substring, or \"primary\"; `window`: title, app name, or ID. Saves to `.agent/screenshots/` and downscales automatically."
     }
 
     fn schema(&self) -> Value {
@@ -194,14 +194,16 @@ fn parse_target(args: &Value) -> Result<Target, String> {
     }
 }
 
-/// An optional string target; numbers are accepted for window ids.
+/// An optional string target; blanks and strict-mode `"null"` mean absent.
 fn arg_text(args: &Value, key: &str) -> Option<String> {
-    let text = match args.get(key)? {
-        Value::String(text) => text.trim().to_string(),
-        Value::Number(number) => number.to_string(),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(text)
+    match args.get(key)? {
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty() && !text.eq_ignore_ascii_case("null")).then(|| text.to_string())
+        }
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 /// Refuse a capture for a model that cannot consume pictures; listing stays allowed.
