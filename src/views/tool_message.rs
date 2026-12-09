@@ -1,20 +1,18 @@
-use std::borrow::Cow;
-use std::ops::Range;
-
 use iced::widget::text::Style as SelectionStyle;
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Theme, Widget as _, font, padding,
-    widget::text::{IntoFragment, Span},
-    widget::{Space, column, container, rich_text, row, span, text, text::Wrapping},
+    widget::text::IntoFragment,
+    widget::{Space, column, container, rich_text, row, text, text::Wrapping},
 };
 
 use super::ASK_INPUT;
+use super::search_highlight::{SearchRef, highlighted_spans};
 use super::styles::{primary_button, secondary_button};
 use super::styles::{sel_default, sel_muted, sel_primary};
 use super::theme::{
     color_danger_text, color_diff_bg_add, color_diff_bg_del, color_info, color_muted,
-    color_search_highlight, color_success, color_text_strong, color_tool_accent,
-    color_tool_content_bg, color_tool_content_border,
+    color_success, color_text_strong, color_tool_accent, color_tool_content_bg,
+    color_tool_content_border,
 };
 use super::tool_view::{self, ArgRow, EditRow, TodoRow, TodoState};
 use crate::app::session_state::ASK_EXTEND_SECS;
@@ -82,7 +80,7 @@ fn ask_option_list<'a>(
                     )))
                     .boxed()
             } else {
-                selectable(option, "")
+                selectable(option, None)
                     .size(13.0 * font_scale)
                     .style(sel_default)
                     .boxed()
@@ -144,8 +142,9 @@ pub(crate) fn ask_view<'a>(
         Space::new().width(Fill),
         countdown
     ];
-    let question: Element<'a, ConversationEvent> =
-        selectable(&request.question, "").style(sel_default).boxed();
+    let question: Element<'a, ConversationEvent> = selectable(&request.question, None)
+        .style(sel_default)
+        .boxed();
     let enter_answer = button(text(lang.tr("Enter my answer")))
         .style(secondary_button)
         .on_press(ConversationEvent::AskAction(AskAction::EnterAnswer));
@@ -203,7 +202,7 @@ pub(crate) fn ask_result_view<'a>(
     };
 
     let question_text: Element<'a, ConversationEvent> =
-        selectable(question, "").style(sel_default).boxed();
+        selectable(question, None).style(sel_default).boxed();
 
     let answer_label = lang.tr(if is_ok { "Answer" } else { "Error" });
     let answer_color = if is_ok {
@@ -246,7 +245,7 @@ pub(crate) fn ask_result_view<'a>(
                             .size(12.0 * font_scale)
                             .color(answer_color)
                             .font(bold_font()),
-                        selectable(answer, "")
+                        selectable(answer, None)
                             .size(13.0 * font_scale)
                             .style(sel_default),
                     ]
@@ -256,7 +255,7 @@ pub(crate) fn ask_result_view<'a>(
                 );
         }
     } else {
-        let answer_element: Element<'a, ConversationEvent> = selectable(answer, "")
+        let answer_element: Element<'a, ConversationEvent> = selectable(answer, None)
             .size(13.0 * font_scale)
             .style(sel_default)
             .boxed();
@@ -276,91 +275,36 @@ pub(crate) fn ask_result_view<'a>(
     ask_tool_container(column![question_text, answer_col].spacing(8))
 }
 
-/// `Span`s of `content`, case-insensitive `query` matches highlighted.
-///
-/// A `&str`/`&String` is borrowed, an owned `String` moves in: the only copy
-/// left is splitting an owned fragment whose match needs slicing.
-fn highlighted_spans<'a>(content: impl IntoFragment<'a>, query: &str) -> Vec<Span<'a>> {
-    let content = content.into_fragment();
-
-    if query.trim().is_empty() {
-        return vec![span(content)];
-    }
-
-    // Case-insensitive literal match: escaping keeps the query out of regex syntax.
-    let Ok(re) = regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-    else {
-        return vec![span(content)];
-    };
-
-    let ranges: Vec<Range<usize>> = re.find_iter(&content).map(|m| m.start()..m.end()).collect();
-    if ranges.is_empty() {
-        return vec![span(content)];
-    }
-
-    match content {
-        // Borrowed text: the pieces are slices of the caller's string.
-        Cow::Borrowed(text) => split_spans(text, &ranges),
-        // Owned text: splitting needs copies, so hand the pieces out as owned.
-        Cow::Owned(text) => split_spans(&text, &ranges)
-            .into_iter()
-            .map(|piece| piece.to_static())
-            .collect(),
-    }
-}
-
-/// Split `text` at `ranges`, highlighting each match; every span borrows `text`.
-fn split_spans<'a>(text: &'a str, ranges: &[Range<usize>]) -> Vec<Span<'a>> {
-    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
-    let mut last_end = 0;
-
-    for range in ranges {
-        if range.start > last_end {
-            spans.push(span(&text[last_end..range.start]));
-        }
-        spans.push(span(&text[range.start..range.end]).background(color_search_highlight()));
-        last_end = range.end;
-    }
-
-    if last_end < text.len() {
-        spans.push(span(&text[last_end..]));
-    }
-
-    spans
-}
-
 /// Text with inline search keyword highlighting.
 pub(super) fn highlighted_text<'a, M: Clone + 'static>(
     content: impl IntoFragment<'a>,
-    query: &str,
+    search: SearchRef<'_>,
     size: f32,
     font: Font,
 ) -> Element<'a, M> {
-    rich_text(highlighted_spans(content, query))
+    rich_text(highlighted_spans(content, search))
         .size(size)
         .font(font)
         .boxed()
 }
 
-/// Selectable rich text with `query` matches highlighted.
+/// Selectable rich text with search matches highlighted.
 /// Uses `rich_text` so tabs stay tab stops rather than `.notdef` boxes.
 pub(super) fn selectable<'a, M: Clone + 'static>(
     content: impl IntoFragment<'a>,
-    query: &str,
+    search: SearchRef<'_>,
 ) -> iced::widget::text::Rich<'a, (), M> {
-    rich_text(highlighted_spans(content, query)).selectable(true)
+    rich_text(highlighted_spans(content, search)).selectable(true)
 }
 
-/// Small monospace selectable text for tool arguments, `query` matches highlighted.
+/// Small monospace selectable text for tool arguments, matches highlighted.
 fn mono_selectable<'a, M: Clone + 'static>(
     content: impl IntoFragment<'a>,
-    query: &str,
+    search: SearchRef<'_>,
     font_scale: f32,
     style: fn(&Theme) -> SelectionStyle,
 ) -> Element<'a, M> {
-    selectable(content, query)
+    selectable(content, search)
         .size(12.0 * font_scale)
         .font(mono_font())
         .style(style)
@@ -395,7 +339,7 @@ fn diff_row<'a, M: Clone + 'static>(
     sel_style: fn(&Theme) -> SelectionStyle,
     bg: Color,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'a, M> {
     container(
         row![
@@ -404,7 +348,7 @@ fn diff_row<'a, M: Clone + 'static>(
                 .color(marker_color)
                 .font(bold_font()),
             Space::new().width(6),
-            mono_selectable(content, search_query, font_scale, sel_style),
+            mono_selectable(content, search, font_scale, sel_style),
         ]
         .spacing(0),
     )
@@ -426,7 +370,7 @@ fn arg_row<'a, M: Clone + 'static>(
     key: &str,
     value: impl IntoFragment<'a>,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'a, M> {
     container(
         row![
@@ -435,7 +379,7 @@ fn arg_row<'a, M: Clone + 'static>(
                 .color(color_tool_accent())
                 .font(bold_font()),
             Space::new().width(8),
-            mono_selectable(value, search_query, font_scale, sel_default),
+            mono_selectable(value, search, font_scale, sel_default),
         ]
         .spacing(0),
     )
@@ -448,7 +392,7 @@ fn arg_row<'a, M: Clone + 'static>(
 fn edits_table<M: Clone + 'static>(
     edits: Vec<EditRow>,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Element<'static, M> {
     let header = row![
@@ -488,7 +432,7 @@ fn edits_table<M: Clone + 'static>(
                         sel_muted,
                         color_diff_bg_del(),
                         font_scale,
-                        search_query,
+                        search,
                     ),
                     diff_row(
                         "+",
@@ -497,7 +441,7 @@ fn edits_table<M: Clone + 'static>(
                         sel_primary,
                         color_diff_bg_add(),
                         font_scale,
-                        search_query,
+                        search,
                     ),
                 ],
                 EditRow::Invalid(raw) => vec![
@@ -509,7 +453,7 @@ fn edits_table<M: Clone + 'static>(
                         sel_muted,
                         color_diff_bg_del(),
                         font_scale,
-                        search_query,
+                        search,
                     ),
                 ],
             }
@@ -530,17 +474,12 @@ fn todo_row<'a, M: Clone + 'static>(
     status: &'static str,
     status_color: Color,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'a, M> {
     row![
-        container(mono_selectable(
-            content,
-            search_query,
-            font_scale,
-            sel_default
-        ))
-        .width(Fill)
-        .padding(2),
+        container(mono_selectable(content, search, font_scale, sel_default))
+            .width(Fill)
+            .padding(2),
         container(
             text(status)
                 .size(12.0 * font_scale)
@@ -558,7 +497,7 @@ fn todo_row<'a, M: Clone + 'static>(
 fn todo_item_row<M: Clone + 'static>(
     row: TodoRow,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Element<'static, M> {
     let color = match row.state {
@@ -568,14 +507,14 @@ fn todo_item_row<M: Clone + 'static>(
         TodoState::Invalid => color_danger_text(),
     };
     let status = lang.tr(row.state.label_key());
-    todo_row(row.content, status, color, font_scale, search_query)
+    todo_row(row.content, status, color, font_scale, search)
 }
 
 /// Embedded table for the `items` argument of the `todo` tool.
 fn todo_table<M: Clone + 'static>(
     items: Vec<TodoRow>,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Element<'static, M> {
     let col_header = row![
@@ -611,7 +550,7 @@ fn todo_table<M: Clone + 'static>(
                     .boxed(),
             );
         }
-        elements.push(todo_item_row(item, font_scale, search_query, lang));
+        elements.push(todo_item_row(item, font_scale, search, lang));
     }
 
     container(column(elements).spacing(0).width(Fill))
@@ -625,11 +564,11 @@ fn todo_table<M: Clone + 'static>(
 pub(super) fn arg_rows<M: Clone + 'static>(
     rows: Vec<ArgRow>,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Vec<Element<'static, M>> {
     rows.into_iter()
-        .map(|row| arg_row_element(row, font_scale, search_query, lang))
+        .map(|row| arg_row_element(row, font_scale, search, lang))
         .collect()
 }
 
@@ -637,16 +576,16 @@ pub(super) fn arg_rows<M: Clone + 'static>(
 fn arg_row_element<M: Clone + 'static>(
     row: ArgRow,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Element<'static, M> {
     match row {
-        ArgRow::Text { key, value } => arg_row(&key, value, font_scale, search_query),
+        ArgRow::Text { key, value } => arg_row(&key, value, font_scale, search),
         ArgRow::OffsetLimit { offset, limit } => {
-            offset_limit_row(&offset, &limit, font_scale, search_query)
+            offset_limit_row(&offset, &limit, font_scale, search)
         }
-        ArgRow::Edits(edits) => edits_table(edits, font_scale, search_query, lang),
-        ArgRow::Todo(rows) => todo_table(rows, font_scale, search_query, lang),
+        ArgRow::Edits(edits) => edits_table(edits, font_scale, search, lang),
+        ArgRow::Todo(rows) => todo_table(rows, font_scale, search, lang),
     }
 }
 
@@ -655,18 +594,13 @@ fn offset_limit_row<M: Clone + 'static>(
     offset: &str,
     limit: &str,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'static, M> {
     let combined = format!("offset: {offset}  limit: {limit}");
-    container(mono_selectable(
-        combined,
-        search_query,
-        font_scale,
-        sel_muted,
-    ))
-    .padding([4, 10])
-    .style(tool_content_box)
-    .boxed()
+    container(mono_selectable(combined, search, font_scale, sel_muted))
+        .padding([4, 10])
+        .style(tool_content_box)
+        .boxed()
 }
 
 /// Live-render window; the final result replaces this view on finish.
@@ -728,7 +662,7 @@ pub(super) fn streaming_result_text<'a, M: Clone + 'static>(
 pub(super) fn result_text<'a, M: Clone + 'static>(
     result: &'a Result<String, String>,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
     lang: Lang,
 ) -> Element<'a, M> {
     let display: &str = result
@@ -752,7 +686,7 @@ pub(super) fn result_text<'a, M: Clone + 'static>(
         accent.scale_alpha(0.4)
     };
 
-    let body: Element<'a, M> = selectable(display, search_query)
+    let body: Element<'a, M> = selectable(display, search)
         .size(13.0 * font_scale)
         .font(mono_font())
         .style(move |_theme: &Theme| SelectionStyle {

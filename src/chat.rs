@@ -23,10 +23,10 @@ pub struct TextContent {
     pub content_md: Option<Box<iced::widget::markdown::Content>>,
     /// Cached parsed Markdown for the reasoning text (if any).
     pub reasoning_md: Option<Box<iced::widget::markdown::Content>>,
-    /// True if the content has a bare URL (rendered as a clickable link).
-    pub has_url: bool,
-    /// True if the reasoning text has a bare URL.
-    pub reasoning_has_url: bool,
+    /// Whether `content` renders verbatim; see [`is_plain_text`].
+    pub content_plain: bool,
+    /// Whether `reasoning` renders verbatim.
+    pub reasoning_plain: bool,
 }
 
 impl Clone for TextContent {
@@ -42,12 +42,9 @@ impl Clone for TextContent {
 }
 
 /// Escape math pipes, linkify URLs, and parse the result as markdown.
-fn markdown_content(text: &str) -> (Box<iced::widget::markdown::Content>, bool) {
-    let (source, has_url) = markdown_source(text);
-    (
-        Box::new(iced::widget::markdown::Content::parse(&source)),
-        has_url,
-    )
+fn markdown_content(text: &str) -> Box<iced::widget::markdown::Content> {
+    let source = markdown_source(text);
+    Box::new(iced::widget::markdown::Content::parse(&source))
 }
 
 /// Byte ranges of the GFM table blocks in `text`.
@@ -292,20 +289,12 @@ impl TextContent {
         tc
     }
 
-    /// Ensure the markdown cache is up to date with the raw text content.
+    /// Refresh the Markdown and plain-text caches from the raw text.
     pub fn refresh_md_cache(&mut self) {
-        let (md, has_url) = markdown_content(&self.content);
-        self.content_md = Some(md);
-        self.has_url = has_url;
-
-        if let Some(reasoning) = &self.reasoning {
-            let (md, has_url) = markdown_content(reasoning);
-            self.reasoning_md = Some(md);
-            self.reasoning_has_url = has_url;
-        } else {
-            self.reasoning_md = None;
-            self.reasoning_has_url = false;
-        }
+        self.content_plain = is_plain_text(&self.content);
+        self.content_md = Some(markdown_content(&self.content));
+        self.reasoning_plain = self.reasoning.as_deref().is_some_and(is_plain_text);
+        self.reasoning_md = self.reasoning.as_deref().map(markdown_content);
     }
 }
 
@@ -707,41 +696,33 @@ pub fn markdown_options() -> Options {
         | Options::ENABLE_TASKLISTS
 }
 
-/// Apply `f` outside `protected` ranges (kept verbatim); returns string + change flag.
+/// Apply `f` outside `protected` ranges, which are kept verbatim.
 fn transform_outside(
     text: &str,
     protected: &[Range<usize>],
-    mut f: impl FnMut(&str) -> (String, bool),
-) -> (String, bool) {
+    mut f: impl FnMut(&str) -> String,
+) -> String {
     let mut result = String::with_capacity(text.len());
-    let mut changed = false;
     let mut pos = 0;
     for range in protected {
         if pos < range.start {
-            let (part, c) = f(&text[pos..range.start]);
-            changed |= c;
-            result.push_str(&part);
+            result.push_str(&f(&text[pos..range.start]));
         }
         result.push_str(&text[range.start..range.end]);
         pos = range.end;
     }
     if pos < text.len() {
-        let (part, c) = f(&text[pos..]);
-        changed |= c;
-        result.push_str(&part);
+        result.push_str(&f(&text[pos..]));
     }
-    (result, changed)
+    result
 }
 
 /// Replace `:emoji:` codes with Unicode, skipping the regions protected by
 /// `markdown_source` so a link destination can't be corrupted.
 pub fn replace_emoji(text: &str) -> String {
     transform_outside(text, &protected_ranges(text), |s| {
-        let replaced = EMOJI.replace_all(s);
-        let changed = replaced != s;
-        (replaced.into_owned(), changed)
+        EMOJI.replace_all(s).into_owned()
     })
-    .0
 }
 
 /// Byte ranges of code, link/image and raw-HTML constructs (merged, sorted).
@@ -795,22 +776,43 @@ fn protected_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Markdown source for `text`: table-cell and math pipes escaped, bare URLs
-/// wrapped (the flag reports whether a URL was wrapped). Code, links/images and
-/// raw HTML stay verbatim so a link destination can't be corrupted.
-pub fn markdown_source(text: &str) -> (String, bool) {
+/// wrapped. Code, links/images and raw HTML stay verbatim so a link destination
+/// can't be corrupted.
+pub fn markdown_source(text: &str) -> String {
     let text = escape_table_pipes(text);
     transform_outside(&text, &protected_ranges(&text), |segment| {
         linkify_segment(&escape_math_pipes(segment))
     })
 }
 
+/// Whether `text` holds no Markdown syntax, so it can render verbatim.
+///
+/// Markdown folds soft breaks into spaces and shows escapes or entities raw, so
+/// the parsed events must replay into the source. A single-line bare URL still
+/// counts as Markdown, which turns it into a link.
+pub fn is_plain_text(text: &str) -> bool {
+    let mut rebuilt = String::with_capacity(text.len());
+    for event in Parser::new_ext(text, markdown_options()) {
+        match event {
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) => {}
+            Event::Text(chunk) => rebuilt.push_str(&chunk),
+            Event::SoftBreak => rebuilt.push('\n'),
+            _ => return false,
+        }
+    }
+    // The parser drops trailing blank lines; everything else must round-trip.
+    if rebuilt != text.trim_end_matches(['\r', '\n']) {
+        return false;
+    }
+    // One line with a URL is worth the Markdown path; line breaks win otherwise.
+    rebuilt.contains('\n') || LINK_FINDER.links(&rebuilt).next().is_none()
+}
+
 /// Wrap bare URLs in `segment` with `<url>` autolink syntax.
-fn linkify_segment(segment: &str) -> (String, bool) {
+fn linkify_segment(segment: &str) -> String {
     let mut result = String::with_capacity(segment.len());
-    let mut changed = false;
     let mut last = 0;
     for link in LINK_FINDER.links(segment) {
-        changed = true;
         result.push_str(&segment[last..link.start()]);
         result.push('<');
         result.push_str(link.as_str());
@@ -820,7 +822,7 @@ fn linkify_segment(segment: &str) -> (String, bool) {
     if last < segment.len() {
         result.push_str(&segment[last..]);
     }
-    (result, changed)
+    result
 }
 
 // ── tool-item flattening ───────────────────────────────────────────

@@ -7,6 +7,7 @@ use crabot::session::{SearchHit, SearchHitKind, Session};
 use crabot::user::{AttachmentKind, UserPrompt};
 use genai::chat::ChatRole;
 use iced::widget::markdown::Viewer as _;
+use iced::widget::text::Rich as RichText;
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding, Point, Rectangle, Size, Task,
     Theme, Vector, Widget,
@@ -32,6 +33,7 @@ use crate::{AskRequest, CenterPaneEvent, ConversationEvent};
 use crabot::i18n::Lang;
 
 use super::icons;
+use super::search_highlight::SearchRef;
 use super::session_tabs::localize_tab_label;
 use super::styles::{
     assistant_bubble_style, bordered_bar_style, chip_style, content_box_style, icon_button_style,
@@ -312,29 +314,24 @@ fn search_hit_style(
 fn work_mode_badge<'a>(
     name: &'a str,
     font_scale: f32,
-    search_query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'a, CenterPaneEvent> {
     let semibold = Font {
         weight: font::Weight::Semibold,
         ..Font::DEFAULT
     };
-    container(highlighted_text(
-        name,
-        search_query,
-        11.0 * font_scale,
-        semibold,
-    ))
-    .padding([2, 8])
-    .style(|_theme: &Theme| container::Style {
-        background: Some(color_accent().scale_alpha(0.12).into()),
-        border: Border {
-            radius: 8.0.into(),
-            ..Default::default()
-        },
-        text_color: Some(color_accent()),
-        ..container::Style::default()
-    })
-    .boxed()
+    container(highlighted_text(name, search, 11.0 * font_scale, semibold))
+        .padding([2, 8])
+        .style(|_theme: &Theme| container::Style {
+            background: Some(color_accent().scale_alpha(0.12).into()),
+            border: Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            text_color: Some(color_accent()),
+            ..container::Style::default()
+        })
+        .boxed()
 }
 
 /// Small turn-count pill.
@@ -368,37 +365,55 @@ struct TurnView<'a> {
     font_scale: f32,
     /// Active UI language for the fixed labels rendered inside turn blocks.
     lang: Lang,
-    search_query: &'a str,
-    /// Lowercased `search_query`, precomputed once per frame.
-    search_lower: String,
+    /// Active search, if any.
+    search: SearchRef<'a>,
 }
 
 impl<'a> TurnView<'a> {
     /// Header timestamp — keyword-highlighted when it matches the search query.
     fn timestamp(&self, ts: &'a str) -> Element<'a, CenterPaneEvent> {
         let size = 11.0 * self.font_scale;
-        if !self.search_lower.trim().is_empty() && ts.to_lowercase().contains(&self.search_lower) {
-            highlighted_text(ts, self.search_query, size, Font::DEFAULT)
+        if self.search.is_some_and(|search| search.is_match(ts)) {
+            highlighted_text(ts, self.search, size, Font::DEFAULT)
         } else {
             text(ts).size(size).color(color_muted()).boxed()
+        }
+    }
+
+    /// Markdown for `md`, or `text` verbatim when it holds no Markdown syntax
+    /// (which would fold its line breaks).
+    fn body(
+        &self,
+        md: Option<&'a markdown::Content>,
+        plain: bool,
+        text: &'a str,
+        size: f32,
+        style: fn(&Theme) -> text::Style,
+    ) -> Element<'a, CenterPaneEvent> {
+        match md {
+            Some(md) if !plain => markdown_element(md, size, self),
+            _ => selectable(text, self.search)
+                .size(size * self.font_scale)
+                .style(style)
+                .boxed(),
         }
     }
 }
 
 // ── turn block builders ────────────────────────────────────────────
 
-/// Colored role badge in a turn header. Tool-name badges highlight `query`
-/// matches; plain role labels ("User"/"Assistant") pass an empty query.
-/// `badge_text` is caller-localized; `style_label` stays English (style key).
+/// Colored role badge in a turn header. Tool-name badges highlight search
+/// matches; role labels pass `None`. `badge_text` is caller-localized;
+/// `style_label` stays English (style key).
 fn role_badge<'a>(
     badge_text: impl IntoFragment<'a>,
     style_label: &'static str,
     font_scale: f32,
-    query: &str,
+    search: SearchRef<'_>,
 ) -> Element<'a, CenterPaneEvent> {
     container(highlighted_text(
         badge_text,
-        query,
+        search,
         12.0 * font_scale,
         bold_font(),
     ))
@@ -459,7 +474,7 @@ fn tool_turn_block<'a>(
 
         // Localize the chrome only; `name` stays raw for search highlighting.
         let badge_label = ctx.lang.tr("Tool - {name}").replacen("{name}", name, 1);
-        let badge = role_badge(badge_label, "Tool", ctx.font_scale, ctx.search_query);
+        let badge = role_badge(badge_label, "Tool", ctx.font_scale, ctx.search);
         let completed = result.is_some() && !streaming;
 
         let (status_icon, status_color) = match (result, streaming) {
@@ -489,7 +504,7 @@ fn tool_turn_block<'a>(
             elements.extend(arg_rows(
                 tool_view::arg_rows(name, args),
                 ctx.font_scale,
-                ctx.search_query,
+                ctx.search,
                 ctx.lang,
             ));
             if let Some(Ok(buffer)) = result {
@@ -544,20 +559,20 @@ fn tool_turn_block<'a>(
             elements.extend(arg_rows(
                 tool_view::arg_rows(name, args),
                 ctx.font_scale,
-                ctx.search_query,
+                ctx.search,
                 ctx.lang,
             ));
             elements.push(result_text(
                 result.unwrap(),
                 ctx.font_scale,
-                ctx.search_query,
+                ctx.search,
                 ctx.lang,
             ));
         } else {
             elements.extend(arg_rows(
                 tool_view::preview_rows(name, args),
                 ctx.font_scale,
-                ctx.search_query,
+                ctx.search,
                 ctx.lang,
             ));
         }
@@ -625,19 +640,28 @@ fn image_toggle<'a>(
     )
 }
 
-/// True when parsed markdown is a single plain-text paragraph
-/// (no headings, lists, code blocks, etc.).
-fn is_plain_text(md: &markdown::Content) -> bool {
-    md.items().len() == 1 && matches!(md.items().first(), Some(markdown::Item::Paragraph(_)))
-}
-
 /// Markdown viewer; `markdown_theme` only styles spans, drawing uses the app theme.
 struct CrabotViewer<'a> {
     markdown_theme: &'a Theme,
     lang: Lang,
+    /// Active search, if any.
+    search: SearchRef<'a>,
 }
 
 impl<'a> CrabotViewer<'a> {
+    /// Rich text for one Markdown run, search matches highlighted.
+    fn text_run(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
+        let spans = text.spans(settings, self.markdown_theme, self.highlighter());
+        let highlighted = self
+            .search
+            .and_then(|search| search.highlight_markdown(&spans));
+        rich_text(highlighted.unwrap_or(spans))
+    }
+
     /// Selectable rich text with the app's markdown selection style.
     fn text_widget(
         &self,
@@ -645,8 +669,8 @@ impl<'a> CrabotViewer<'a> {
         text: &markdown::Text,
         size: impl Into<iced::Pixels>,
     ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        rich_text(text.spans(settings, self.markdown_theme, self.highlighter()))
-            .on_link_click(Self::on_link_click)
+        self.text_run(settings, text)
+            .on_link_click(CenterPaneEvent::LinkClicked)
             .size(size)
             .line_height(settings.line_height)
             .selectable(true)
@@ -677,8 +701,8 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
         let block = container(
             scrollable(
                 column(lines.iter().map(|line| {
-                    rich_text(line.spans(settings, self.markdown_theme, self.highlighter()))
-                        .on_link_click(Self::on_link_click)
+                    self.text_run(settings, line)
+                        .on_link_click(CenterPaneEvent::LinkClicked)
                         .font(settings.code_block_font)
                         .size(settings.code_block_size)
                         .selectable(true)
@@ -777,6 +801,7 @@ fn markdown_element<'a>(
         &CrabotViewer {
             markdown_theme: ctx.markdown_theme,
             lang: ctx.lang,
+            search: ctx.search,
         },
     )
     .boxed()
@@ -799,7 +824,7 @@ fn text_turn_block<'a>(
     };
     // Only the displayed label is localized; `style_label` stays English
     // because `role_badge_style` keys its palette on it.
-    let badge = role_badge(ctx.lang.tr(role_label), role_label, ctx.font_scale, "");
+    let badge = role_badge(ctx.lang.tr(role_label), role_label, ctx.font_scale, None);
     let ts_text = ctx.timestamp(&msg.timestamp);
     let mut content_col: iced::widget::Column<Element<'a, CenterPaneEvent>> =
         column![].spacing(8).width(Fill);
@@ -839,17 +864,13 @@ fn text_turn_block<'a>(
     if let Some(reasoning) = &tc.reasoning {
         // Default expanded; badge-row click toggles collapse.
         if !ctx.expanded_turns.contains(&(i, 0)) {
-            let reasoning_body: Element<'_, CenterPaneEvent> = if ctx.search_query.trim().is_empty()
-                && let Some(md) = &tc.reasoning_md
-                && (!is_plain_text(md) || tc.reasoning_has_url)
-            {
-                markdown_element(md, 13.0, ctx)
-            } else {
-                selectable(reasoning, ctx.search_query)
-                    .size(13.0 * ctx.font_scale)
-                    .style(sel_muted)
-                    .boxed()
-            };
+            let reasoning_body = ctx.body(
+                tc.reasoning_md.as_deref(),
+                tc.reasoning_plain,
+                reasoning,
+                13.0,
+                sel_muted,
+            );
             content_col = content_col.push(
                 container(reasoning_body)
                     .style(reasoning_box_style)
@@ -864,18 +885,14 @@ fn text_turn_block<'a>(
             );
         }
     }
-    // Search hits stay selectable as plain text; otherwise prefer markdown.
-    let content_body: Element<'_, CenterPaneEvent> = if ctx.search_query.trim().is_empty()
-        && let Some(md) = &tc.content_md
-        && (!is_plain_text(md) || tc.has_url)
-    {
-        markdown_element(md, 14.0, ctx)
-    } else {
-        selectable(&tc.content, ctx.search_query)
-            .size(14.0 * ctx.font_scale)
-            .style(sel_default)
-            .boxed()
-    };
+    // Rendered Markdown, with search matches highlighted inline.
+    let content_body = ctx.body(
+        tc.content_md.as_deref(),
+        tc.content_plain,
+        &tc.content,
+        14.0,
+        sel_default,
+    );
     let content_body = if distinguish_content {
         container(content_body)
             .style(content_box_style)
@@ -915,7 +932,7 @@ fn attachment_turn_block<'a>(msg: &'a Turn, ctx: &TurnView<'a>) -> Element<'a, C
         unreachable!("attachment_turn_block called on non-Attachment turn")
     };
 
-    let badge = role_badge(ctx.lang.tr("Attachment"), "User", ctx.font_scale, "");
+    let badge = role_badge(ctx.lang.tr("Attachment"), "User", ctx.font_scale, None);
     let header = row![
         badge,
         Space::new().width(Length::Fill),
@@ -931,7 +948,7 @@ fn attachment_turn_block<'a>(msg: &'a Turn, ctx: &TurnView<'a>) -> Element<'a, C
             item.kind.icon(),
             highlighted_text(
                 item.display_name(),
-                ctx.search_query,
+                ctx.search,
                 13.0 * ctx.font_scale,
                 Font::DEFAULT,
             ),
@@ -978,7 +995,7 @@ fn attachment_preview_body<'a>(
         }
         AttachmentPreview::Ready(PreviewContent::Text(content)) => container(
             scrollable(
-                selectable(content.as_ref(), ctx.search_query)
+                selectable(content.as_ref(), ctx.search)
                     .size(12.0 * ctx.font_scale)
                     .font(Font::MONOSPACE)
                     .style(sel_default),
@@ -1020,8 +1037,7 @@ pub(crate) fn center_pane<'a>(
     let total: usize = dialogs.iter().map(|d| d.turns.len()).sum();
     search_state.ensure_turn_ids(total);
     let turn_ids = search_state.turn_ids();
-    // Render against the query only while the bar is visible; a hidden bar
-    // (query preserved for Ctrl+F) fall back to normal markdown.
+    // Query shown in the bar; highlighting uses `search_state.matcher()`.
     let search_query: &str = if search_state.visible {
         &search_state.query
     } else {
@@ -1044,8 +1060,7 @@ pub(crate) fn center_pane<'a>(
         markdown_theme,
         font_scale,
         lang,
-        search_query,
-        search_lower: search_query.to_lowercase(),
+        search: search_state.matcher(),
     };
     // Flatten dialogs into turns with a running flat index per dialog.
     let mut flat_idx: usize = 0;
@@ -1069,11 +1084,15 @@ pub(crate) fn center_pane<'a>(
                     .boxed(),
             ];
             if let Some(mode) = &dialog.mode {
-                row_elements.push(work_mode_badge(mode.label(lang), font_scale, search_query));
+                row_elements.push(work_mode_badge(
+                    mode.label(lang),
+                    font_scale,
+                    turn_ctx.search,
+                ));
             }
             row_elements.push(highlighted_text(
                 title,
-                search_query,
+                turn_ctx.search,
                 13.0 * font_scale,
                 bold_font(),
             ));
@@ -1241,7 +1260,10 @@ fn session_header<'a>(
         prompt
     };
     header_bar(
-        selectable(title, "").size(14.0).style(sel_default).boxed(),
+        selectable(title, None)
+            .size(14.0)
+            .style(sel_default)
+            .boxed(),
         header_actions_menu(conversation, lang),
         session_header_style,
     )
@@ -1343,7 +1365,7 @@ fn session_info<'a>(
             .tr("Model: {model_id}")
             .replacen("{model_id}", model_id, 1);
         info = info.push(
-            selectable(model, "")
+            selectable(model, None)
                 .size(12.0 * font_scale)
                 .style(sel_muted)
                 .boxed(),
@@ -1353,7 +1375,7 @@ fn session_info<'a>(
         let source = parent_label(conversation, parent, lang);
         let spawned = lang.tr("Spawned from {}").replacen("{}", &source, 1);
         info = info.push(Space::new().width(Length::Fill).boxed()).push(
-            selectable(spawned, "")
+            selectable(spawned, None)
                 .size(12.0 * font_scale)
                 .style(sel_muted)
                 .boxed(),
@@ -1362,7 +1384,7 @@ fn session_info<'a>(
     let created = lang
         .tr("Created: {}")
         .replacen("{}", &session.created_at_text(), 1);
-    let time_text = selectable(created, "")
+    let time_text = selectable(created, None)
         .size(12.0 * font_scale)
         .style(sel_muted)
         .boxed();
@@ -1427,7 +1449,7 @@ fn pending_header<'a>(
         return Space::new().width(0).height(0).boxed();
     };
     header_bar(
-        selectable(pending_prompt_text(prompt), "")
+        selectable(pending_prompt_text(prompt), None)
             .size(13.0)
             .style(sel_muted)
             .boxed(),

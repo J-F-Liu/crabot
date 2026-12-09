@@ -4,6 +4,7 @@
 pub mod chat;
 pub mod model;
 pub mod model_database;
+pub mod search;
 pub mod session;
 pub mod setup;
 pub mod user;

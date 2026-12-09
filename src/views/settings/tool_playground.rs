@@ -458,7 +458,7 @@ fn render_param_field<'a>(
 /// Monospace scrollable result text.
 fn result_text(output: String) -> Element<'static, SettingsEvent> {
     scrollable(
-        selectable(output, "")
+        selectable(output, None)
             .size(12)
             .font(iced::Font::MONOSPACE)
             .style(sel_default),

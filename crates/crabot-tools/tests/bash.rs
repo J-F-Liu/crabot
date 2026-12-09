@@ -14,7 +14,9 @@ use common::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crabot_tools::{ToolOutput, ToolRegistry, convert_path_to_unix_style, tmp_host_dir};
+#[cfg(windows)]
+use crabot_tools::ToolRegistry;
+use crabot_tools::{ToolOutput, convert_path_to_unix_style, tmp_host_dir};
 
 // ── helpers ─────────────────────────────────────────────────
 

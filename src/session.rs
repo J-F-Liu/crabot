@@ -15,6 +15,7 @@ use crate::chat::{
     is_enveloped_error, strip_error_envelope,
 };
 use crate::model::{Currency, ModelConfig, TokenAmount, currency_symbol};
+use crate::search;
 use crate::tools::ask::{ask_question, is_ask_failure};
 use crate::tools::todo::TodoItem;
 use crate::tools::{FileAccess, workspace_key};
@@ -1069,15 +1070,15 @@ impl Session {
             .any(|message| message.role == ChatRole::Assistant)
     }
 
-    /// Case-insensitive search across dialog headers and turn headers/content.
-    /// `flat_idx` matches `center_pane` numbering; dialog-header hits land on
-    /// the dialog's first turn so navigation can scroll to them.
+    /// Case-insensitive literal search across dialog headers and turn
+    /// headers/content. `flat_idx` matches `center_pane` numbering;
+    /// dialog-header hits land on the dialog's first turn so navigation can
+    /// scroll to them.
     pub fn search(&self, query: &str) -> Vec<SearchHit> {
-        if query.trim().is_empty() {
+        let Some(pattern) = search::matcher(query) else {
             return Vec::new();
-        }
-        let q = query.to_lowercase();
-        let matches = |s: &str| s.to_lowercase().contains(&q);
+        };
+        let matches = |s: &str| pattern.is_match(s);
         let mut results = Vec::new();
         let mut flat_idx: usize = 0;
         for (di, dialog) in self.dialogs.iter().enumerate() {

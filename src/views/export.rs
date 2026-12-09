@@ -647,7 +647,7 @@ fn render_ask_answer(label: &str, class: &str, answer: &str, out: &mut String) {
 /// are restricted to safe schemes, so LLM output can't execute markup or
 /// navigate the exported page to `javascript:`/`file:` URLs.
 fn markdown_to_html(text: &str) -> String {
-    let (source, _) = crabot::chat::markdown_source(text);
+    let source = crabot::chat::markdown_source(text);
     let parser =
         pulldown_cmark::Parser::new_ext(&source, markdown_options()).map(|event| match event {
             Event::Html(text) => Event::Html(escape_html(&text).into()),

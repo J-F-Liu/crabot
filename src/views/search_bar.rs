@@ -6,6 +6,7 @@ use iced::widget::Id;
 use iced::widget::{button, container, row, text, text_input};
 use iced::{Alignment, Element, Length, Widget as _};
 
+use super::search_highlight::{SearchMatcher, SearchRef};
 use super::styles::{bordered_bar_style, icon_button_style};
 use super::theme::color_muted;
 
@@ -27,6 +28,8 @@ pub(crate) struct SearchState {
     pub(crate) results: Vec<SearchHit>,
     /// Index into `results` for the currently-highlighted match.
     pub(crate) current: usize,
+    /// Compiled matcher for `query`, reused by every view call.
+    matcher: Option<SearchMatcher>,
     /// Cached y-offsets for each turn in the scrollable content (pixels).
     /// Indexed by flat turn index. Invalidated when the view changes.
     turn_offsets: Vec<f32>,
@@ -45,6 +48,7 @@ impl Default for SearchState {
             query: String::new(),
             results: Vec::new(),
             current: 0,
+            matcher: None,
             turn_offsets: Vec::new(),
             turn_ids: RefCell::new(Vec::new()),
             measure_generation: 0,
@@ -64,9 +68,19 @@ impl SearchState {
 
     /// Replace the query and clear stale search results.
     pub(crate) fn set_query(&mut self, query: String) {
+        self.matcher = SearchMatcher::new(&query);
         self.query = query;
         self.results.clear();
         self.current = 0;
+    }
+
+    /// Matcher for the visible query; `None` while the bar is hidden.
+    pub(super) fn matcher(&self) -> SearchRef<'_> {
+        if self.visible {
+            self.matcher.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Recompute results for the current query and return the first target.
@@ -184,10 +198,15 @@ pub(crate) fn update_on(
                 state.navigate(delta)
             };
             if let Some(target) = target {
-                let q = state.query.clone();
-                // Header hits target the dialog's first turn; expand_result
-                // expands collapsed dialogs so the target turn can be measured.
-                let changed = expand_result(session, expanded_dialogs, expanded_turns, target, &q);
+                // Header hits land on the dialog's first turn; expand it so the
+                // target can be measured.
+                let changed = expand_result(
+                    session,
+                    expanded_dialogs,
+                    expanded_turns,
+                    target,
+                    state.matcher(),
+                );
                 if !changed && let Some(task) = state.scroll_to_target(target) {
                     return task;
                 }
@@ -199,18 +218,18 @@ pub(crate) fn update_on(
     Task::none()
 }
 
-/// Expand the dialog and turn body for the given flat turn index so the user can
-/// see the matching content. Only matching tool items are expanded.
-///
-/// Returns `true` if any expansion state changed and offsets should be remeasured.
-pub(crate) fn expand_result(
+/// Expand the dialog and turn body for `flat_idx`, so the matching content is
+/// visible. Only matching tool items are expanded; returns `true` on change.
+fn expand_result(
     session: &Session,
     expanded_dialogs: &mut HashSet<usize>,
     expanded_turns: &mut HashSet<(usize, usize)>,
     flat_idx: usize,
-    query: &str,
+    search: SearchRef<'_>,
 ) -> bool {
-    let q = query.to_lowercase();
+    let Some(search) = search else {
+        return false;
+    };
     let mut remaining = flat_idx;
     for (di, dialog) in session.dialogs.iter().enumerate() {
         if remaining < dialog.turns.len() {
@@ -231,13 +250,13 @@ pub(crate) fn expand_result(
                     // "Tool - read" find and expand the right tool items.
                     let mut changed = false;
                     for (idx, tr) in trs.iter().enumerate() {
-                        let matches = format!("Tool - {}", tr.name).to_lowercase().contains(&q)
-                            || tr.args.to_string().to_lowercase().contains(&q)
+                        let matched = search.is_match(&format!("Tool - {}", tr.name))
+                            || search.is_match(&tr.args.to_string())
                             || match &tr.result {
-                                Ok(s) => s.to_lowercase().contains(&q),
-                                Err(e) => e.to_lowercase().contains(&q),
+                                Ok(s) => search.is_match(s),
+                                Err(e) => search.is_match(e),
                             };
-                        if matches && expanded_turns.insert((flat_idx, idx)) {
+                        if matched && expanded_turns.insert((flat_idx, idx)) {
                             changed = true;
                         }
                     }
