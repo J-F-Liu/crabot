@@ -308,8 +308,9 @@ where
                 | Event::Touch(touch::Event::FingerPressed { .. })
                     if !cursor.is_over(menu_bounds) && !cursor.is_over(self.trigger_bounds) =>
                 {
+                    // Dismiss without capturing so the click also reaches the
+                    // widget underneath (e.g. the work mode switch).
                     shell.publish(on_dismiss.clone());
-                    shell.capture_event();
                     return;
                 }
                 _ => {}
