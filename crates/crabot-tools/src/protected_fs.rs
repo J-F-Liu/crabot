@@ -1,5 +1,7 @@
 //! Path policy for the `bash` tool's in-process VFS.
 //!
+//! Side logs track changed files and large files for resource-limit reports.
+//!
 //! `.git` and `.agent/sessions` live on the host, so a writable workspace mount
 //! lets builtins and redirects destroy them; readonly sub-mounts do not help
 //! because `rm -rf .agent` reaches them through the writable parent mount.
@@ -18,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use bashkit::{
     DirEntry, DirListing, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata, ReadCharge,
-    Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path,
+    Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path, vfs_join,
 };
 
 use super::convert_path_to_unix_style;
@@ -101,8 +103,81 @@ impl WriteLog {
     }
 }
 
-/// Rejects mutations of workspace metadata from shell builtins and redirects,
-/// and records the workspace files each successful mutation changed.
+/// Smallest file the budget-exhaustion report lists.
+const LARGE_FILE_MIN_BYTES: u64 = 1024 * 1024;
+/// Most large files tracked and reported per shell request.
+const MAX_LARGE_FILES: usize = 5;
+
+/// One file the shell has seen: dedupe key, display path, and largest size.
+struct LargeEntry {
+    key: String,
+    path: String,
+    size: u64,
+}
+
+/// Large files seen by the shell, named in resource-limit errors.
+pub(crate) struct LargeFileLog {
+    /// Canonical host path of the workspace mount.
+    workspace: PathBuf,
+    state: Mutex<Vec<LargeEntry>>,
+}
+
+impl LargeFileLog {
+    /// `workspace` is the canonical host path of the workspace mount.
+    pub(crate) fn new(workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            state: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Record `host` at `size` bytes; files below the floor are ignored.
+    pub(crate) fn record(&self, host: &Path, size: u64) {
+        if size < LARGE_FILE_MIN_BYTES {
+            return;
+        }
+        let display =
+            convert_path_to_unix_style(host.strip_prefix(&self.workspace).unwrap_or(host));
+        if display.is_empty() {
+            return;
+        }
+        let key = host_key(host);
+
+        let mut files = lock(&self.state);
+        if let Some(entry) = files.iter_mut().find(|entry| entry.key == key) {
+            entry.size = entry.size.max(size);
+            return;
+        }
+        files.push(LargeEntry {
+            key,
+            path: display,
+            size,
+        });
+        if files.len() > MAX_LARGE_FILES {
+            let Some((smallest, _)) = files.iter().enumerate().min_by_key(|(_, entry)| entry.size)
+            else {
+                return;
+            };
+            files.swap_remove(smallest);
+        }
+    }
+
+    /// Error suffix naming the largest recorded files, empty when none.
+    pub(crate) fn report(&self) -> String {
+        let mut files = lock(&self.state);
+        if files.is_empty() {
+            return String::new();
+        }
+        files.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.size));
+        let mut text = String::from("\nlargest files this bash call scanned:");
+        for entry in files.iter() {
+            text.push_str(&format!("\n  {} B  {}", entry.size, entry.path));
+        }
+        text
+    }
+}
+
+/// Rejects protected metadata mutations and records file activity.
 pub(crate) struct ProtectedFs {
     inner: Arc<dyn FileSystem>,
     mounts: Arc<[MountRule]>,
@@ -110,6 +185,8 @@ pub(crate) struct ProtectedFs {
     protected: Arc<[String]>,
     /// Workspace files changed by the shell.
     writes: Arc<WriteLog>,
+    /// Large files seen by the shell.
+    large_files: Arc<LargeFileLog>,
 }
 
 /// Least to most restrictive, so `max` picks the stricter zone.
@@ -134,6 +211,7 @@ impl ProtectedFs {
         mounts: Vec<MountRule>,
         workspace: &Path,
         writes: Arc<WriteLog>,
+        large_files: Arc<LargeFileLog>,
     ) -> Self {
         let protected = [".git", ".agent/sessions"]
             .into_iter()
@@ -144,6 +222,7 @@ impl ProtectedFs {
             mounts: Arc::from(mounts),
             protected,
             writes,
+            large_files,
         }
     }
 
@@ -227,6 +306,24 @@ impl ProtectedFs {
         }
     }
 
+    /// Record `path` in the large-file log once it reaches the reporting floor.
+    fn observe(&self, path: &Path, size: u64) {
+        if size >= LARGE_FILE_MIN_BYTES
+            && let Some(host) = self.host_path(path)
+        {
+            self.large_files.record(&host, size);
+        }
+    }
+
+    /// Record every entry at or above the reporting floor under `dir`.
+    fn observe_entries(&self, dir: &Path, entries: &[DirEntry]) {
+        for entry in entries {
+            if entry.metadata.size >= LARGE_FILE_MIN_BYTES {
+                self.observe(&vfs_join(dir, &entry.name), entry.metadata.size);
+            }
+        }
+    }
+
     /// Entry creation/replacement also rejects ancestors.
     async fn allow_entry_write(&self, op: &str, path: &Path) -> Result<()> {
         if self.zone(path, true).await == Zone::Other {
@@ -281,11 +378,15 @@ impl FileSystemExt for ProtectedFs {
 #[async_trait]
 impl FileSystem for ProtectedFs {
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
-        self.inner.read_file(path).await
+        let bytes = self.inner.read_file(path).await?;
+        self.observe(path, bytes.len() as u64);
+        Ok(bytes)
     }
 
     async fn read_file_bounded(&self, path: &Path, charge: ReadCharge<'_>) -> Result<Vec<u8>> {
-        self.inner.read_file_bounded(path, charge).await
+        let bytes = self.inner.read_file_bounded(path, charge).await?;
+        self.observe(path, bytes.len() as u64);
+        Ok(bytes)
     }
 
     async fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
@@ -321,15 +422,21 @@ impl FileSystem for ProtectedFs {
     }
 
     async fn stat(&self, path: &Path) -> Result<Metadata> {
-        self.inner.stat(path).await
+        let metadata = self.inner.stat(path).await?;
+        self.observe(path, metadata.size);
+        Ok(metadata)
     }
 
     async fn lstat(&self, path: &Path) -> Result<Metadata> {
-        self.inner.lstat(path).await
+        let metadata = self.inner.lstat(path).await?;
+        self.observe(path, metadata.size);
+        Ok(metadata)
     }
 
     async fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
-        self.inner.read_dir(path).await
+        let entries = self.inner.read_dir(path).await?;
+        self.observe_entries(path, &entries);
+        Ok(entries)
     }
 
     async fn exists(&self, path: &Path) -> Result<bool> {
@@ -382,6 +489,10 @@ impl FileSystem for ProtectedFs {
     }
 
     async fn walk(&self, root: &Path, opts: WalkOptions) -> Result<Vec<DirListing>> {
-        self.inner.walk(root, opts).await
+        let listings = self.inner.walk(root, opts).await?;
+        for listing in &listings {
+            self.observe_entries(&listing.path, &listing.entries);
+        }
+        Ok(listings)
     }
 }

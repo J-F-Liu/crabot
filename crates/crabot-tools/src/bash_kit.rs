@@ -60,7 +60,7 @@ use encoding_rs::{Encoding, UTF_8};
 use super::access::FileAccess;
 use super::job::ProcessJob;
 use super::mount_table;
-use super::protected_fs::{MAX_TRACKED_FILES, MountRule, ProtectedFs, WriteLog};
+use super::protected_fs::{LargeFileLog, MAX_TRACKED_FILES, MountRule, ProtectedFs, WriteLog};
 use super::{
     ByteDecoder, CANCEL_REASON, ChunkForwarder, OutStream, OutputSink, ToolOutput,
     WHOLE_CARGO_REGISTRY_MESSAGE, cargo_home, is_whole_cargo_registry, resolve_path,
@@ -70,6 +70,9 @@ use crate::lock;
 
 /// Per-stream output cap (head-only backstop; crabot's own truncation is the visible limit).
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Per-request live intermediate budget; also covers the 2×4MiB capture reservation.
+const MAX_LIVE_INTERMEDIATE_BYTES: u64 = 64_000_000;
 
 /// Grace for a script that trips the guard on its final stderr output.
 const GUARD_FINISH_GRACE: Duration = Duration::from_millis(250);
@@ -1069,7 +1072,7 @@ pub(crate) fn execute(
     let report_mounts = mount_specs.clone();
 
     let handle = tokio::runtime::Handle::current();
-    let (vfs, writes) = match handle.block_on(build_vfs(
+    let (vfs, writes, large_files) = match handle.block_on(build_vfs(
         workspace,
         &mount_specs,
         real_username().as_deref(),
@@ -1110,7 +1113,7 @@ pub(crate) fn execute(
             .stderr_fn(push(OutStream::Stderr, Arc::clone(&forwarder)))
             .into_future();
         let map_exec = |result: bashkit::Result<ExecResult>| {
-            result.map_err(|error| script_error(error, &forwarder, timeout))
+            result.map_err(|error| script_error(error, &forwarder, timeout, &large_files))
         };
         tokio::select! {
             biased;
@@ -1158,6 +1161,7 @@ fn script_error(
     error: bashkit::Error,
     forwarder: &Arc<Mutex<ChunkForwarder>>,
     timeout: Duration,
+    large_files: &LargeFileLog,
 ) -> String {
     use bashkit::{Error, ExecutionBudgetExceeded as Budget, LimitExceeded};
     match error {
@@ -1168,6 +1172,12 @@ fn script_error(
         Error::ResourceLimit(LimitExceeded::Timeout(_))
         | Error::ResourceLimit(LimitExceeded::ExecutionBudget(Budget::Deadline { .. })) => {
             error_with_partial(forwarder, &timeout_message(timeout))
+        }
+        error @ Error::ResourceLimit(LimitExceeded::ExecutionBudget(
+            Budget::LiveBytes { .. } | Budget::InputBytes { .. },
+        )) => {
+            let reason = error.to_string() + &large_files.report();
+            error_with_partial(forwarder, &reason)
         }
         error => error.to_string(),
     }
@@ -1242,6 +1252,7 @@ fn build_bash(
         ExecutionLimits::default()
             .timeout(timeout)
             .max_commands(1_000_000)
+            .max_live_intermediate_bytes(MAX_LIVE_INTERMEDIATE_BYTES)
             .max_stdout_bytes(MAX_STREAM_BYTES)
             .max_stderr_bytes(MAX_STREAM_BYTES),
     );
@@ -2536,7 +2547,7 @@ async fn build_vfs(
     workspace: &Path,
     mount_specs: &[RealMount],
     username: Option<&str>,
-) -> Result<(Arc<dyn FileSystem>, Arc<WriteLog>), String> {
+) -> Result<(Arc<dyn FileSystem>, Arc<WriteLog>, Arc<LargeFileLog>), String> {
     let root = InMemoryFs::new();
     root.add_dir(format!("/home/{}", username.unwrap_or("sandbox")), 0o755);
     let mountable = MountableFs::new(Arc::new(root));
@@ -2600,13 +2611,15 @@ async fn build_vfs(
         )
     })?;
     let writes = Arc::new(WriteLog::new(base.clone()));
+    let large_files = Arc::new(LargeFileLog::new(base.clone()));
     let fs: Arc<dyn FileSystem> = Arc::new(ProtectedFs::new(
         Arc::new(mountable),
         rules,
         &base,
         Arc::clone(&writes),
+        Arc::clone(&large_files),
     ));
-    Ok((fs, writes))
+    Ok((fs, writes, large_files))
 }
 
 /// Commands that print the files they name; `sed` needs its own option walk.
