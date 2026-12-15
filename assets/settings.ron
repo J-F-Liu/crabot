@@ -48,11 +48,11 @@
             "proceed",
             "fix build error",
             "fix these issues",
-            "Refactor the staged changes, remove redundant code, rewrite code to be short and clear when possible. Make multi-line comment short and concise. Try reuse existed code.",
+            "Refactor the staged changes for simplicity and clarity. Remove redundant code, simplify implementations where possible, keep multi-line comments concise, and reuse existing code and abstractions instead of duplicating functionality.",
             "Summarize the implementation plan and call renew to proceed.",
         ],
         "review": [
-            "Review the staged changes for bugs, correctness issues, maintainability concerns, and possible improvements.",
+            "Review the staged changes for bugs, correctness issues, maintainability issues, and opportunities for improvement. Report all findings in a concise, numbered list, prioritizing substantive issues over stylistic preferences.",
             "Summarize user-facing benefit or feature introduced by the staged changes in a single sentence as commit message",
         ],
     },

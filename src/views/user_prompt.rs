@@ -59,7 +59,7 @@ pub(crate) fn user_prompt_view<'a>(
             }))
             .padding([4, 0]),
         )
-        .height(Length::Fill),
+        .height(Length::Shrink),
     )
     .style(menu_container_style)
     .boxed();
@@ -71,7 +71,7 @@ pub(crate) fn user_prompt_view<'a>(
         PromptEvent::DismissRecipeDropdown,
         overlay,
         360.0,
-        Length::Fixed(180.0),
+        Length::Fit.max(240.0),
     );
 
     // ── Attachment dropdown ───────────────────────────────────────
