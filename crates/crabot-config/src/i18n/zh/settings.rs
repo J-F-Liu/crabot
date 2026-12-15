@@ -202,7 +202,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("read image max pixels", "读取图片最大像素数"),
     ("read image max side", "读取图片最长边"),
     ("find max lines", "查找最大行数"),
-    ("search max lines", "搜索最大行数"),
+    ("search max entries", "搜索最大条目数"),
     ("HTTP max body bytes", "HTTP 最大正文字节数"),
     ("HTTP timeout (ms)", "HTTP 超时 (ms)"),
     ("mcp connect timeout (ms)", "MCP 连接超时 (ms)"),

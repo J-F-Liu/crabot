@@ -241,6 +241,22 @@ fn sanitize_keeps_timeouts_valid() {
     assert_eq!(limits.command_timeout_ms, 10_000);
 }
 
+/// `search_max_entries` replaced `search_max_lines`; settings written before the
+/// rename still load through the serde alias.
+#[test]
+fn search_max_entries_accepts_the_legacy_key() {
+    let legacy: ToolLimits = ron::from_str("(search_max_lines: 7)").unwrap();
+    assert_eq!(legacy.search_max_entries, 7);
+    let current: ToolLimits = ron::from_str("(search_max_entries: 9)").unwrap();
+    assert_eq!(current.search_max_entries, 9);
+    // Saving writes the new key, so the legacy spelling does not survive a round trip.
+    assert!(
+        ron::to_string(&current)
+            .unwrap()
+            .contains("search_max_entries")
+    );
+}
+
 // ── ChunkForwarder ─────────────────────────────────────────────
 
 /// Forwarder whose chunks are collected into a Vec for inspection.

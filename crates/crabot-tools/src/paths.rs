@@ -1,7 +1,7 @@
 //! Text and path helpers shared by the built-in tools.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -70,6 +70,22 @@ pub(crate) fn arg_u64(args: &Value, key: &str) -> Option<u64> {
 /// Required string arg; a missing value yields `Missing '<key>' argument`.
 pub(crate) fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     arg_str(args, key).ok_or_else(|| format!("Missing '{key}' argument"))
+}
+
+/// Resolve the optional path argument (alias-aware, see [`arg_path`]), defaulting
+/// to `workspace`.
+pub(crate) fn resolve_optional_path(args: &Value, workspace: &Path) -> Result<PathBuf, String> {
+    let Some(path) = arg_path(args) else {
+        return Ok(workspace.to_path_buf());
+    };
+    resolve_path(path, workspace).map_err(|e| {
+        let display = make_workspace_relative(&candidate_path(path, workspace), workspace);
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("Path does not exist: {display}")
+        } else {
+            format!("Failed to resolve path '{display}': {e}")
+        }
+    })
 }
 
 /// Required path arg (alias-aware, see [`arg_path`]); missing → `Missing 'path' argument`.
@@ -297,6 +313,13 @@ pub fn resolve_path(
     workspace: &std::path::Path,
 ) -> std::io::Result<std::path::PathBuf> {
     dunce::canonicalize(candidate_path(path, workspace))
+}
+
+/// `workspace` with symlinks resolved, so workspace-relative display paths and
+/// glob matching agree with canonicalized tool arguments. Falls back to the
+/// given path when it cannot be canonicalized.
+pub(crate) fn canonical_workspace(workspace: &Path) -> PathBuf {
+    dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf())
 }
 
 /// Like [`resolve_path`] but does not require the final path to exist.

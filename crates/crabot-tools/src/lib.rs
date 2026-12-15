@@ -31,6 +31,7 @@ mod cargo_registry;
 mod context;
 mod exec;
 mod focus;
+mod glob;
 mod guard;
 mod http;
 pub mod image;
@@ -81,6 +82,7 @@ pub(crate) use text_encoding::{argv_encoding, console_fallback, script_encoding}
 pub use access::FileAccess;
 
 // ── tool ────────────────────────────────────────────────────────────
+pub(crate) use tool::human_bytes;
 pub use tool::{
     CANCEL_REASON, COALESCE_BYTES, COALESCE_MS, ImageAttachment, OutputSink, Tool, ToolOutput,
     ToolRef, await_tool, image_result_path,
@@ -105,9 +107,12 @@ pub use paths::{
     workspace_key,
 };
 pub(crate) use paths::{
-    arg_str, arg_u64, candidate_path, convert_path_list_to_native, make_workspace_relative,
-    required_path, required_str,
+    arg_str, arg_u64, candidate_path, canonical_workspace, convert_path_list_to_native,
+    make_workspace_relative, required_path, required_str, resolve_optional_path,
 };
+
+// ── glob ────────────────────────────────────────────────────────────
+pub use glob::{GLOB_SYNTAX_HELP, GlobFilter};
 
 // ── image ───────────────────────────────────────────────────────────
 pub use image::{

@@ -2,11 +2,13 @@ use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use globset::{GlobBuilder, GlobMatcher};
 use serde_json::{Value, json};
 
 use crate::lock;
-use crate::{Tool, arg_str, required_str, resolve_path, tool_limits};
+use crate::{
+    GlobFilter, Tool, canonical_workspace, make_workspace_relative, required_str,
+    resolve_optional_path, tool_limits,
+};
 
 pub struct FindTool;
 
@@ -16,7 +18,7 @@ impl Tool for FindTool {
     }
 
     fn description(&self) -> &str {
-        "Find files by glob (e.g. `*.rs`, `src/**/*.ts`) before reading or editing. Respects `.gitignore`; returns workspace-relative paths, one per line."
+        "List files matching a glob before reading or editing. Returns sorted, workspace-relative paths."
     }
 
     fn schema(&self) -> Value {
@@ -25,11 +27,11 @@ impl Tool for FindTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern. Bare patterns match file names (e.g. \"*.rs\"); patterns with '/' match workspace-relative paths (e.g. \"src/**/*.ts\"). '*' stays within one segment; '**' crosses directories. Matching is case-insensitive unless the pattern contains an uppercase character."
+                    "description": "Gitignore-style glob, e.g. `*.rs` or `src/**/*.ts`. Bare patterns match basenames; `!` excludes."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Root directory to search within (default: workspace root)"
+                    "description": "Directory to search (default: workspace root)."
                 }
             },
             "required": ["pattern"]
@@ -46,104 +48,61 @@ impl Tool for FindTool {
     }
 }
 
-/// fd-style glob: bare patterns match file names; patterns with '/' match workspace-relative paths.
-pub struct PatternMatcher {
-    glob: GlobMatcher,
-    matches_path: bool,
-}
-
-impl PatternMatcher {
-    pub fn new(pattern: &str) -> Result<Self, String> {
-        // Candidate paths are always '/'-separated (see `make_workspace_relative`),
-        // so normalize backslashes and make Windows-style patterns work everywhere.
-        let pattern = pattern.replace('\\', "/");
-        // literal_separator keeps '*' inside one path segment, like fd's --glob.
-        // Smart case: case-insensitive by default; a pattern with an uppercase
-        // character switches to exact-case matching (globset folds ASCII only,
-        // so detect ASCII uppercase to stay consistent).
-        let case_insensitive = !pattern.chars().any(|c| c.is_ascii_uppercase());
-        let glob = GlobBuilder::new(&pattern)
-            .literal_separator(true)
-            .case_insensitive(case_insensitive)
-            .build()
-            .map_err(|e| format!("Glob pattern error: {e}"))?;
-        Ok(Self {
-            glob: glob.compile_matcher(),
-            matches_path: pattern.contains('/'),
-        })
-    }
-
-    pub fn matches(&self, rel: &str) -> bool {
-        if self.matches_path {
-            self.glob.is_match(rel)
-        } else {
-            Path::new(rel)
-                .file_name()
-                .is_some_and(|name| self.glob.is_match(name))
-        }
-    }
-}
-
 pub(super) fn execute(
     args: &Value,
     workspace: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     let max_lines = tool_limits().find_max_lines;
+    let canonical = canonical_workspace(workspace);
+    let workspace = canonical.as_path();
 
     let pattern_str = required_str(args, "pattern")?;
-    let search_path = arg_str(args, "path")
-        .map(|p| resolve_path(p, workspace))
-        .transpose()
-        .map_err(|e| format!("Failed to resolve path: {e}"))?
-        .unwrap_or_else(|| workspace.to_path_buf());
-
-    if !search_path.exists() {
+    // `resolve_optional_path` canonicalizes, so the target already exists.
+    let search_path = resolve_optional_path(args, workspace)?;
+    // The walker never filters its own root, so a file target would bypass the
+    // pattern; only directories are accepted.
+    if !search_path.is_dir() {
         return Err(format!(
-            "Path does not exist: {}",
-            crate::make_workspace_relative(&search_path, workspace)
+            "Path is not a directory: {}",
+            make_workspace_relative(&search_path, workspace)
         ));
     }
 
-    let matcher = PatternMatcher::new(pattern_str)?;
+    let filter = GlobFilter::new(&[pattern_str], workspace)?;
     let (tx, rx) = mpsc::channel::<String>();
     let root_error = Mutex::new(None);
     // Capture references only: the visitor closures are moved onto worker threads.
-    let (matcher, tx, root_error) = (&matcher, &tx, &root_error);
+    let (tx, root_error) = (&tx, &root_error);
 
-    // Parallel walk; standard ignore filters (hidden files, .gitignore, .ignore).
-    ignore::WalkBuilder::new(&search_path)
-        .standard_filters(true)
-        .build_parallel()
-        .run(move || {
-            Box::new(move |result| {
-                if cancel.is_cancelled() {
-                    return ignore::WalkState::Quit;
-                }
-                match result {
-                    // Skip unreadable entries, like fd. An IO error on the search
-                    // root itself (e.g. permission denied) makes the whole result
-                    // unreliable, so surface it instead of "No files matched.".
-                    Err(err) => {
-                        if err.depth() == Some(0) && !err.is_partial() {
-                            *lock(root_error) = Some(err.to_string());
-                            return ignore::WalkState::Quit;
-                        }
-                        tracing::debug!(%err, "skipping unreadable entry while walking");
+    let mut builder = ignore::WalkBuilder::new(&search_path);
+    filter.apply_to(&mut builder);
+    builder.build_parallel().run(move || {
+        Box::new(move |result| {
+            if cancel.is_cancelled() {
+                return ignore::WalkState::Quit;
+            }
+            match result {
+                // Skip unreadable entries, except an IO error on the search root
+                // itself, which makes the whole result unreliable.
+                Err(err) => {
+                    if err.depth() == Some(0) && !err.is_partial() {
+                        *lock(root_error) = Some(err.to_string());
+                        return ignore::WalkState::Quit;
                     }
-                    Ok(entry) => {
-                        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                            return ignore::WalkState::Continue;
-                        }
-                        let rel = crate::make_workspace_relative(entry.path(), workspace);
-                        if matcher.matches(&rel) {
-                            let _ = tx.send(rel);
-                        }
-                    }
+                    tracing::debug!(%err, "skipping unreadable entry while walking");
                 }
-                ignore::WalkState::Continue
-            })
-        });
+                Ok(entry) => {
+                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        return ignore::WalkState::Continue;
+                    }
+                    let rel = make_workspace_relative(entry.path(), workspace);
+                    let _ = tx.send(rel);
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
 
     if cancel.is_cancelled() {
         return Err(crate::CANCEL_REASON.into());

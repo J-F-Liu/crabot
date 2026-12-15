@@ -31,8 +31,10 @@ pub struct ToolLimits {
     pub read_max_image_side: u32,
     /// `find`: maximum result lines.
     pub find_max_lines: usize,
-    /// `search`: maximum result lines.
-    pub search_max_lines: usize,
+    /// `search`: maximum result entries (lines in content mode, files in file modes).
+    /// Renamed from `search_max_lines`; the old key still loads.
+    #[serde(alias = "search_max_lines")]
+    pub search_max_entries: usize,
     /// HTTP tools (`fetch`, custom HTTP): maximum downloaded body bytes.
     pub fetch_max_body_bytes: usize,
     /// HTTP tools (`fetch`, custom HTTP): request timeout (ms).
@@ -57,7 +59,7 @@ impl ToolLimits {
             read_max_image_pixels: 1_600_000,      // ~1.6 MP, ≈2100 visual tokens
             read_max_image_side: 1568,
             find_max_lines: 100,
-            search_max_lines: 500,
+            search_max_entries: 500,
             fetch_max_body_bytes: 8 * 1024 * 1024, // 8 MB
             fetch_timeout_ms: 60_000,              // 1 minute
             mcp_connect_timeout_ms: 60_000,        // 1 minute

@@ -80,8 +80,9 @@ fn process_strict(value: &mut Value) {
 
 /// Modify a property schema in-place so that it accepts `null`.
 ///
-/// Handles both `"type": "T"` → `"type": ["T", "null"]` and
-/// `anyOf` → appends `{"type": "null"}`.
+/// Handles `"type": "T"` → `"type": ["T", "null"]`, appends `null` to an
+/// `enum` so it matches the nullable type, and `anyOf` → appends
+/// `{"type": "null"}`.
 fn make_nullable(value: &mut Value) {
     let Value::Object(obj) = value else { return };
 
@@ -98,6 +99,13 @@ fn make_nullable(value: &mut Value) {
             }
             _ => {}
         }
+    }
+
+    // An optional enum must also permit null to match the nullable type.
+    if let Some(enum_values) = obj.get_mut("enum").and_then(Value::as_array_mut)
+        && !enum_values.iter().any(Value::is_null)
+    {
+        enum_values.push(Value::Null);
     }
 
     // If the property uses `anyOf` (union type from custom tools), add a null variant.
