@@ -1,9 +1,9 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::{Color, Theme};
 
-use crabot::settings::ColorStyle;
+use crabot::settings::ThemePreset;
 
 // ── layout constants ──────────────────────────────────────────────
 
@@ -85,7 +85,8 @@ struct ModeColors {
     search_highlight: Color,
 }
 
-const LIGHT: ModeColors = ModeColors {
+/// Neutral graphite surfaces for typical indoor light.
+const LIGHT_GRAPHITE: ModeColors = ModeColors {
     bg: Color::from_rgb8(0xF0, 0xF0, 0xF0),
     panel: Color::from_rgb8(0xF2, 0xF2, 0xF2),
     card: Color::WHITE,
@@ -135,7 +136,109 @@ const LIGHT: ModeColors = ModeColors {
     search_highlight: Color::from_rgba(1.0, 0.92, 0.0, 0.35),
 };
 
-/// Style A — cool graphite neutrals with a brightened brand teal.
+/// Crisp ocean-blue surfaces for bright rooms.
+const LIGHT_OCEAN: ModeColors = ModeColors {
+    bg: Color::from_rgb8(0xF5, 0xF9, 0xFD),
+    panel: Color::from_rgb8(0xF8, 0xFB, 0xFF),
+    card: Color::WHITE,
+    surface: Color::from_rgb8(0xEA, 0xF2, 0xF9),
+    hover: Color::from_rgb8(0xDC, 0xE8, 0xF3),
+    pressed: Color::from_rgb8(0xCE, 0xDD, 0xEB),
+    recessed: Color::from_rgb8(0xF5, 0xF9, 0xFC),
+    header: Color::from_rgb8(0xF7, 0xFB, 0xFE),
+    dialog: Color::WHITE,
+    border: Color::from_rgb8(0xD4, 0xE1, 0xED),
+    border_strong: Color::from_rgb8(0x9E, 0xB6, 0xCB),
+    text: Color::from_rgb8(0x1F, 0x2D, 0x3A),
+    text_muted: Color::from_rgb8(0x56, 0x6B, 0x7E),
+    accent: Color::from_rgb8(0x14, 0x7A, 0x9E),
+    accent_hover: Color::from_rgb8(0x10, 0x6A, 0x8A),
+    accent_pressed: Color::from_rgb8(0x0C, 0x58, 0x73),
+    on_accent: Color::WHITE,
+    user_bg: Color::from_rgb8(0xE6, 0xF1, 0xFC),
+    assistant_bg: Color::from_rgb8(0xEE, 0xF5, 0xFA),
+    tool_bg: Color::from_rgb8(0xF6, 0xFA, 0xFD),
+    tool_content_bg: Color::from_rgb8(0xF2, 0xF8, 0xFD),
+    tool_content_border: Color::from_rgb8(0xD7, 0xE5, 0xF0),
+    tool_accent: Color::from_rgb8(0x98, 0x66, 0x29),
+    success: Color::from_rgb8(0x1D, 0x7D, 0x5B),
+    danger: Color::from_rgb8(0xC7, 0x47, 0x43),
+    danger_hover: Color::from_rgb8(0xAF, 0x38, 0x35),
+    danger_pressed: Color::from_rgb8(0x96, 0x30, 0x2E),
+    danger_text: Color::from_rgb8(0xB8, 0x3B, 0x36),
+    on_danger: Color::WHITE,
+    warning: Color::from_rgb8(0xB4, 0x7B, 0x10),
+    orange: Color::from_rgb8(0xC9, 0x6B, 0x1B),
+    info: Color::from_rgb8(0x2B, 0x6F, 0xBF),
+    diff_add: Color::from_rgb8(0xEA, 0xF7, 0xF0),
+    diff_del: Color::from_rgb8(0xFB, 0xED, 0xEC),
+    reasoning_bg: Color::from_rgba(0.08, 0.24, 0.38, 0.04),
+    reasoning_border: Color::from_rgba(0.08, 0.24, 0.38, 0.09),
+    role_user: Color::from_rgb8(0x2E, 0x6E, 0xA0),
+    role_assistant: Color::from_rgb8(0x14, 0x7A, 0x9E),
+    role_tool: Color::from_rgb8(0x98, 0x66, 0x29),
+    code_bg: Color::from_rgb8(0x0F, 0x1B, 0x26),
+    code_border: Color::from_rgb8(0x23, 0x38, 0x4A),
+    code_text: Color::from_rgb8(0xE7, 0xF0, 0xF7),
+    tooltip_bg: Color::from_rgb8(0x18, 0x26, 0x31),
+    tooltip_text: Color::from_rgb8(0xF2, 0xF7, 0xFB),
+    scrim: Color::from_rgba(0.03, 0.08, 0.13, 0.5),
+    selection: Color::from_rgba(0.16, 0.55, 0.76, 0.25),
+    search_highlight: Color::from_rgba(1.0, 0.88, 0.25, 0.38),
+};
+
+/// High-luminance warm white for strong daylight.
+const LIGHT_EMBER: ModeColors = ModeColors {
+    bg: Color::from_rgb8(0xFF, 0xFC, 0xF7),
+    panel: Color::from_rgb8(0xFF, 0xFD, 0xF9),
+    card: Color::WHITE,
+    surface: Color::from_rgb8(0xF4, 0xEC, 0xE1),
+    hover: Color::from_rgb8(0xE8, 0xDC, 0xCE),
+    pressed: Color::from_rgb8(0xDB, 0xCC, 0xBA),
+    recessed: Color::from_rgb8(0xFF, 0xFA, 0xF3),
+    header: Color::from_rgb8(0xFF, 0xFB, 0xF5),
+    dialog: Color::WHITE,
+    border: Color::from_rgb8(0xE9, 0xDD, 0xCE),
+    border_strong: Color::from_rgb8(0xB6, 0xA2, 0x87),
+    text: Color::from_rgb8(0x34, 0x2C, 0x23),
+    text_muted: Color::from_rgb8(0x6D, 0x60, 0x51),
+    accent: Color::from_rgb8(0xA6, 0x5C, 0x14),
+    accent_hover: Color::from_rgb8(0x8F, 0x4E, 0x0E),
+    accent_pressed: Color::from_rgb8(0x79, 0x41, 0x0A),
+    on_accent: Color::WHITE,
+    user_bg: Color::from_rgb8(0xFC, 0xF1, 0xE0),
+    assistant_bg: Color::from_rgb8(0xFA, 0xF4, 0xEA),
+    tool_bg: Color::from_rgb8(0xFB, 0xF7, 0xF0),
+    tool_content_bg: Color::from_rgb8(0xFD, 0xF6, 0xEA),
+    tool_content_border: Color::from_rgb8(0xED, 0xE0, 0xCC),
+    tool_accent: Color::from_rgb8(0x98, 0x65, 0x22),
+    success: Color::from_rgb8(0x3D, 0x7B, 0x48),
+    danger: Color::from_rgb8(0xBE, 0x44, 0x35),
+    danger_hover: Color::from_rgb8(0xA7, 0x37, 0x2A),
+    danger_pressed: Color::from_rgb8(0x8F, 0x2D, 0x22),
+    danger_text: Color::from_rgb8(0xB5, 0x3B, 0x2E),
+    on_danger: Color::WHITE,
+    warning: Color::from_rgb8(0xB5, 0x82, 0x14),
+    orange: Color::from_rgb8(0xC6, 0x6A, 0x22),
+    info: Color::from_rgb8(0xA6, 0x5C, 0x14),
+    diff_add: Color::from_rgb8(0xEC, 0xF5, 0xE7),
+    diff_del: Color::from_rgb8(0xFB, 0xEC, 0xE7),
+    reasoning_bg: Color::from_rgba(0.35, 0.22, 0.06, 0.04),
+    reasoning_border: Color::from_rgba(0.35, 0.22, 0.06, 0.09),
+    role_user: Color::from_rgb8(0x4D, 0x72, 0xA0),
+    role_assistant: Color::from_rgb8(0xA6, 0x5C, 0x14),
+    role_tool: Color::from_rgb8(0x92, 0x62, 0x27),
+    code_bg: Color::from_rgb8(0x1C, 0x17, 0x12),
+    code_border: Color::from_rgb8(0x34, 0x2A, 0x20),
+    code_text: Color::from_rgb8(0xF2, 0xE9, 0xDB),
+    tooltip_bg: Color::from_rgb8(0x2A, 0x21, 0x18),
+    tooltip_text: Color::from_rgb8(0xFB, 0xF4, 0xE9),
+    scrim: Color::from_rgba(0.10, 0.06, 0.02, 0.5),
+    selection: Color::from_rgba(0.75, 0.48, 0.18, 0.28),
+    search_highlight: Color::from_rgba(1.0, 0.84, 0.28, 0.4),
+};
+
+/// Low-luminance graphite for near-dark rooms.
 const DARK_GRAPHITE: ModeColors = ModeColors {
     bg: Color::from_rgb8(0x0F, 0x11, 0x15),
     panel: Color::from_rgb8(0x17, 0x1A, 0x20),
@@ -186,19 +289,19 @@ const DARK_GRAPHITE: ModeColors = ModeColors {
     search_highlight: Color::from_rgba(0.95, 0.78, 0.2, 0.3),
 };
 
-/// Style B — blue-slate surfaces with a sky-cyan accent.
+/// Blue-black surfaces for dim rooms.
 const DARK_OCEAN: ModeColors = ModeColors {
-    bg: Color::from_rgb8(0x0A, 0x0F, 0x16),
-    panel: Color::from_rgb8(0x11, 0x1A, 0x24),
-    card: Color::from_rgb8(0x16, 0x20, 0x2B),
-    surface: Color::from_rgb8(0x1E, 0x2B, 0x39),
-    hover: Color::from_rgb8(0x26, 0x37, 0x47),
-    pressed: Color::from_rgb8(0x2F, 0x43, 0x56),
-    recessed: Color::from_rgb8(0x1A, 0x26, 0x32),
-    header: Color::from_rgb8(0x1B, 0x27, 0x33),
-    dialog: Color::from_rgb8(0x1E, 0x2B, 0x39),
-    border: Color::from_rgb8(0x29, 0x38, 0x49),
-    border_strong: Color::from_rgb8(0x3F, 0x55, 0x6B),
+    bg: Color::from_rgb8(0x14, 0x1D, 0x29),
+    panel: Color::from_rgb8(0x1A, 0x26, 0x34),
+    card: Color::from_rgb8(0x20, 0x2D, 0x3C),
+    surface: Color::from_rgb8(0x29, 0x39, 0x4A),
+    hover: Color::from_rgb8(0x34, 0x47, 0x58),
+    pressed: Color::from_rgb8(0x40, 0x55, 0x68),
+    recessed: Color::from_rgb8(0x1D, 0x2A, 0x38),
+    header: Color::from_rgb8(0x20, 0x2D, 0x3A),
+    dialog: Color::from_rgb8(0x26, 0x35, 0x45),
+    border: Color::from_rgb8(0x34, 0x45, 0x58),
+    border_strong: Color::from_rgb8(0x4B, 0x61, 0x78),
     text: Color::from_rgb8(0xE4, 0xEB, 0xF3),
     text_muted: Color::from_rgb8(0x94, 0xA6, 0xB9),
     accent: Color::from_rgb8(0x5B, 0xB8, 0xE6),
@@ -237,30 +340,30 @@ const DARK_OCEAN: ModeColors = ModeColors {
     search_highlight: Color::from_rgba(0.95, 0.78, 0.2, 0.3),
 };
 
-/// Style C — warm charcoal surfaces with an amber accent.
+/// Warm charcoal surfaces for low indoor light.
 const DARK_EMBER: ModeColors = ModeColors {
-    bg: Color::from_rgb8(0x10, 0x0E, 0x0C),
-    panel: Color::from_rgb8(0x17, 0x14, 0x0F),
-    card: Color::from_rgb8(0x1E, 0x1A, 0x15),
-    surface: Color::from_rgb8(0x27, 0x21, 0x19),
-    hover: Color::from_rgb8(0x32, 0x2A, 0x20),
-    pressed: Color::from_rgb8(0x3C, 0x33, 0x27),
-    recessed: Color::from_rgb8(0x24, 0x1E, 0x15),
-    header: Color::from_rgb8(0x26, 0x21, 0x1A),
-    dialog: Color::from_rgb8(0x28, 0x22, 0x18),
-    border: Color::from_rgb8(0x3A, 0x32, 0x26),
-    border_strong: Color::from_rgb8(0x54, 0x49, 0x37),
+    bg: Color::from_rgb8(0x2B, 0x24, 0x1B),
+    panel: Color::from_rgb8(0x33, 0x2A, 0x20),
+    card: Color::from_rgb8(0x3A, 0x30, 0x25),
+    surface: Color::from_rgb8(0x46, 0x3A, 0x2D),
+    hover: Color::from_rgb8(0x52, 0x44, 0x35),
+    pressed: Color::from_rgb8(0x5E, 0x4E, 0x3D),
+    recessed: Color::from_rgb8(0x38, 0x2E, 0x23),
+    header: Color::from_rgb8(0x3B, 0x30, 0x24),
+    dialog: Color::from_rgb8(0x40, 0x35, 0x28),
+    border: Color::from_rgb8(0x55, 0x46, 0x32),
+    border_strong: Color::from_rgb8(0x6B, 0x58, 0x40),
     text: Color::from_rgb8(0xED, 0xE5, 0xD8),
-    text_muted: Color::from_rgb8(0xA9, 0x9E, 0x8C),
+    text_muted: Color::from_rgb8(0xB5, 0xAA, 0x97),
     accent: Color::from_rgb8(0xE0, 0xA4, 0x58),
     accent_hover: Color::from_rgb8(0xED, 0xB4, 0x69),
     accent_pressed: Color::from_rgb8(0xC9, 0x8F, 0x46),
     on_accent: Color::from_rgb8(0x24, 0x1A, 0x0B),
-    user_bg: Color::from_rgb8(0x30, 0x28, 0x18),
-    assistant_bg: Color::from_rgb8(0x27, 0x22, 0x19),
-    tool_bg: Color::from_rgb8(0x2C, 0x24, 0x1A),
-    tool_content_bg: Color::from_rgb8(0x31, 0x29, 0x20),
-    tool_content_border: Color::from_rgb8(0x45, 0x3A, 0x28),
+    user_bg: Color::from_rgb8(0x41, 0x35, 0x22),
+    assistant_bg: Color::from_rgb8(0x40, 0x35, 0x29),
+    tool_bg: Color::from_rgb8(0x3A, 0x31, 0x24),
+    tool_content_bg: Color::from_rgb8(0x3F, 0x34, 0x28),
+    tool_content_border: Color::from_rgb8(0x59, 0x4A, 0x35),
     tool_accent: Color::from_rgb8(0xC9, 0xA8, 0x7C),
     success: Color::from_rgb8(0x9C, 0xC4, 0x74),
     danger: Color::from_rgb8(0xBE, 0x4C, 0x39),
@@ -271,15 +374,15 @@ const DARK_EMBER: ModeColors = ModeColors {
     warning: Color::from_rgb8(0xE8, 0xB0, 0x4B),
     orange: Color::from_rgb8(0xEE, 0x9A, 0x4B),
     info: Color::from_rgb8(0xE0, 0xA4, 0x58),
-    diff_add: Color::from_rgb8(0x23, 0x2D, 0x19),
-    diff_del: Color::from_rgb8(0x38, 0x21, 0x1C),
+    diff_add: Color::from_rgb8(0x2E, 0x3A, 0x24),
+    diff_del: Color::from_rgb8(0x48, 0x2F, 0x27),
     reasoning_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.05),
     reasoning_border: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
     role_user: Color::from_rgb8(0x8F, 0xB4, 0xD9),
     role_assistant: Color::from_rgb8(0xE0, 0xA4, 0x58),
     role_tool: Color::from_rgb8(0xC9, 0xA8, 0x7C),
-    code_bg: Color::from_rgb8(0x14, 0x11, 0x0D),
-    code_border: Color::from_rgb8(0x3A, 0x32, 0x26),
+    code_bg: Color::from_rgb8(0x1B, 0x16, 0x10),
+    code_border: Color::from_rgb8(0x4A, 0x3E, 0x2C),
     code_text: Color::from_rgb8(0xED, 0xE5, 0xD8),
     tooltip_bg: Color::from_rgb8(0x0C, 0x0A, 0x08),
     tooltip_text: Color::from_rgb8(0xF0, 0xE9, 0xDD),
@@ -290,47 +393,72 @@ const DARK_EMBER: ModeColors = ModeColors {
 
 // ── active mode state ─────────────────────────────────────────────
 
-static DARK_MODE: AtomicBool = AtomicBool::new(false);
-/// Stored as `ColorStyle` discriminant so the setting survives table reorders.
-static COLOR_STYLE: AtomicU8 = AtomicU8::new(ColorStyle::Graphite as u8);
+/// Active preset stored as its `#[repr(u8)]` discriminant.
+static PRESET: AtomicU8 = AtomicU8::new(ThemePreset::SoftGraphite as u8);
 
-/// Set the active color mode used by all palette accessors.
-pub(crate) fn set_dark_mode(dark: bool) {
-    DARK_MODE.store(dark, Ordering::Relaxed);
+/// Select the active theme preset.
+pub(crate) fn set_theme_preset(preset: ThemePreset) {
+    PRESET.store(preset as u8, Ordering::Relaxed);
 }
 
-/// Whether dark mode is currently active.
-pub(crate) fn is_dark() -> bool {
-    DARK_MODE.load(Ordering::Relaxed)
-}
-
-/// Select the color style used while dark mode is active.
-pub(crate) fn set_color_style(style: ColorStyle) {
-    COLOR_STYLE.store(style as u8, Ordering::Relaxed);
-}
-
-/// The active color style.
-fn color_style() -> ColorStyle {
-    match COLOR_STYLE.load(Ordering::Relaxed) {
-        value if value == ColorStyle::Ocean as u8 => ColorStyle::Ocean,
-        value if value == ColorStyle::Ember as u8 => ColorStyle::Ember,
-        _ => ColorStyle::Graphite,
+/// The active theme preset.
+pub(crate) fn current_preset() -> ThemePreset {
+    match PRESET.load(Ordering::Relaxed) {
+        value if value == ThemePreset::MidnightGraphite as u8 => ThemePreset::MidnightGraphite,
+        value if value == ThemePreset::MoonlitOcean as u8 => ThemePreset::MoonlitOcean,
+        value if value == ThemePreset::DuskEmber as u8 => ThemePreset::DuskEmber,
+        value if value == ThemePreset::DaylightOcean as u8 => ThemePreset::DaylightOcean,
+        value if value == ThemePreset::SunlitEmber as u8 => ThemePreset::SunlitEmber,
+        _ => ThemePreset::SoftGraphite,
     }
 }
 
-fn colors_for(dark: bool) -> &'static ModeColors {
-    if dark { dark_colors() } else { &LIGHT }
+/// Switch between the light and dark variant of the active color family.
+pub(crate) fn set_dark(dark: bool) {
+    set_theme_preset(current_preset().with_dark(dark));
+}
+
+/// Whether the active preset is dark.
+pub(crate) fn is_dark() -> bool {
+    current_preset().is_dark()
+}
+
+fn colors_for(preset: ThemePreset) -> &'static ModeColors {
+    match preset {
+        ThemePreset::MidnightGraphite => &DARK_GRAPHITE,
+        ThemePreset::MoonlitOcean => &DARK_OCEAN,
+        ThemePreset::DuskEmber => &DARK_EMBER,
+        ThemePreset::SoftGraphite => &LIGHT_GRAPHITE,
+        ThemePreset::DaylightOcean => &LIGHT_OCEAN,
+        ThemePreset::SunlitEmber => &LIGHT_EMBER,
+    }
 }
 
 fn colors() -> &'static ModeColors {
-    colors_for(is_dark())
+    colors_for(current_preset())
 }
 
-fn dark_colors() -> &'static ModeColors {
-    match color_style() {
-        ColorStyle::Graphite => &DARK_GRAPHITE,
-        ColorStyle::Ocean => &DARK_OCEAN,
-        ColorStyle::Ember => &DARK_EMBER,
+/// Key colors of a preset used to draw its settings preview swatch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PresetPreview {
+    pub(crate) bg: Color,
+    pub(crate) card: Color,
+    pub(crate) text: Color,
+    pub(crate) muted: Color,
+    pub(crate) accent: Color,
+    pub(crate) border: Color,
+}
+
+/// Preview colors for `preset`, independent of the active palette.
+pub(crate) fn preset_preview(preset: ThemePreset) -> PresetPreview {
+    let colors = colors_for(preset);
+    PresetPreview {
+        bg: colors.bg,
+        card: colors.card,
+        text: colors.text,
+        muted: colors.text_muted,
+        accent: colors.accent,
+        border: colors.border,
     }
 }
 
@@ -346,16 +474,15 @@ fn palette_seed(colors: &ModeColors) -> iced::theme::palette::Seed {
     }
 }
 
-/// Active widget theme; the name carries the dark style so iced's name-keyed
-/// caches (Markdown spans) refresh with the palette.
+/// iced cache key; every preset must yield a distinct name.
+fn theme_name(preset: ThemePreset) -> String {
+    format!("Crabot {}", preset.label())
+}
+
+/// Active widget theme; the name keeps iced's name-keyed caches in sync.
 fn theme_for_current() -> Theme {
-    let dark = is_dark();
-    let name = if dark {
-        format!("Crabot Dark {:?}", color_style())
-    } else {
-        "Crabot Light".to_owned()
-    };
-    Theme::custom(name, palette_seed(colors_for(dark)))
+    let preset = current_preset();
+    Theme::custom(theme_name(preset), palette_seed(colors_for(preset)))
 }
 
 /// Markdown span-only theme: clears the inline-code fill without cloning spans.

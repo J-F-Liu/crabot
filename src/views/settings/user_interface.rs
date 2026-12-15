@@ -1,15 +1,16 @@
-//! User Interface page: language, appearance, font scale, and renderer backend.
+//! User Interface page: language, theme style, font scale, and renderer backend.
 
 use iced::{
-    Alignment, Element, Length, Widget,
-    widget::{column, container, row, text},
+    Alignment, Border, Color, Element, Length, Widget,
+    widget::{Space, button, column, container, row, text},
 };
 
 use super::{SettingsEvent, SettingsState, form_card_style, hint, section_header, section_title};
 use crate::views::styles::secondary_dropdown_style;
+use crate::views::theme::{self, color_accent, color_hover, color_pressed, color_text_strong};
 use crate::widgets::dropdown::DropDown;
 use crabot::i18n::Lang;
-use crabot::settings::{Appearance, ColorStyle, FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP};
+use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP, ThemePreset};
 
 /// Renders the User Interface page.
 pub(super) fn user_interface_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
@@ -17,8 +18,7 @@ pub(super) fn user_interface_page<'a>(state: &'a SettingsState) -> Element<'a, S
     column![
         section_header(lang.tr("User Interface")),
         language_card(state),
-        appearance_card(state),
-        color_style_card(state),
+        theme_style_card(state),
         font_scale_card(state),
         renderer_backend_card(state),
     ]
@@ -76,59 +76,139 @@ fn language_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
     )
 }
 
-fn choice_card<T>(
-    lang: Lang,
-    title: &'static str,
-    hint_text: &'static str,
-    values: &[T],
-    selected: T,
-    label: fn(T) -> &'static str,
-    event: fn(T) -> SettingsEvent,
-) -> Element<'static, SettingsEvent>
-where
-    T: Copy + PartialEq + 'static,
-{
-    let options = values
-        .iter()
-        .copied()
-        .map(|value| Choice {
-            label: lang.tr(label(value)),
-            value,
-        })
+/// Height of the mini palette preview inside a theme tile.
+const SWATCH_PREVIEW_HEIGHT: f32 = 48.0;
+/// Fixed label height so tiles align with one- or two-line names.
+const SWATCH_LABEL_HEIGHT: f32 = 28.0;
+
+/// Six theme presets laid out as clickable palette previews.
+fn theme_style_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
+    let lang = state.language;
+    let selected_theme = state.theme;
+    let swatches = ThemePreset::ALL
+        .into_iter()
+        .map(|preset| theme_swatch(preset, lang.tr(preset.label()), preset == selected_theme))
         .collect::<Vec<_>>();
-    let selected = options.iter().copied().find(|o| o.value == selected);
+
     card(
-        lang.tr(title),
+        lang.tr("Theme style"),
         column![
-            picker(options, selected, move |o| event(o.value)),
-            hint(lang.tr(hint_text)),
+            row(swatches).spacing(8).align_y(Alignment::Start),
+            hint(lang.tr("Choose the theme that best matches your surroundings.")),
+            hint(lang.tr(selected_theme.recommendation())),
         ]
         .spacing(6),
     )
 }
 
-fn appearance_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
-    choice_card(
-        state.language,
-        "Appearance",
-        "Follow system tracks the OS light/dark preference.",
-        &Appearance::ALL,
-        state.appearance,
-        Appearance::label,
-        SettingsEvent::SetAppearance,
+/// One clickable palette preview tile in the horizontal theme picker.
+fn theme_swatch(
+    preset: ThemePreset,
+    label: &'static str,
+    selected: bool,
+) -> Element<'static, SettingsEvent> {
+    let preview = theme::preset_preview(preset);
+    let mini_card = container(
+        column![
+            row![
+                preview_line(preview.text, Length::FillPortion(3)),
+                Space::new().width(Length::FillPortion(2)),
+            ]
+            .width(Length::Fill),
+            row![
+                preview_line(preview.muted, Length::FillPortion(2)),
+                Space::new().width(Length::FillPortion(3)),
+            ]
+            .width(Length::Fill),
+        ]
+        .spacing(3),
     )
+    .padding([4, 5])
+    .width(Length::Fill)
+    .style(move |_: &iced::Theme| container::Style {
+        background: Some(preview.card.into()),
+        border: Border::default().rounded(3).width(1).color(preview.border),
+        ..container::Style::default()
+    });
+
+    let preview_panel = container(
+        column![
+            row![
+                preview_line(preview.accent, Length::Fixed(16.0)),
+                preview_line(preview.muted, Length::Fill),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            mini_card,
+        ]
+        .spacing(4),
+    )
+    .padding([5, 6])
+    .width(Length::Fill)
+    .height(Length::Fixed(SWATCH_PREVIEW_HEIGHT))
+    .align_y(Alignment::Center)
+    .style(move |_: &iced::Theme| container::Style {
+        background: Some(preview.bg.into()),
+        border: Border::default().rounded(6).width(2).color(if selected {
+            color_accent()
+        } else {
+            preview.border
+        }),
+        ..container::Style::default()
+    });
+
+    button(
+        column![
+            preview_panel,
+            container(
+                text(label)
+                    .size(11)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(SWATCH_LABEL_HEIGHT))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(5),
+    )
+    .padding([4, 4])
+    .width(Length::FillPortion(1))
+    .style(swatch_button_style(selected))
+    .on_press(SettingsEvent::SetThemePreset(preset))
+    .boxed()
 }
 
-fn color_style_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
-    choice_card(
-        state.language,
-        "Dark theme style",
-        "Applies while dark mode is active.",
-        &ColorStyle::ALL,
-        state.color_style,
-        ColorStyle::label,
-        SettingsEvent::SetColorStyle,
-    )
+/// Rounded bar standing in for a text line in a theme preview tile.
+fn preview_line(color: Color, width: impl Into<Length>) -> Element<'static, SettingsEvent> {
+    container(Space::new())
+        .width(width)
+        .height(Length::Fixed(3.0))
+        .style(move |_: &iced::Theme| container::Style {
+            background: Some(color.into()),
+            border: Border::default().rounded(1.5),
+            ..container::Style::default()
+        })
+        .boxed()
+}
+
+/// Swatch tile button: transparent at rest, tinted on hover or press.
+fn swatch_button_style(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_: &iced::Theme, status: button::Status| button::Style {
+        background: match status {
+            button::Status::Hovered => Some(color_hover().into()),
+            button::Status::Pressed => Some(color_pressed().into()),
+            _ => None,
+        },
+        text_color: if selected {
+            color_accent()
+        } else {
+            color_text_strong()
+        },
+        border: Border::default().rounded(8),
+        ..button::Style::default()
+    }
 }
 
 /// Chat font-scale slider card.

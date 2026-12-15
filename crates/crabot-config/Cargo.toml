@@ -26,8 +26,5 @@ chrono.workspace = true
 genai.workspace = true
 tracing.workspace = true
 
-[target."cfg(windows)".dependencies]
-windows-registry.workspace = true
-
 [dev-dependencies]
 tempfile.workspace = true

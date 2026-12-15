@@ -14,7 +14,7 @@ use iced::widget::{Space, column, container, row};
 use iced::{Element, Length, Point, Size, Subscription, Task, Theme, Widget as _};
 
 use crabot::model::{self, ModelConfig, ModelList};
-use crabot::settings::{Appearance, FONT_SCALE_MAX, FONT_SCALE_MIN};
+use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, ThemePreset};
 use crabot::setup;
 use crabot::tools;
 use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
@@ -758,8 +758,6 @@ pub(crate) enum Message {
     ProcessTick,
     /// Emitted at each local midnight to refresh date-dependent state.
     DateTick,
-    /// The OS switched between light and dark appearance.
-    SystemThemeChanged(bool),
     /// ACP HTTP server bridge events.
     Acp(crate::acp::AcpMessage),
     /// Screen-feedback windows for `send_input`.
@@ -841,10 +839,8 @@ impl App {
         let workspace_options = crate::views::build_workspace_options(&saved.recent_workspaces);
         let window_size = Size::new(saved.window_size.0, saved.window_size.1);
         let window_pos = Point::new(saved.window_pos.0, saved.window_pos.1);
-        let dark = saved.appearance.is_dark();
         let acp_server_enabled = saved.acp_server_enabled;
-        theme::set_color_style(saved.color_style);
-        theme::set_dark_mode(dark);
+        theme::set_theme_preset(saved.theme);
 
         let initial_selected_model = saved.selected_model.clone();
         let initial_selected_preamble = if preamble_options.iter().any(|e| e.display == "crabot") {
@@ -939,7 +935,7 @@ impl App {
             models = models_count,
             enabled_tools = enabled_tools_count,
             enabled_mcp_server_count = enabled_mcp_count,
-            dark_mode = dark,
+            dark_mode = theme::is_dark(),
             "crabot boot complete"
         );
         // Boot-time session list scan: show the loading placeholder until it lands.
@@ -1079,13 +1075,6 @@ impl App {
                 prompt::refresh_date(self);
                 Task::none()
             }
-            Message::SystemThemeChanged(dark) => {
-                // Only "follow system" tracks the OS; an explicit choice wins.
-                if self.settings.appearance == Appearance::System {
-                    self.set_dark(dark);
-                }
-                Task::none()
-            }
             Message::Acp(event) => crate::acp::update(self, event),
             Message::Notice(event) => notice::update(self, event),
         }
@@ -1106,26 +1095,27 @@ impl App {
         }
     }
 
-    /// Switch live dark mode; the persisted appearance preference is unchanged.
+    /// Switch live dark mode; the persisted theme preset is unchanged.
     pub(crate) fn set_dark(&mut self, dark: bool) {
-        theme::set_dark_mode(dark);
+        theme::set_dark(dark);
         self.refresh_theme();
     }
 
-    /// Switch the color style and rebuild the active theme.
-    pub(crate) fn set_color_style(&mut self, style: crabot::settings::ColorStyle) {
-        theme::set_color_style(style);
+    /// Apply a theme preset to the live palette, refreshing once.
+    fn apply_theme(&mut self, preset: ThemePreset) {
+        theme::set_theme_preset(preset);
         self.refresh_theme();
+    }
+
+    /// Persist and apply a theme preset, refreshing the palette once.
+    pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.settings.theme = preset;
+        self.apply_theme(preset);
     }
 
     /// Rebuild the widget and Markdown span themes.
     fn refresh_theme(&mut self) {
         (self.layout.theme, self.layout.markdown_theme) = theme::current_themes();
-    }
-
-    /// Apply a persisted appearance preference (`System` asks the OS now).
-    pub(crate) fn apply_appearance(&mut self, appearance: Appearance) {
-        self.set_dark(appearance.is_dark());
     }
 
     /// `settings` with live UI values (window geometry, prompt text, tool
@@ -1205,11 +1195,8 @@ impl App {
         if merged.font_scale != ours.font_scale {
             self.set_font_scale(merged.font_scale);
         }
-        if merged.appearance != ours.appearance {
-            self.apply_appearance(merged.appearance);
-        }
-        if merged.color_style != ours.color_style {
-            self.set_color_style(merged.color_style);
+        if merged.theme != ours.theme {
+            self.apply_theme(merged.theme);
         }
     }
 

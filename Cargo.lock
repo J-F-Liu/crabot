@@ -1303,7 +1303,6 @@ dependencies = [
  "shell-words",
  "tempfile",
  "tracing",
- "windows-registry",
 ]
 
 [[package]]

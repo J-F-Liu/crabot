@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use tokio_util::sync::CancellationToken;
 
 use crabot::i18n::Lang;
-use crabot::settings::{Appearance, ColorStyle};
+use crabot::settings::ThemePreset;
 
 pub mod about;
 pub mod ai_models;
@@ -71,10 +71,8 @@ pub(crate) enum SettingsEvent {
     SelectTab(SettingsTab),
     /// Switch the UI language (applied immediately, persisted to settings).
     SetLanguage(Lang),
-    /// Switch the color appearance (applied immediately, persisted to settings).
-    SetAppearance(Appearance),
-    /// Switch the color style (applied immediately, persisted).
-    SetColorStyle(ColorStyle),
+    /// Apply one of the six theme presets.
+    SetThemePreset(ThemePreset),
     /// Change the chat font scale, clamped to 0.5–2.0 (applied immediately).
     SetFontScale(f32),
     /// Choose the renderer backend; takes effect after a restart.
@@ -129,10 +127,8 @@ pub(crate) struct SettingsState {
     pub(crate) selected_tab: SettingsTab,
     /// UI language of the dialog; mirrors `app.settings.language` while open.
     pub(crate) language: crabot::i18n::Lang,
-    /// Color appearance of the dialog; mirrors `app.settings.appearance` while open.
-    pub(crate) appearance: Appearance,
-    /// Color style; mirrors `app.settings.color_style` while open.
-    pub(crate) color_style: ColorStyle,
+    /// Theme preset of the dialog; mirrors `app.settings.theme` while open.
+    pub(crate) theme: ThemePreset,
     /// Chat font scale of the dialog; mirrors `app.settings.font_scale` while open.
     pub(crate) font_scale: f32,
     /// Renderer backend of the dialog; mirrors `app.settings.iced_backend` while open.
@@ -263,8 +259,7 @@ impl Default for SettingsState {
             open: false,
             selected_tab: SettingsTab::UserInterface,
             language: crabot::i18n::Lang::default(),
-            appearance: Appearance::default(),
-            color_style: ColorStyle::default(),
+            theme: ThemePreset::default(),
             font_scale: 1.0,
             iced_backend: String::from("auto"),
             selected_provider_id: String::new(),
@@ -580,11 +575,8 @@ impl SettingsState {
             SettingsEvent::SetLanguage(lang) => {
                 self.language = lang;
             }
-            SettingsEvent::SetAppearance(appearance) => {
-                self.appearance = appearance;
-            }
-            SettingsEvent::SetColorStyle(style) => {
-                self.color_style = style;
+            SettingsEvent::SetThemePreset(preset) => {
+                self.theme = preset;
             }
             SettingsEvent::SetFontScale(v) => {
                 self.font_scale = crabot::settings::snap_font_scale(v);

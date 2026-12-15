@@ -235,9 +235,6 @@ pub(crate) fn subscription(state: &App) -> Subscription<Message> {
         window::close_requests().filter_map(|id| {
             is_main_window(id).then_some(Message::Conversation(ConversationEvent::AppClosing))
         }),
-        // OS light/dark switch; ignored unless the appearance follows the system.
-        iced::system::theme_changes()
-            .map(|mode| Message::SystemThemeChanged(mode == iced::theme::Mode::Dark)),
         repeat_sub,
         drop_hover_sub,
         // Refresh the Date field when the local date rolls over at midnight.
