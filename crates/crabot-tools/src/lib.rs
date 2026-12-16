@@ -108,6 +108,8 @@ pub(crate) use cargo_registry::{
 };
 
 // ── paths ───────────────────────────────────────────────────────────
+#[cfg(windows)]
+pub(crate) use paths::unix_style_to_windows_path;
 pub use paths::{
     arg_path, convert_path_list_to_posix, convert_path_to_unix_style, normalize_newlines,
     read_text_attachment, read_text_with_limit, resolve_path, resolve_path_partial, tmp_host_dir,

@@ -94,6 +94,7 @@ Custom tools are CLI commands or HTTP API calls exposed to the model under a cho
 
 - No shell runs: `|`, `>`, `&&`, globs, `$VAR`, and `~` are not interpreted. Wrap the command in `bash -c "..."` or `sh -c "..."` if you need those features.
 - The command runs with the workspace as its working directory, no stdin, `tool_limits.command_timeout_ms`, and output capped at `tool_limits.max_output_bytes`.
+- On Windows, `String` parameters (and `Array(String)` items) that use Unix-style absolute paths (`/d/x`, `/tmp/x`) are converted to native paths (`D:/x`, the host temp dir) before rendering, matching the built-in tools.
 - Only `{param}` is available; `{env.VAR}` works only in HTTP tools.
 - A missing optional parameter renders as empty text; guard optional flags with `{{ if param }}...{{ endif }}` so a flag is never left without its value.
 

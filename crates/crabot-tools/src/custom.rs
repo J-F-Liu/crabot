@@ -439,10 +439,39 @@ impl CustomTool {
         })
     }
 
+    /// Convert Unix-style absolute path parameters to native Windows paths so
+    /// native commands resolve `/d/x` as `D:/x`.
+    #[cfg(windows)]
+    fn normalize_command_args(&self, args: &Value) -> Value {
+        let mut args = args.clone();
+        let convert = |value: &mut Value| {
+            if let Some(path) = value.as_str().and_then(crate::unix_style_to_windows_path) {
+                *value = Value::String(path);
+            }
+        };
+        for param in &self.parameters {
+            let Some(value) = args.get_mut(param.name.as_str()) else {
+                continue;
+            };
+            match &param.kind {
+                ParameterType::String => convert(value),
+                ParameterType::Array(inner) if matches!(inner.as_ref(), ParameterType::String) => {
+                    if let Value::Array(items) = value {
+                        items.iter_mut().for_each(convert);
+                    }
+                }
+                _ => {}
+            }
+        }
+        args
+    }
+
     /// Build argv with placeholders split before substitution (see [`PLACEHOLDER_PREFIX`]).
     fn build_argv(&self, command: &str, args: &Value) -> Result<Vec<String>, String> {
         reject_marker("Command template", command)?;
 
+        #[cfg(windows)]
+        let args = &self.normalize_command_args(args);
         let values = self.template_values(args, false)?;
         let mut tt = TinyTemplate::new();
         tt.add_template("cmd", command)

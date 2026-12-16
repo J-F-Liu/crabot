@@ -269,19 +269,26 @@ pub(crate) fn candidate_path(path: &str, workspace: &std::path::Path) -> std::pa
     // `Path::is_absolute()` returns false without a drive prefix.
     #[cfg(windows)]
     {
-        // `/tmp` and `/tmp/...` map to the shared tmp dir ([`tmp_host_dir`]),
-        // matching the `bash` tool's mount; `/tmpfoo` stays root-relative.
-        if let Some(rest) = path.strip_prefix("/tmp")
-            && (rest.is_empty() || rest.starts_with('/'))
-        {
-            return tmp_host_dir().join(rest.trim_start_matches('/'));
-        }
-        if let Some(native) = convert_path_to_windows_style(path) {
-            return native;
+        if let Some(native) = unix_style_to_windows_path(path) {
+            return std::path::PathBuf::from(native);
         }
     }
 
     workspace.join(p)
+}
+
+/// On Windows, rewrite a Unix-style absolute path to native form with forward
+/// slashes: `/d/x` → `D:/x`, `/tmp/x` → the shared tmp dir ([`tmp_host_dir`]).
+#[cfg(windows)]
+pub(crate) fn unix_style_to_windows_path(path: &str) -> Option<String> {
+    // `/tmpfoo` stays root-relative, like the `bash` tool's mount.
+    if let Some(rest) = path.strip_prefix("/tmp")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        let dir = tmp_host_dir().join(rest.trim_start_matches('/'));
+        return Some(dir.to_string_lossy().replace('\\', "/"));
+    }
+    convert_path_to_windows_style(path).map(|p| p.to_string_lossy().replace('\\', "/"))
 }
 
 /// On Windows, convert a Unix‑style path like `/c/Users/...` into a native
