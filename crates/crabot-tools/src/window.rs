@@ -1,6 +1,11 @@
 //! Shared XCap window facts and screen rectangles.
 
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
 use xcap::Window;
+
+use crate::{DISPLAY_HINT, await_worker};
 
 /// A screen rectangle in pixels; callers name the coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,6 +98,40 @@ impl WindowFacts {
     }
 }
 
+/// Longest one window enumeration may run before the tool gives up.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Enumerate every window's facts on a bounded worker.
+pub(crate) fn all_window_facts(cancel: &CancellationToken) -> Result<Vec<WindowFacts>, String> {
+    await_worker(
+        move || {
+            let windows =
+                Window::all().map_err(|error| format!("Failed to enumerate windows: {error}"))?;
+            Ok(windows.iter().map(window_facts).collect())
+        },
+        cancel,
+        WINDOW_TIMEOUT,
+        "Window listing",
+        DISPLAY_HINT,
+    )
+}
+
+/// Find one window's facts by its XCap id without focusing it.
+pub(crate) fn window_facts_by_id(
+    id: u32,
+    cancel: &CancellationToken,
+) -> Result<WindowFacts, String> {
+    all_window_facts(cancel)?
+        .into_iter()
+        .find(|facts| facts.id == id)
+        .ok_or_else(|| {
+            format!(
+                "No window with id {id}; take a screenshot or run `process` `wait_window` to list \
+                 the current windows."
+            )
+        })
+}
+
 /// Extract `window`'s facts.
 pub(crate) fn window_facts(window: &Window) -> WindowFacts {
     let position = window.x().ok().zip(window.y().ok());
@@ -106,4 +145,73 @@ pub(crate) fn window_facts(window: &Window) -> WindowFacts {
         position,
         minimized: window.is_minimized().ok(),
     }
+}
+
+/// Windows shown in one listing before the rest are summarized.
+const MAX_LISTED_WINDOWS: usize = 40;
+
+/// A window's title, falling back to its application name.
+pub(crate) fn window_title(facts: &WindowFacts) -> &str {
+    if facts.title.is_empty() {
+        &facts.app
+    } else {
+        &facts.title
+    }
+}
+
+/// App-name suffix, omitted when the app is already shown as the title.
+pub(crate) fn app_text(facts: &WindowFacts) -> String {
+    if facts.app.is_empty() || facts.app == window_title(facts) {
+        String::new()
+    } else {
+        format!(", app \"{}\"", facts.app)
+    }
+}
+
+/// Position suffix for window labels.
+pub(crate) fn position_text(position: Option<(i32, i32)>) -> String {
+    position
+        .map(|(x, y)| format!(" at ({x},{y})"))
+        .unwrap_or_default()
+}
+
+/// One `id … "title"` line for window listings and ambiguity errors.
+pub(crate) fn window_line(facts: &WindowFacts) -> String {
+    let mut line = format!(
+        "  id {} \"{}\"{}",
+        facts.id,
+        window_title(facts),
+        app_text(facts)
+    );
+    line.push_str(&position_text(facts.position));
+    line.push_str(&format!(", {}x{}", facts.width, facts.height));
+    if facts.is_minimized() {
+        line.push_str(", minimized");
+    }
+    line
+}
+
+/// Human-readable window listing: header plus up to `MAX_LISTED_WINDOWS` lines.
+pub(crate) fn format_windows(facts: &[WindowFacts]) -> String {
+    let listed: Vec<&WindowFacts> = facts
+        .iter()
+        .filter(|facts| !facts.title.is_empty() || !facts.app.is_empty())
+        .collect();
+    if listed.is_empty() {
+        return "Windows:\n  (none found; on macOS, grant Screen Recording permission)".into();
+    }
+    let mut lines = vec![format!("Windows ({}):", listed.len())];
+    lines.extend(
+        listed
+            .iter()
+            .take(MAX_LISTED_WINDOWS)
+            .map(|facts| window_line(facts)),
+    );
+    if listed.len() > MAX_LISTED_WINDOWS {
+        lines.push(format!(
+            "  … {} more windows",
+            listed.len() - MAX_LISTED_WINDOWS
+        ));
+    }
+    lines.join("\n")
 }

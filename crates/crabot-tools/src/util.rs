@@ -1,11 +1,115 @@
 //! Small shared utilities: mutex locking, text truncation, bounded output
 //! capture, broadcast ticks, the error envelope, and the HTTP user agent.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 /// Lock a mutex, recovering the payload if the holder panicked.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cancel-token poll interval while waiting for a lock or a delay.
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Candidate lines listed in one error message.
+pub(crate) const MAX_CANDIDATES: usize = 10;
+
+/// Lock a mutex for an action batch, polling `cancel` while it is busy.
+pub(crate) fn lock_or_cancel<'a, T>(
+    mutex: &'a Mutex<T>,
+    cancel: &CancellationToken,
+) -> Result<MutexGuard<'a, T>, String> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(crate::CANCEL_REASON.into());
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
+        }
+    }
+}
+
+/// Parse an optional `window_id` argument; models often send it as a string.
+pub(crate) fn parse_window_id(raw: Option<&Value>) -> Result<Option<u32>, String> {
+    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
+        return Ok(None);
+    };
+    let parsed = match raw {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    let id = parsed
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|id| *id != 0)
+        .ok_or_else(|| {
+            format!(
+                "Invalid window_id {raw}: use the numeric window id listed by `screenshot` or \
+                 `process` `wait_window`."
+            )
+        })?;
+    Ok(Some(id))
+}
+
+/// Quote field names for "accepted fields are …" messages.
+pub(crate) fn quoted_fields<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
+    fields
+        .into_iter()
+        .map(|field| format!("`{field}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A user cancel reads as a stop, not an action failure.
+pub(crate) fn cancelled_action(index: usize, kind: &str, error: &str) -> String {
+    // Keep a secondary failure (e.g. a drag release) without repeating the stop reason.
+    let detail = error
+        .strip_prefix(crate::CANCEL_REASON)
+        .unwrap_or(error)
+        .trim_start_matches([' ', ';', ':'])
+        .trim_end_matches('.');
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    format!(
+        "{} at action {} ({kind}){detail}.",
+        crate::CANCEL_REASON,
+        index + 1
+    )
+}
+
+/// Failure header for the action at `index` (0-based).
+pub(crate) fn action_failure(index: usize, kind: &str, error: &str) -> String {
+    format!(
+        "Failed at action {} ({kind}): {}.",
+        index + 1,
+        error.trim_end_matches('.')
+    )
+}
+
+/// "1 action" / "4 actions".
+pub(crate) fn count_actions(count: usize) -> String {
+    if count == 1 {
+        "1 action".to_string()
+    } else {
+        format!("{count} actions")
+    }
+}
+
+/// The untaken tail of an action batch that stopped after `completed` actions.
+pub(crate) fn remaining_actions(completed: usize) -> String {
+    format!(
+        "{} completed; remaining actions were not executed.",
+        count_actions(completed)
+    )
 }
 
 /// Truncate to `max_chars` characters, appending `…` only when shortened.

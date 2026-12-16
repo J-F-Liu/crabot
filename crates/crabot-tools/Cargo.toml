@@ -84,6 +84,9 @@ xcap = "0.9.8"
 # Percent-encode custom HTTP tool parameters in URLs.
 url = "2"
 enigo = "0.6.1"
+# Background accessibility operations for `computer_use`: UIA, AXUIElement,
+# and AT-SPI with one cross-platform API. Pinned: the crate is young.
+computer-use-rs = "=0.3.3"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

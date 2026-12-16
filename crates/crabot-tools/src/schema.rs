@@ -1,7 +1,78 @@
-//! Strict-mode schema post-processing and stringified-argument decoding.
+//! Strict-mode schema post-processing, action-branch metadata, and
+//! stringified-argument decoding.
 
-use serde_json::Value;
 use std::collections::HashSet;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+
+use crate::quoted_fields;
+
+/// One action branch of a batched tool's tagged-union schema.
+pub(crate) struct ActionSpec {
+    pub kind: &'static str,
+    pub description: &'static str,
+    pub required: &'static [&'static str],
+    pub optional: &'static [&'static str],
+}
+
+impl ActionSpec {
+    /// The action's own fields besides the `type` discriminator.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.required.iter().chain(self.optional).copied()
+    }
+
+    /// Whether the pointer field `field` is accepted, including `type`.
+    pub(crate) fn accepts(&self, field: &str) -> bool {
+        field == "type" || self.required.contains(&field) || self.optional.contains(&field)
+    }
+}
+
+/// Build the `actions` array property whose items are a strict tagged union.
+pub(crate) fn actions_schema(
+    specs: &[ActionSpec],
+    description: &str,
+    min_items: Option<usize>,
+    max_items: usize,
+    field_schema: impl Fn(&ActionSpec, &str) -> Value,
+) -> Value {
+    let branches: Vec<Value> = specs
+        .iter()
+        .map(|spec| action_schema(spec, &field_schema))
+        .collect();
+    let mut schema = json!({
+        "type": "array",
+        "description": description,
+        "maxItems": max_items,
+        "items": {"anyOf": branches}
+    });
+    if let Some(min) = min_items {
+        schema["minItems"] = Value::from(min);
+    }
+    schema
+}
+
+/// One tagged-union branch: a `type` discriminator plus the action's fields.
+fn action_schema(spec: &ActionSpec, field_schema: &impl Fn(&ActionSpec, &str) -> Value) -> Value {
+    let mut properties = Map::new();
+    for field in spec.fields() {
+        properties.insert(field.to_string(), field_schema(spec, field));
+    }
+    properties.insert(
+        "type".into(),
+        json!({"const": spec.kind, "description": "Action kind."}),
+    );
+    let required: Vec<&str> = std::iter::once("type")
+        .chain(spec.required.iter().copied())
+        .collect();
+    json!({
+        "type": "object",
+        "description": spec.description,
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
 
 /// Adjust the schema in-place for strict tool-calling mode:
 /// every property becomes required, and optional properties get `"type": ["T", "null"]` union types.
@@ -157,4 +228,55 @@ pub fn decode_stringified_args(schema: &Value, value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Reject unknown action keys and missing required fields before serde runs.
+fn validate_action_fields(specs: &[ActionSpec], index: usize, value: &Value) -> Result<(), String> {
+    let action = index + 1;
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("Action {action} must be a JSON object."))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Action {action} requires a string `type`."))?;
+    let spec = specs
+        .iter()
+        .find(|spec| spec.kind == kind)
+        .ok_or_else(|| format!("Action {action} has unknown type `{kind}`."))?;
+    if let Some(key) = object.keys().find(|key| !spec.accepts(key)) {
+        let accepted = quoted_fields(std::iter::once("type").chain(spec.fields()));
+        return Err(format!(
+            "Unknown field `{key}` in action {action} ({kind}); accepted fields are {accepted}."
+        ));
+    }
+    for field in spec.required {
+        if matches!(object.get(*field), None | Some(Value::Null)) {
+            return Err(format!("Action {action} ({kind}) requires `{field}`."));
+        }
+    }
+    Ok(())
+}
+
+/// Validate and deserialize an `actions` array into typed action values.
+pub(crate) fn parse_action_list<A: DeserializeOwned>(
+    specs: &[ActionSpec],
+    raw: Option<&Value>,
+) -> Result<Vec<A>, String> {
+    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let raw = match raw {
+        Value::String(text) => {
+            serde_json::from_str(text).map_err(|error| format!("Invalid actions: {error}"))?
+        }
+        _ => raw.clone(),
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "Invalid actions: expected an array.".to_string())?;
+    for (index, item) in items.iter().enumerate() {
+        validate_action_fields(specs, index, item)?;
+    }
+    serde_json::from_value(raw).map_err(|error| format!("Invalid actions: {error}"))
 }

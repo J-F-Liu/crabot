@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::builtin::{
-    ask, bash, crate_source, edit, fetch, find, process, read, renew, screenshot, search,
-    send_input, task, todo, write,
+    ask, bash, computer_use, crate_source, edit, fetch, find, process, read, renew, screenshot,
+    search, send_input, task, todo, write,
 };
 use super::tool::{Tool, ToolRef};
 use super::{custom, mcp};
@@ -41,6 +41,7 @@ builtin_tools! {
     "fetch" => Arc::new(fetch::FetchTool),
     "screenshot" => Arc::new(screenshot::ScreenshotTool),
     "send_input" => Arc::new(send_input::SendInputTool),
+    "computer_use" => Arc::new(computer_use::ComputerUseTool),
     "crate_source" => Arc::new(crate_source::CrateSourceTool),
 }
 
@@ -58,7 +59,7 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// Create a new registry pre-populated with the fifteen built-in tools.
+    /// Create a new registry pre-populated with the sixteen built-in tools.
     pub fn new() -> Self {
         let todo_items = todo::create_todo_list(Vec::new());
         Self {

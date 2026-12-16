@@ -1,8 +1,7 @@
 //! Screenshot tool: capture a monitor or window with XCap.
 
 use std::path::Path;
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use image::RgbaImage;
 use serde_json::{Value, json};
@@ -10,23 +9,18 @@ use tokio_util::sync::CancellationToken;
 use xcap::{Monitor, Window};
 
 use crate::{
-    CANCEL_REASON, ImageAttachment, ImageBudget, OutputSink, Tool, ToolOutput, WindowFacts,
-    current_tab_number, make_workspace_relative, prepare_for_request, route_images, spawn_worker,
-    tool_limits, unique_image_path, window_facts,
+    CANCEL_REASON, DISPLAY_HINT, ImageAttachment, ImageBudget, MAX_CANDIDATES, OutputSink, Tool,
+    ToolOutput, WindowFacts, app_text, current_tab_number, format_windows, make_workspace_relative,
+    position_text, prepare_for_request, route_images, tool_limits, unique_image_path, window_facts,
+    window_line, window_title,
 };
 
 /// Workspace-relative folder holding captured screenshots.
 const SCREENSHOT_DIR: &str = ".agent/screenshots";
-/// Windows shown in one listing before the rest are summarized.
-const MAX_LISTED_WINDOWS: usize = 40;
-/// Matching windows named in an ambiguity error.
-const MAX_CANDIDATES: usize = 10;
 /// Longest target name embedded in a screenshot filename.
 const MAX_LABEL_CHARS: usize = 32;
 /// Longest one list/capture worker may run before the tool gives up.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
-/// Cancel-token poll interval while waiting for the worker.
-const WORKER_POLL: Duration = Duration::from_millis(100);
 
 pub struct ScreenshotTool;
 
@@ -156,33 +150,7 @@ fn await_worker<T: Send + 'static>(
     cancel: &CancellationToken,
     what: &str,
 ) -> Result<T, String> {
-    if cancel.is_cancelled() {
-        return Err(CANCEL_REASON.into());
-    }
-    let receiver = spawn_worker(what, move |sender| {
-        let _ = sender.send(task());
-    })?;
-
-    let deadline = Instant::now() + WORKER_TIMEOUT;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(CANCEL_REASON.into());
-        }
-        match receiver.recv_timeout(WORKER_POLL) {
-            Ok(result) => return result,
-            Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                tracing::warn!("{what} timed out after {}s", WORKER_TIMEOUT.as_secs());
-                return Err(format!(
-                    "{what} timed out after {}s; the display may be locked or unresponsive",
-                    WORKER_TIMEOUT.as_secs()
-                ));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(format!("{what} failed: the worker panicked"));
-            }
-        }
-    }
+    crate::await_worker(task, cancel, WORKER_TIMEOUT, what, DISPLAY_HINT)
 }
 
 fn parse_target(args: &Value) -> Result<Target, String> {
@@ -240,23 +208,6 @@ fn monitor_name(facts: &MonitorFacts) -> &str {
     }
 }
 
-fn window_title(facts: &WindowFacts) -> &str {
-    if facts.title.is_empty() {
-        &facts.app
-    } else {
-        &facts.title
-    }
-}
-
-/// App-name suffix, omitted when the app is already shown as the title.
-fn app_text(facts: &WindowFacts) -> String {
-    if facts.app.is_empty() || facts.app == window_title(facts) {
-        String::new()
-    } else {
-        format!(", app \"{}\"", facts.app)
-    }
-}
-
 /// List monitors and windows for discovery when no target is given.
 fn list_targets(cancel: &CancellationToken) -> Result<String, String> {
     if cancel.is_cancelled() {
@@ -305,45 +256,6 @@ fn monitor_line(index: usize, facts: &MonitorFacts) -> String {
     }
     if facts.primary {
         line.push_str(", primary");
-    }
-    line
-}
-
-fn format_windows(facts: &[WindowFacts]) -> String {
-    let listed: Vec<&WindowFacts> = facts
-        .iter()
-        .filter(|facts| !facts.title.is_empty() || !facts.app.is_empty())
-        .collect();
-    if listed.is_empty() {
-        return "Windows:\n  (none found; on macOS, grant Screen Recording permission)".into();
-    }
-    let mut lines = vec![format!("Windows ({}):", listed.len())];
-    lines.extend(
-        listed
-            .iter()
-            .take(MAX_LISTED_WINDOWS)
-            .map(|facts| window_line(facts)),
-    );
-    if listed.len() > MAX_LISTED_WINDOWS {
-        lines.push(format!(
-            "  … {} more windows",
-            listed.len() - MAX_LISTED_WINDOWS
-        ));
-    }
-    lines.join("\n")
-}
-
-fn window_line(facts: &WindowFacts) -> String {
-    let mut line = format!(
-        "  id {} \"{}\"{}",
-        facts.id,
-        window_title(facts),
-        app_text(facts)
-    );
-    line.push_str(&position_text(facts.position));
-    line.push_str(&format!(", {}x{}", facts.width, facts.height));
-    if facts.is_minimized() {
-        line.push_str(", minimized");
     }
     line
 }
@@ -423,12 +335,6 @@ fn check_image(image: &RgbaImage) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-fn position_text(position: Option<(i32, i32)>) -> String {
-    position
-        .map(|(x, y)| format!(" at ({x},{y})"))
-        .unwrap_or_default()
 }
 
 fn select_monitor(facts: &[MonitorFacts], query: &str) -> Result<usize, String> {

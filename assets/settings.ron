@@ -33,6 +33,7 @@
         "fetch": true,
         "screenshot": true,
         "send_input": false,
+        "computer_use": false,
         "crate_source": false,
         "web_search": false,
         "calculator": false,

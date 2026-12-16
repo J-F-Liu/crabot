@@ -1,17 +1,21 @@
 //! Send GUI mouse and keyboard input with enigo.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::focus::resolve_window;
 use crate::notice;
-use crate::{CANCEL_REASON, Tool, move_pointer, pointer_location};
+use crate::{
+    ActionSpec, CANCEL_POLL, CANCEL_REASON, Tool, action_failure, actions_schema, cancelled_action,
+    count_actions, lock_or_cancel, move_pointer, parse_action_list, parse_window_id,
+    pointer_location, remaining_actions,
+};
 
 /// Most actions accepted in one call.
 const MAX_ACTIONS: usize = 200;
@@ -25,8 +29,6 @@ const MAX_TEXT_CHARS: usize = 2_000;
 const MAX_CHORD_KEYS: usize = 8;
 /// Largest single scroll distance, in wheel notches.
 const MAX_SCROLL: u32 = 100;
-/// Cancel-token poll interval while waiting.
-const CANCEL_POLL: Duration = Duration::from_millis(25);
 /// Pause after moving so hover effects settle before a click or drag press.
 const MOVE_SETTLE: Duration = Duration::from_millis(10);
 /// Settle after raising a window; apps like VS Code drop the click that activates them.
@@ -53,24 +55,6 @@ const MISSING_TARGET: &str = "Provide at least one action or a `window_id`.";
 struct Args {
     window_id: Option<Value>,
     actions: Option<Value>,
-}
-
-/// One action's parser keys and schema metadata.
-struct ActionSpec {
-    kind: &'static str,
-    description: &'static str,
-    required: &'static [&'static str],
-    optional: &'static [&'static str],
-}
-
-impl ActionSpec {
-    fn fields(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.required.iter().chain(self.optional).copied()
-    }
-
-    fn accepts(&self, field: &str) -> bool {
-        field == "type" || self.required.contains(&field) || self.optional.contains(&field)
-    }
 }
 
 const ACTIONS: &[ActionSpec] = &[
@@ -155,7 +139,7 @@ impl Tool for SendInputTool {
         cancel: &CancellationToken,
     ) -> Result<String, String> {
         let Prepared { window_id, actions } = prepare(args)?;
-        let _guard = lock_input(cancel)?;
+        let _guard = lock_or_cancel(&INPUT_LOCK, cancel)?;
 
         // Resolve first so a missing window never initializes input permissions.
         let target = window_id.map(|id| resolve_window(id, cancel)).transpose()?;
@@ -220,11 +204,11 @@ fn perform_actions(
         if let Err(error) = result {
             // A cancel is a stop, not an action failure.
             let report = if cancel.is_cancelled() {
-                cancelled(index, action.kind(), &error)
+                cancelled_action(index, action.kind(), &error)
             } else {
-                failure(index, action.kind(), &error)
+                action_failure(index, action.kind(), &error)
             };
-            return Err(format!("{report}\n{}", remaining(index)));
+            return Err(format!("{report}\n{}", remaining_actions(index)));
         }
         tracing::debug!(action = %action.summary(), "send_input action");
     }
@@ -466,7 +450,7 @@ fn prepare(args: &Value) -> Result<Prepared, String> {
     let args = Args::deserialize(args)
         .map_err(|error| format!("Invalid send_input arguments: {error}"))?;
     let window_id = parse_window_id(args.window_id.as_ref())?;
-    let actions = parse_actions(args.actions.as_ref())?;
+    let actions: Vec<Action> = parse_action_list(ACTIONS, args.actions.as_ref())?;
     if actions.is_empty() && window_id.is_none() {
         return Err(MISSING_TARGET.into());
     }
@@ -489,79 +473,6 @@ fn prepare(args: &Value) -> Result<Prepared, String> {
         }
     }
     Ok(Prepared { window_id, actions })
-}
-
-/// Parse the `actions` array; absent or `null` means a focus-only call.
-fn parse_actions(raw: Option<&Value>) -> Result<Vec<Action>, String> {
-    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
-        return Ok(Vec::new());
-    };
-    let raw = match raw {
-        Value::String(text) => {
-            serde_json::from_str(text).map_err(|error| format!("Invalid actions: {error}"))?
-        }
-        _ => raw.clone(),
-    };
-    let items = raw
-        .as_array()
-        .ok_or_else(|| "Invalid actions: expected an array.".to_string())?;
-    for (index, item) in items.iter().enumerate() {
-        validate_action_fields(index, item)?;
-    }
-    serde_json::from_value(raw).map_err(|error| format!("Invalid actions: {error}"))
-}
-
-/// Reject unknown action keys before serde can ignore them.
-fn validate_action_fields(index: usize, value: &Value) -> Result<(), String> {
-    let action = index + 1;
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("Action {action} must be a JSON object."))?;
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("Action {action} requires a string `type`."))?;
-    let spec = ACTIONS
-        .iter()
-        .find(|spec| spec.kind == kind)
-        .ok_or_else(|| format!("Action {action} has unknown type `{kind}`."))?;
-    if let Some(key) = object.keys().find(|key| !spec.accepts(key)) {
-        let accepted = quoted_fields(std::iter::once("type").chain(spec.fields()));
-        return Err(format!(
-            "Unknown field `{key}` in action {action} ({kind}); accepted fields are {accepted}."
-        ));
-    }
-    Ok(())
-}
-
-fn quoted_fields<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
-    fields
-        .into_iter()
-        .map(|field| format!("`{field}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Parse the optional window id; models often send the id as a string.
-fn parse_window_id(raw: Option<&Value>) -> Result<Option<u32>, String> {
-    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
-        return Ok(None);
-    };
-    let parsed = match raw {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.trim().parse::<u64>().ok(),
-        _ => None,
-    };
-    let id = parsed
-        .and_then(|id| u32::try_from(id).ok())
-        .filter(|id| *id != 0)
-        .ok_or_else(|| {
-            format!(
-                "Invalid window_id {raw}: use the numeric window id listed by `screenshot` or \
-                 `process` `wait_window`."
-            )
-        })?;
-    Ok(Some(id))
 }
 
 /// Key names listed when `press_key` gets an unknown key.
@@ -869,64 +780,7 @@ fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> Result<(),
     }
 }
 
-/// Hold the process-wide GUI input lock, polling the cancel token while blocked.
-fn lock_input(cancel: &CancellationToken) -> Result<MutexGuard<'static, ()>, String> {
-    loop {
-        if cancel.is_cancelled() {
-            return Err(CANCEL_REASON.into());
-        }
-        match INPUT_LOCK.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
-        }
-    }
-}
-
-/// Failure report for the action at `index` (0-based).
-fn failure(index: usize, kind: &str, error: &str) -> String {
-    format!(
-        "Failed at action {} ({kind}): {}.",
-        index + 1,
-        error.trim_end_matches('.')
-    )
-}
-
-/// A user cancel reads as a stop, not an action failure.
-fn cancelled(index: usize, kind: &str, error: &str) -> String {
-    // Keep a secondary failure (e.g. a drag release) without repeating the stop reason.
-    let detail = error
-        .strip_prefix(CANCEL_REASON)
-        .unwrap_or(error)
-        .trim_start_matches([' ', ';', ':'])
-        .trim_end_matches('.');
-    let detail = if detail.is_empty() {
-        String::new()
-    } else {
-        format!(": {detail}")
-    };
-    format!("{CANCEL_REASON} at action {} ({kind}){detail}.", index + 1)
-}
-
-/// The untaken tail of a run that stopped after `completed` actions.
-fn remaining(completed: usize) -> String {
-    format!(
-        "{} completed; remaining actions were not executed.",
-        count_actions(completed)
-    )
-}
-
-/// "1 action" / "4 actions".
-fn count_actions(count: usize) -> String {
-    if count == 1 {
-        "1 action".to_string()
-    } else {
-        format!("{count} actions")
-    }
-}
-
 fn build_schema() -> Value {
-    let actions: Vec<Value> = ACTIONS.iter().map(action_schema).collect();
     json!({
         "type": "object",
         "properties": {
@@ -934,35 +788,14 @@ fn build_schema() -> Value {
                 "type": "integer",
                 "description": "Target window ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. Required to activate the target before mouse/keyboard input; screenshots do not activate windows."
             },
-            "actions": {
-                "type": "array",
-                "description": "Ordered actions; each has `type` and only its own fields. Empty with `window_id` means focus only.",
-                "maxItems": MAX_ACTIONS,
-                "items": {"anyOf": actions}
-            }
+            "actions": actions_schema(
+                ACTIONS,
+                "Ordered actions; each has `type` and only its own fields. Empty with `window_id` means focus only.",
+                None,
+                MAX_ACTIONS,
+                |_, field| field_schema(field),
+            )
         },
-        "additionalProperties": false
-    })
-}
-
-/// One tagged-union branch: a `type` discriminator plus the action's fields.
-fn action_schema(spec: &ActionSpec) -> Value {
-    let mut properties: Map<String, Value> = spec
-        .fields()
-        .map(|field| (field.to_string(), field_schema(field)))
-        .collect();
-    properties.insert(
-        "type".into(),
-        json!({"const": spec.kind, "description": "Action kind."}),
-    );
-    let required: Vec<&str> = std::iter::once("type")
-        .chain(spec.required.iter().copied())
-        .collect();
-    json!({
-        "type": "object",
-        "description": spec.description,
-        "properties": properties,
-        "required": required,
         "additionalProperties": false
     })
 }

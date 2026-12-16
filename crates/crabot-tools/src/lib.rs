@@ -26,6 +26,8 @@ mod text_encoding;
 mod util;
 
 // ── Submodules ─────────────────────────────────────────────────────
+/// Background accessibility backend for `computer_use`.
+pub(crate) mod a11y;
 mod capture;
 mod cargo_registry;
 mod context;
@@ -57,6 +59,7 @@ mod worker;
 /// One file per tool; the files address shared helpers via `crate::`.
 pub mod builtin;
 /// Re-export the tools at the legacy `crate::<tool>` paths.
+/// `computer_use` is left out: its module would shadow the `computer_use` crate.
 pub use builtin::{
     ask, bash, crate_source, edit, fetch, find, process, read, renew, screenshot, search,
     send_input, task, todo, write,
@@ -66,10 +69,13 @@ pub use renew::move_renews_to_end;
 pub use task::{TASK_MODES, TaskRequest, TaskTier, task_request_from_call};
 
 // ── util ────────────────────────────────────────────────────────────
-pub(crate) use util::app_title;
 pub use util::{
     BoundedCapture, ERROR_ENVELOPE, broadcast_ticks, envelope_error, is_enveloped_error, lock,
     set_app_title, strip_error_envelope, truncate_chars, truncation_marker,
+};
+pub(crate) use util::{
+    CANCEL_POLL, MAX_CANDIDATES, action_failure, app_title, cancelled_action, count_actions,
+    lock_or_cancel, parse_window_id, quoted_fields, remaining_actions,
 };
 
 pub use context::{current_tab_number, with_tab_scope};
@@ -89,6 +95,7 @@ pub use tool::{
 };
 
 // ── schema ──────────────────────────────────────────────────────────
+pub(crate) use schema::{ActionSpec, actions_schema, parse_action_list};
 pub use schema::{decode_stringified_args, make_strict_schema};
 
 // ── registry ────────────────────────────────────────────────────────
@@ -175,7 +182,10 @@ pub(crate) use pointer::{move_pointer, pointer_location};
 
 // ── window ──────────────────────────────────────────────────────────
 pub use window::Rect;
-pub(crate) use window::{WindowFacts, window_facts};
+pub(crate) use window::{
+    WindowFacts, all_window_facts, app_text, format_windows, position_text, window_facts,
+    window_facts_by_id, window_line, window_title,
+};
 
 // ── worker ──────────────────────────────────────────────────────────
-pub(crate) use worker::spawn_worker;
+pub(crate) use worker::{DISPLAY_HINT, await_worker, spawn_worker};

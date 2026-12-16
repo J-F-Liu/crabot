@@ -1372,6 +1372,56 @@ fn run_send_input(args: serde_json::Value) -> Result<String, String> {
     run_tool(tool, args, &crabot_workspace(), CancellationToken::new())
 }
 
+fn run_computer_use(args: serde_json::Value) -> Result<String, String> {
+    let registry = crabot_tools::ToolRegistry::new();
+    let tool = registry
+        .find_tool("computer_use")
+        .expect("computer_use is a registered built-in");
+    run_tool(tool, args, &crabot_workspace(), CancellationToken::new())
+}
+
+#[test]
+fn computer_use_rejects_invalid_arguments_before_touching_the_desktop() {
+    for (args, expected) in [
+        (json!({ "actions": [] }), "at least one action"),
+        (
+            json!({ "actions": [{ "type": "click", "target": { "name": "OK" } }] }),
+            "Provide `window_id`",
+        ),
+        (
+            json!({ "window_id": "window", "actions": [{ "type": "get_tree" }] }),
+            "Invalid window_id",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "press" }] }),
+            "unknown type",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "click" }] }),
+            "requires `target`",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "click", "target": { "class_name": "Button" } }] }),
+            "class_name",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "find", "selector": { "name": "OK", "index": 0 } }] }),
+            "not allowed in `find`",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "get_tree", "max_depth": 999 }] }),
+            "expected 1-50",
+        ),
+        (
+            json!({ "window_id": 7, "actions": [{ "type": "set_value", "target": { "name": "Search" } }] }),
+            "requires `value`",
+        ),
+    ] {
+        let error = run_computer_use(args).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 #[test]
 fn send_input_rejects_invalid_actions_before_touching_the_gui() {
     let error = run_send_input(json!({ "actions": [] })).unwrap_err();
