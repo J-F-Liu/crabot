@@ -40,6 +40,8 @@ pub enum DialogPhase {
     LlmThinking,
     /// Locally executing a tool call.
     ToolExecuting,
+    /// Waiting out the auto-retry countdown before the next attempt.
+    Retrying,
 }
 
 // ── Cache management ───────────────────────────────────────────────
@@ -378,6 +380,8 @@ pub(super) struct StreamCtx<'a> {
     pub(super) session_id: &'a str,
     pub(super) chat_options: &'a ChatOptions,
     pub(super) cancel_token: &'a CancellationToken,
+    /// Stream generation id stamped on retry ticks to drop stale ones.
+    pub(super) stream_gen: u64,
     /// UI trigger that skips the auto-retry countdown.
     pub(super) retry_signal: &'a RetrySignal,
 }
@@ -628,7 +632,8 @@ pub(super) async fn stream_attempt(
 
 // ── Retry pause ────────────────────────────────────────────────────
 
-/// Count down `delay` one second at a time so Stop and Retry stay responsive.
+/// Count down `delay` in 1s ticks so Stop and Retry stay responsive.
+/// Ticks enter `Retrying`; `PhaseChange(LlmLoading)` and terminal events exit it.
 pub(super) async fn pause_before_retry(
     attempt: u32,
     delay: Duration,
@@ -648,12 +653,15 @@ pub(super) async fn pause_before_retry(
         "transient LLM failure, retrying in {delay_secs}s"
     );
     for seconds_left in (1..=delay_secs).rev() {
-        if !on_event(SessionEvent::RetryCountdown(RetryInfo {
-            attempt: attempt + 1,
-            max_attempts: MAX_ATTEMPTS,
-            seconds_left,
-            status: status.clone(),
-        }))
+        if !on_event(SessionEvent::RetryCountdown {
+            stream_gen: ctx.stream_gen,
+            info: RetryInfo {
+                attempt: attempt + 1,
+                max_attempts: MAX_ATTEMPTS,
+                seconds_left,
+                status: status.clone(),
+            },
+        })
         .await
         {
             return false;

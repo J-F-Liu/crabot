@@ -9,7 +9,6 @@ use futures::{SinkExt, future::FutureExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::app::session_state::{
     self, AskAction, SessionEvent, SpawnKind, SuccessorSpawn, TASK_DROPPED, fail_task_spawn,
@@ -20,7 +19,6 @@ use crate::app::{
     App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, FocusedTarget, Message,
     PreviewContent, PromptOptions, TabBarScrollState,
 };
-use crate::llm::DialogPhase;
 use crate::system;
 use crate::tools::process;
 use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
@@ -986,7 +984,7 @@ pub(crate) fn dispatch_prompt(
     user_prompt: UserPrompt,
 ) -> Task<Message> {
     let tab = &mut app.conversation.session_tabs[tab_pos];
-    if tab.session_state.phase != DialogPhase::Idle {
+    if tab.running() {
         tab.session_state.inject_prompt(user_prompt);
         return Task::none();
     }
@@ -1316,13 +1314,10 @@ pub(crate) fn start_dialog(
     if tab.task_path.is_some() {
         tools.retain(|t| t.name() != "renew");
     }
-    tab.session_state.phase = DialogPhase::LlmLoading;
     tab.end_status = None;
-    tab.session_state.last_error = None;
     tab.suppress_cancel_report = false;
-    // Fresh token per stream: a stale cancel can't leak into the next run.
-    tab.session_state.cancel_token = CancellationToken::new();
-    let cancel_token = tab.session_state.cancel_token.clone();
+    // Fresh token and retry/stop state per stream: stale state can't leak in.
+    let (cancel_token, stream_gen) = tab.session_state.begin_stream();
 
     let config = crate::llm::SendConfig {
         model,
@@ -1338,6 +1333,7 @@ pub(crate) fn start_dialog(
         task_receiver: task_rx,
         user_agent: crabot::app_title().to_string(),
         cancel_token: cancel_token.clone(),
+        stream_gen,
         retry_signal: tab.session_state.retry_signal.clone(),
         max_iterations: app.settings.max_iterations,
         stream_stall_timeout_secs: app.settings.stream_stall_timeout,

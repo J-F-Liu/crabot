@@ -25,6 +25,7 @@ use crabot::chat::{
     TextContent, ToolCall, ToolResult, Turn, TurnBody, attachment_marker_items, image_marker_paths,
     replace_emoji,
 };
+use crabot::i18n::Lang;
 use crabot::lock;
 use crabot::session::{RENEW_HINT_PROMPT, Session, first_line_label};
 use crabot::user::{UserPrompt, WorkMode};
@@ -46,11 +47,15 @@ pub(crate) const USER_CANCELLED_TASK: &str = "User cancelled this task";
 #[derive(Debug)]
 pub(crate) struct SessionState {
     /// Current phase of the LLM interaction.
-    pub(crate) phase: DialogPhase,
+    phase: DialogPhase,
     /// Flat turn index of the next assistant placeholder to backfill.
     pub(crate) backfill_from: usize,
     /// Cancellation token to stop an in-progress stream early.
     pub(crate) cancel_token: CancellationToken,
+    /// Monotonic id of the active stream; tags retry ticks so stale ones are dropped.
+    stream_gen: u64,
+    /// Attempt whose countdown was dismissed by `RetryNow`; its late ticks are dropped.
+    dismissed_retry_attempt: Option<u32>,
     /// Shared slot for a raw user prompt injected during streaming.
     pub(crate) injected_prompt: Arc<Mutex<Option<UserPrompt>>>,
     /// UI mirror of the injected prompt; drives the pending header and post-stream relaunch.
@@ -81,8 +86,8 @@ pub(crate) struct SessionState {
     pub(crate) scroll_throttle: Cell<Instant>,
     /// Cooldown counter for renew hints — only inject every N ToolExecuting phases.
     pub(crate) renew_hint_cooldown: Cell<u32>,
-    /// Auto-retry countdown after a transient LLM failure (429/5xx/connection).
-    pub(crate) retry: Option<RetryInfo>,
+    /// Auto-retry countdown shown while the phase is `Retrying`.
+    retry: Option<RetryInfo>,
     /// UI → stream trigger that skips the auto-retry countdown.
     pub(crate) retry_signal: Arc<RetrySignal>,
     /// Failure label shown until the next request starts.
@@ -100,6 +105,8 @@ impl SessionState {
             phase: DialogPhase::Idle,
             backfill_from: 0,
             cancel_token: CancellationToken::new(),
+            stream_gen: 0,
+            dismissed_retry_attempt: None,
             injected_prompt: Arc::new(Mutex::new(None)),
             pending_prompt: None,
             ask_request: None,
@@ -121,9 +128,51 @@ impl SessionState {
         }
     }
 
+    /// Reset per-run state and return a fresh cancel token plus stream generation.
+    pub(crate) fn begin_stream(&mut self) -> (CancellationToken, u64) {
+        self.set_phase(DialogPhase::LlmLoading);
+        self.stream_gen += 1;
+        self.dismissed_retry_attempt = None;
+        self.last_error = None;
+        self.retry_signal.take();
+        self.cancel_token = CancellationToken::new();
+        (self.cancel_token.clone(), self.stream_gen)
+    }
+
+    /// Current LLM interaction phase.
+    pub(crate) fn phase(&self) -> DialogPhase {
+        self.phase
+    }
+
+    /// Set the phase, dropping any retry countdown that no longer applies.
+    fn set_phase(&mut self, phase: DialogPhase) {
+        self.retry = None;
+        self.phase = phase;
+    }
+
+    /// Accept a retry tick from the active stream, dropping stale, stopped, or dismissed ones.
+    fn accept_retry_countdown(&mut self, stream_gen: u64, info: RetryInfo) {
+        if stream_gen != self.stream_gen
+            || self.stop_requested()
+            || self.phase == DialogPhase::Idle
+            || self
+                .dismissed_retry_attempt
+                .is_some_and(|attempt| info.attempt <= attempt)
+        {
+            return;
+        }
+        self.phase = DialogPhase::Retrying;
+        self.retry = Some(info);
+    }
+
     /// Signal this session to stop streaming.
     pub(crate) fn stop(&self) {
         self.cancel_token.cancel();
+    }
+
+    /// Whether a stop is in flight for the active stream.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.cancel_token.is_cancelled()
     }
 
     /// Enable or pause auto-scroll for this session.
@@ -156,35 +205,28 @@ impl SessionState {
         self.pending_prompt = Some(prompt);
     }
 
-    /// Human-readable status label for the current streaming phase.
-    pub(crate) fn status(
-        &self,
-        lang: crabot::i18n::Lang,
-        session_empty: bool,
-    ) -> Cow<'static, str> {
+    /// Localized human-readable status label for the current streaming phase.
+    pub(crate) fn status(&self, lang: Lang, session_empty: bool) -> Cow<'static, str> {
         // While auto-retrying, surface the failure reason and countdown.
-        if let Some(retry) = self.retry.as_ref() {
-            let countdown = lang
-                .tr("Retry in {seconds} second{s} ({attempt}/{max})")
-                .replace("{seconds}", &retry.seconds_left.to_string())
-                .replace("{s}", if retry.seconds_left == 1 { "" } else { "s" })
-                .replace("{attempt}", &retry.attempt.to_string())
-                .replace("{max}", &retry.max_attempts.to_string());
-            return Cow::Owned(format!("❌ {} · {countdown}", lang.tr(&retry.status)));
+        if let Some(retry) = &self.retry {
+            return Cow::Owned(retry.label(lang));
         }
         // After a terminal failure, keep the reason visible until the next request.
         if let Some(error) = &self.last_error {
             return Cow::Owned(format!("❌ {}", lang.tr(error)));
         }
         match self.phase {
-            DialogPhase::LlmLoading => Cow::Borrowed("⏳ Loading LLM…"),
-            DialogPhase::LlmThinking => Cow::Borrowed("💭 LLM thinking…"),
-            DialogPhase::ToolExecuting => Cow::Borrowed("🛠️ Tool executing…"),
+            // A `Retrying` phase always carries a countdown; without one it is just loading.
+            DialogPhase::LlmLoading | DialogPhase::Retrying => {
+                Cow::Borrowed(lang.tr("⏳ Loading LLM…"))
+            }
+            DialogPhase::LlmThinking => Cow::Borrowed(lang.tr("💭 LLM thinking…")),
+            DialogPhase::ToolExecuting => Cow::Borrowed(lang.tr("🛠️ Tool executing…")),
             DialogPhase::Idle => {
                 if session_empty {
-                    Cow::Borrowed("Send user prompt to start dialog with LLM")
+                    Cow::Borrowed(lang.tr("Send user prompt to start dialog with LLM"))
                 } else {
-                    Cow::Borrowed("✅ Ready")
+                    Cow::Borrowed(lang.tr("✅ Ready"))
                 }
             }
         }
@@ -192,7 +234,7 @@ impl SessionState {
 }
 
 /// Auto-retry countdown shown in the status bar.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetryInfo {
     /// Attempt that runs after the countdown.
     pub(crate) attempt: u32,
@@ -202,6 +244,19 @@ pub(crate) struct RetryInfo {
     pub(crate) seconds_left: u32,
     /// Short label for the failure that triggered this retry, e.g. `response timeout`.
     pub(crate) status: Cow<'static, str>,
+}
+
+impl RetryInfo {
+    /// Localized failure summary with remaining countdown.
+    fn label(&self, lang: Lang) -> String {
+        let countdown = lang
+            .tr("Retry in {seconds} second{s} ({attempt}/{max})")
+            .replace("{seconds}", &self.seconds_left.to_string())
+            .replace("{s}", if self.seconds_left == 1 { "" } else { "s" })
+            .replace("{attempt}", &self.attempt.to_string())
+            .replace("{max}", &self.max_attempts.to_string());
+        format!("❌ {} · {countdown}", lang.tr(&self.status))
+    }
 }
 
 /// UI → stream trigger that skips the auto-retry countdown.
@@ -312,8 +367,13 @@ pub(crate) enum SessionEvent {
     /// Tool declarations sent with the request — audit-only, written when they change.
     Tools(Vec<genai::chat::Tool>),
     TokenUsage(Option<genai::chat::Usage>),
-    /// Auto-retry countdown after a transient failure (429/5xx/connection).
-    RetryCountdown(RetryInfo),
+    /// Auto-retry countdown after a transient failure; enters `DialogPhase::Retrying`.
+    RetryCountdown {
+        /// Stream generation that produced this countdown; stale ticks are dropped.
+        stream_gen: u64,
+        /// Countdown detail for the upcoming attempt.
+        info: RetryInfo,
+    },
     /// Skip the remaining auto-retry countdown and retry immediately.
     RetryNow,
     /// Non-fatal warning appended to the conversation (not persisted to history).
@@ -365,20 +425,20 @@ pub(crate) fn update(
     } = tab;
     let state: &mut SessionState = session_state;
 
-    // Any non-countdown event ends the retry wait — clear the countdown.
-    if !matches!(&event, SessionEvent::RetryCountdown(_)) {
-        state.retry = None;
-    }
-
     match event {
-        SessionEvent::RetryCountdown(retry) => {
-            state.retry = Some(retry);
+        SessionEvent::RetryCountdown { stream_gen, info } => {
+            state.accept_retry_countdown(stream_gen, info);
             return Task::none();
         }
         SessionEvent::RetryNow => {
-            // Reflect the immediate reconnect before the stream's PhaseChange lands.
-            state.phase = DialogPhase::LlmLoading;
-            state.retry_signal.trigger();
+            // Leave Retrying immediately; remember the attempt so late ticks drop.
+            if !state.stop_requested()
+                && let Some(attempt) = state.retry.as_ref().map(|retry| retry.attempt)
+            {
+                state.dismissed_retry_attempt = Some(attempt);
+                state.set_phase(DialogPhase::LlmLoading);
+                state.retry_signal.trigger();
+            }
             return Task::none();
         }
         SessionEvent::ToolCalls(tcs) => {
@@ -619,7 +679,9 @@ pub(crate) fn update(
                     state.renew_hint_cooldown.set(5);
                 }
             }
-            state.phase = phase;
+            // Any stream phase change means the retry countdown has ended.
+            state.dismissed_retry_attempt = None;
+            state.set_phase(phase);
         }
         SessionEvent::Stop => {
             // Sub-agent confirmations are intercepted in `session_event`.
@@ -686,8 +748,12 @@ fn end_stream(
     status: SessionEndStatus,
 ) {
     state.ask_request = None;
+    state.dismissed_retry_attempt = None;
+    // Drop any unconsumed retry skip and rotate the token so stream state does not outlive the run.
+    state.retry_signal.take();
+    state.cancel_token = CancellationToken::new();
     *end_status = Some(status);
-    state.phase = DialogPhase::Idle;
+    state.set_phase(DialogPhase::Idle);
     let _ = session.save_with_tally();
     search.invalidate_offsets();
 }

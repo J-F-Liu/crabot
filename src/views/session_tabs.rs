@@ -109,9 +109,9 @@ fn tab_button<'a>(tab: &'a SessionTab, active: bool, lang: Lang) -> Element<'a, 
     let number = tab.number;
     let running = tab.running();
 
-    // Status dot: ○ while streaming (raised, orange while awaiting a task), ● when ended.
+    // Status dot: ○ while streaming (orange while awaiting a task or retrying), ● when ended.
     let status = if running {
-        let color = if tab.waiting_for_task() {
+        let color = if tab.waiting_for_task() || tab.retrying() {
             theme::color_orange()
         } else {
             theme::color_accent()

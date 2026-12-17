@@ -36,6 +36,8 @@ pub static TABLE: &[(&str, &str)] = &[
     ("🔄 Retry", "🔄 重试"),
     ("Session {} running…", "会话 {} 运行中…"),
     ("Sessions {} running…", "会话 {} 运行中…"),
+    ("Session {} retrying…", "会话 {} 重试中…"),
+    ("Sessions {} retrying…", "会话 {} 重试中…"),
     ("⏳ Loading LLM…", "⏳ 正在加载 LLM…"),
     ("💭 LLM thinking…", "💭 LLM 思考中…"),
     ("🛠️ Tool executing…", "🛠️ 工具执行中…"),

@@ -1027,8 +1027,8 @@ pub(crate) fn center_pane<'a>(
     let expanded_turns: &HashSet<(usize, usize)> = &tab.expanded_turns;
     let expanded_dialogs: &HashSet<usize> = &tab.expanded_dialogs;
     let status = conversation.status(lang);
-    let streaming: DialogPhase = tab.session_state.phase;
-    let retrying = tab.session_state.retry.is_some();
+    let phase = tab.session_state.phase();
+    let stopping = tab.session_state.stop_requested();
     let pending_user_prompt: Option<&UserPrompt> = tab.session_state.pending_prompt.as_ref();
     let ask_request: Option<&AskRequest> = tab.session_state.ask_request.as_ref();
     let ask_input: &str = &tab.session_state.ask_input;
@@ -1045,12 +1045,20 @@ pub(crate) fn center_pane<'a>(
         ""
     };
     let search_results: &[SearchHit] = &search_state.results;
-    // Running-in-background tab numbers for the status line.
-    let running_tabs: Vec<usize> = conversation
+    // Running / retrying-in-background tab numbers for the status line.
+    let mut running_tabs = Vec::new();
+    let mut retrying_tabs = Vec::new();
+    for bg_tab in conversation
         .running_positions()
         .filter(|&rp| rp != conversation.viewing)
-        .map(|rp| conversation.session_tabs[rp].number)
-        .collect();
+        .map(|rp| &conversation.session_tabs[rp])
+    {
+        if bg_tab.retrying() {
+            retrying_tabs.push(bg_tab.number);
+        } else {
+            running_tabs.push(bg_tab.number);
+        }
+    }
     let viewing_number = tab.number;
     // Move the right pane's usage summary into the status bar when collapsed.
     let usage = right_pane_collapsed.then(|| usage_summary(tab, model));
@@ -1231,9 +1239,10 @@ pub(crate) fn center_pane<'a>(
             .unwrap_or_else(|| Space::new().boxed()),
         status_line(
             status,
-            streaming,
-            retrying,
+            phase,
+            stopping,
             &running_tabs,
+            &retrying_tabs,
             viewing_number,
             font_scale,
             lang,
@@ -1500,8 +1509,9 @@ fn usage_summary(tab: &SessionTab, model: Option<&ModelConfig>) -> String {
 fn status_line(
     status_text: Cow<'static, str>,
     phase: DialogPhase,
-    retrying: bool,
+    stopping: bool,
     running_tabs: &[usize],
+    retrying_tabs: &[usize],
     viewing_number: usize,
     font_scale: f32,
     lang: Lang,
@@ -1510,17 +1520,21 @@ fn status_line(
     let mut row: iced::widget::Row<Element<'static, CenterPaneEvent>> =
         row![].align_y(Alignment::Center).spacing(8);
 
-    // Viewing tab status; stop button while streaming.
+    // Viewing tab status (already localized); stop button while streaming.
     row = row.push(
-        text(lang.tr(status_text.as_ref()).to_string())
+        text(status_text)
             .size(12.0 * font_scale)
             .color(color_muted())
             .boxed(),
     );
-    // Streaming actions: stop while busy, retry while a countdown is pending.
+    // Streaming actions: stop while busy, retry during a countdown unless stopping.
     for (show, label, event) in [
         (phase != DialogPhase::Idle, "⏹ Stop", SessionEvent::Stop),
-        (retrying, "🔄 Retry", SessionEvent::RetryNow),
+        (
+            phase == DialogPhase::Retrying && !stopping,
+            "🔄 Retry",
+            SessionEvent::RetryNow,
+        ),
     ] {
         if show {
             row = row.push(
@@ -1535,25 +1549,23 @@ fn status_line(
         }
     }
 
-    // Background running sessions indicator with per-tab stop buttons.
-    if !running_tabs.is_empty() {
-        let nums: String = running_tabs
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let label = if running_tabs.len() == 1 {
-            lang.tr("Session {} running…")
-                .replacen("{}", &running_tabs[0].to_string(), 1)
-        } else {
-            lang.tr("Sessions {} running…").replacen("{}", &nums, 1)
-        };
-        row = row.push(
-            text(label)
-                .size(12.0 * font_scale)
-                .color(color_muted())
-                .boxed(),
-        );
+    // Background running / retrying sessions indicator.
+    for (tabs, single, many) in [
+        (running_tabs, "Session {} running…", "Sessions {} running…"),
+        (
+            retrying_tabs,
+            "Session {} retrying…",
+            "Sessions {} retrying…",
+        ),
+    ] {
+        if let Some(label) = background_tabs_label(tabs, single, many, lang) {
+            row = row.push(
+                text(label)
+                    .size(12.0 * font_scale)
+                    .color(color_muted())
+                    .boxed(),
+            );
+        }
     }
 
     let bar = container(row)
@@ -1574,4 +1586,18 @@ fn status_line(
             .padding([0, 12])
     ]
     .boxed()
+}
+
+/// Label for background tab numbers, e.g. `Session 2 running…`; `None` if empty.
+fn background_tabs_label(tabs: &[usize], single: &str, many: &str, lang: Lang) -> Option<String> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let nums = tabs
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let template = if tabs.len() == 1 { single } else { many };
+    Some(lang.tr(template).replacen("{}", &nums, 1))
 }

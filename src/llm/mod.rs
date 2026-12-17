@@ -58,6 +58,8 @@ pub struct SendConfig {
     pub user_agent: String,
     /// In-progress tool execution stops when this token is cancelled.
     pub cancel_token: CancellationToken,
+    /// Stream generation id stamped on retry ticks to drop stale ones.
+    pub stream_gen: u64,
     /// UI → stream signal to skip the remaining auto-retry countdown.
     pub retry_signal: Arc<RetrySignal>,
     /// Max agent-loop iterations (tool-calling rounds) before giving up.
@@ -150,6 +152,7 @@ pub async fn send_stream(
         mut task_receiver,
         user_agent,
         cancel_token,
+        stream_gen,
         retry_signal,
         max_iterations,
         stream_stall_timeout_secs,
@@ -251,6 +254,7 @@ pub async fn send_stream(
         session_id: &session_id,
         chat_options: &chat_options,
         cancel_token: &cancel_token,
+        stream_gen,
         retry_signal: &retry_signal,
     };
 

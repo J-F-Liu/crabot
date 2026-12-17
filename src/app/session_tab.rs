@@ -123,12 +123,17 @@ impl SessionTab {
 
     /// Whether this tab has an active LLM stream.
     pub(crate) fn running(&self) -> bool {
-        self.session_state.phase != DialogPhase::Idle
+        self.session_state.phase() != DialogPhase::Idle
+    }
+
+    /// Whether this tab is waiting out an auto-retry countdown.
+    pub(crate) fn retrying(&self) -> bool {
+        self.session_state.phase() == DialogPhase::Retrying
     }
 
     /// Whether this tab is blocked on a `task` call awaiting its sub-agent report.
     pub(crate) fn waiting_for_task(&self) -> bool {
-        self.session_state.phase == DialogPhase::ToolExecuting
+        self.session_state.phase() == DialogPhase::ToolExecuting
             && self.session.has_pending_call("task")
     }
 
@@ -140,7 +145,7 @@ impl SessionTab {
 
     /// Whether this tab is still blocked on the given `task` call.
     pub(crate) fn waiting_for_task_call(&self, call_id: &str) -> bool {
-        self.session_state.phase == DialogPhase::ToolExecuting
+        self.session_state.phase() == DialogPhase::ToolExecuting
             && self.session.has_pending_call_id(call_id)
     }
 
