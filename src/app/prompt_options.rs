@@ -54,10 +54,10 @@ pub(crate) struct PromptOptions {
 impl PromptOptions {
     /// This tab's workspace when it still exists, else `fallback`.
     pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
-        if self.workspace.as_os_str().is_empty() || !self.workspace.is_dir() {
-            fallback.to_path_buf()
-        } else {
+        if self.workspace.is_dir() {
             self.workspace.clone()
+        } else {
+            fallback.to_path_buf()
         }
     }
 

@@ -1403,13 +1403,13 @@ fn session_info<'a>(
     .boxed()
 }
 
-/// Parent reference: the open tab's label ("Session 2"), else the raw session id.
+/// Parent reference: the open tab's title ("2-workspace"), else the raw session id.
 fn parent_label(conversation: &ConversationState, parent: &str, lang: Lang) -> String {
     conversation
         .session_tabs
         .iter()
         .find(|t| t.session.id == parent)
-        .map(|t| localize_tab_label(&t.tab_label(), lang))
+        .map(|t| localize_tab_label(&t.tab_title(), lang))
         .unwrap_or_else(|| lang.tr("session {}").replacen("{}", parent, 1))
 }
 

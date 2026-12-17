@@ -96,7 +96,7 @@ pub fn main() -> iced::Result {
     .style(App::style)
     .title(|state: &App, window| {
         if window == state.main_window {
-            state.window_title()
+            crabot::app_title().to_string()
         } else {
             String::new()
         }

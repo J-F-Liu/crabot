@@ -816,17 +816,6 @@ pub(crate) fn tab_model_config(app: &App, tab: &SessionTab) -> Option<ModelConfi
         .or_else(|| app.models.get_config(&tab.pane.selected_model).cloned())
 }
 
-/// The workspace a tab's session actually runs in: the session's stored
-/// workspace, then the tab's own pick, then the live prompt workspace.
-fn tab_workspace(app: &App, tab: &SessionTab) -> PathBuf {
-    let ws = &tab.session.workspace;
-    if !ws.as_os_str().is_empty() && ws.is_dir() {
-        return ws.clone();
-    }
-    // The pane pick falls back to the live prompt workspace when unusable.
-    tab.pane.workspace_or(&app.prompt.workspace.1)
-}
-
 /// Whether the session started with a workspace layout — a successor session
 /// should then receive a freshly rebuilt tree. Cheap: no filesystem access.
 fn session_started_with_tree(tab: &SessionTab) -> bool {
@@ -880,7 +869,7 @@ fn stop_confirmation(app: &App, number: usize) -> Option<StopSubtaskConfirm> {
     Some(StopSubtaskConfirm {
         tab: number,
         parent,
-        parent_label: app.conversation.session_tabs[parent_pos].tab_label(),
+        parent_label: app.conversation.session_tabs[parent_pos].tab_title(),
     })
 }
 
@@ -953,7 +942,7 @@ fn handle_renew(app: &mut App, number: usize, prompt: String) -> Task<Message> {
         (
             model,
             tab.session.dialogs.last().and_then(|d| d.mode),
-            tab_workspace(app, tab),
+            tab.workspace_or(&app.prompt.workspace.1),
             session_started_with_tree(tab),
             tab.pane.selected_model.clone(),
             tab.pane.selected_preamble.clone(),
@@ -1001,7 +990,7 @@ fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> Ta
     };
     app.conversation.task_queue.push_back(QueuedTask {
         parent: number,
-        parent_label: app.conversation.session_tabs[pos].tab_label(),
+        parent_label: app.conversation.session_tabs[pos].tab_title(),
         request,
     });
     process_task_queue(app)
@@ -1068,7 +1057,7 @@ fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<
             parent.pane.selected_model.clone(),
             parent.pane.selected_preamble.clone(),
             tab_model_config(app, parent),
-            tab_workspace(app, parent),
+            parent.workspace_or(&app.prompt.workspace.1),
             session_started_with_tree(parent),
         )
     };

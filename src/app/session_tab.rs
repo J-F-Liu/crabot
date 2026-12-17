@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::app::prompt_options::PromptOptions;
@@ -24,6 +25,9 @@ pub(crate) enum AttachmentPreview {
     Ready(PreviewContent),
     Failed(String),
 }
+
+/// Max characters of the workspace folder name in a tab title.
+const WORKSPACE_TITLE_CHARS: usize = 20;
 
 /// Final state after the session stream finishes — None while running or fresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,17 +167,43 @@ impl SessionTab {
         }
     }
 
-    /// "Session 1-2-3" for task subtasks, "Session N" for user-created tabs.
-    pub(crate) fn tab_label(&self) -> String {
+    /// Stored session workspace when it exists, else the tab's own pick.
+    fn existing_workspace(&self) -> Option<&Path> {
+        let stored = &self.session.workspace;
+        if stored.is_dir() {
+            Some(stored)
+        } else {
+            self.pane.workspace.is_dir().then_some(&self.pane.workspace)
+        }
+    }
+
+    /// The tab's existing workspace, else `fallback`.
+    pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
+        self.existing_workspace().unwrap_or(fallback).to_path_buf()
+    }
+
+    /// Tab-bar title `N-workspace` (folder name ≤ 20 chars), else `Session N`.
+    pub(crate) fn tab_title(&self) -> String {
+        let number = self.number_label();
+        let Some(name) = self
+            .existing_workspace()
+            .and_then(crabot::workspace::folder_name)
+        else {
+            return format!("Session {number}");
+        };
+        let name: String = name.chars().take(WORKSPACE_TITLE_CHARS).collect();
+        format!("{number}-{name}")
+    }
+
+    /// "1-2-3" for task subtasks, "N" for user-created tabs.
+    fn number_label(&self) -> String {
         match &self.task_path {
-            Some(path) => format!(
-                "Session {}",
-                path.iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join("-")
-            ),
-            None => format!("Session {}", self.number),
+            Some(path) => path
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join("-"),
+            None => self.number.to_string(),
         }
     }
 

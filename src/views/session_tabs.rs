@@ -131,7 +131,7 @@ fn tab_button<'a>(tab: &'a SessionTab, active: bool, lang: Lang) -> Element<'a, 
         );
     }
 
-    let label = text(localize_tab_label(&tab.tab_label(), lang))
+    let label = text(localize_tab_label(&tab.tab_title(), lang))
         .size(12.0)
         .font(Font {
             weight: if active {
