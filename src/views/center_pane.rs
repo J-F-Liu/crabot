@@ -19,7 +19,7 @@ use iced::{
     widget::scrollable::{AbsoluteOffset, Direction, RelativeOffset, Scrollbar},
     widget::{
         self, Space, button, column, container, hover, image, markdown, mouse_area, rich_text, row,
-        scrollable, stack, text,
+        stack, text,
     },
 };
 
@@ -28,6 +28,7 @@ use crate::app::{AttachmentPreview, ConversationState, PreviewContent, SessionTa
 use crate::llm::DialogPhase;
 use crate::views::search_bar::SearchState;
 use crate::widgets::popup_menu::PopupMenu;
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::selection_scope::selection_scope;
 use crate::{AskRequest, CenterPaneEvent, ConversationEvent};
 use crabot::i18n::Lang;

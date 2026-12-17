@@ -4,12 +4,13 @@ use std::sync::LazyLock;
 
 use iced::{
     Alignment, Element, Length, Widget as _, padding,
-    widget::{Space, button, column, image, row, scrollable, text, toggler},
+    widget::{Space, button, column, image, row, text, toggler},
 };
 
 use super::{BOLD, SettingsEvent, SettingsState};
 use crate::views::styles;
 use crate::views::theme::{color_accent, color_muted, color_success, color_text_strong};
+use crate::widgets::scoped_scrollable::scrollable;
 
 /// Image handle for the embedded logo, loaded once from the compiled-in assets.
 fn logo_handle() -> image::Handle {

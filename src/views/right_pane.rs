@@ -3,9 +3,7 @@ use std::collections::VecDeque;
 
 use iced::{
     Alignment, Color, Element, Fill, Font, Length, Padding, Widget, alignment, font, padding,
-    widget::{
-        Space, button, column, container, opaque, row, rule, scrollable, stack, text, toggler,
-    },
+    widget::{Space, button, column, container, opaque, row, rule, stack, text, toggler},
 };
 
 use super::PANE_HEADER_HEIGHT;
@@ -21,6 +19,7 @@ use super::theme::{
 use crate::RightPaneEvent;
 use crate::acp::AcpState;
 use crate::app::{QueuedTask, SessionTab};
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::scroll_pin::scroll_pin;
 use crabot::i18n::Lang;
 use crabot::model::{ModelConfig, TokenAmount};

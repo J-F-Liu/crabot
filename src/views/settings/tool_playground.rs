@@ -1,8 +1,6 @@
 use iced::{
     Alignment, Border, Color, Element, Length, Widget,
-    widget::{
-        button, checkbox, column, container, row, scrollable, text, text::Wrapping, text_input,
-    },
+    widget::{button, checkbox, column, container, row, text, text::Wrapping, text_input},
 };
 
 use crate::tools::{Tool, ToolRegistry};
@@ -13,6 +11,7 @@ use crate::views::theme::{
 use crate::views::tool_message::selectable;
 use crate::views::{primary_button, secondary_button, secondary_dropdown_style};
 use crate::widgets::dropdown::DropDown;
+use crate::widgets::scoped_scrollable::scrollable;
 use crabot::i18n::Lang;
 
 use super::{SettingsEvent, SettingsState, form_card_style};

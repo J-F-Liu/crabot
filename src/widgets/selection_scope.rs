@@ -1,4 +1,5 @@
-//! Restricts iced's global text selection to the region where the drag began.
+//! Restricts iced's global text selection to the region where the drag began
+//! and isolates scroll translations from sibling widgets.
 
 use std::any::Any;
 
@@ -13,12 +14,14 @@ use iced::mouse;
 use iced::widget::Id;
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, Widget as _};
 
-/// Restricts text selection to the region containing `origin`.
+/// Restricts text selection to the region containing `origin` (if any).
 struct SelectionScope<'a, Message> {
     content: Element<'a, Message>,
     origin: Option<Point>,
 }
 
+/// Isolates scroll translations added inside `content` from later siblings and,
+/// when `origin` is set, restricts text selection to its region.
 pub(crate) fn selection_scope<'a, Message: 'a>(
     content: impl Widget<Message, Theme, Renderer> + 'a,
     origin: Option<Point>,
@@ -87,22 +90,26 @@ impl<Message> Widget<Message, Theme, Renderer> for SelectionScope<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        match self.origin {
-            Some(origin) if !layout.bounds().contains(origin) => {
-                let mut scoped = DeselectText { inner: operation };
+        // iced reports a scrollable's translation before traversing and
+        // `Select::traverse` restores that shifted value afterwards, leaking the
+        // offset to later siblings; bracketing the traversal keeps it scoped.
+        let deselect = self
+            .origin
+            .is_some_and(|origin| !layout.bounds().contains(origin));
+        operation.traverse(&mut |operation| {
+            if deselect {
                 self.content.operate(
                     &mut tree.children[0],
                     layout,
                     viewport,
                     renderer,
-                    &mut scoped,
+                    &mut DeselectText { inner: operation },
                 );
-            }
-            _ => {
+            } else {
                 self.content
                     .operate(&mut tree.children[0], layout, viewport, renderer, operation);
             }
-        }
+        });
     }
 
     fn update(

@@ -909,14 +909,6 @@ impl Session {
         self.dialogs.push(Dialog::new(title, Vec::new(), mode));
     }
 
-    /// Open a user-prompt-like dialog for an `ask` call; returns its index.
-    pub fn open_ask_dialog(&mut self, name: &str, args: &serde_json::Value) -> Option<usize> {
-        let title = ask_dialog_title(name, args)?;
-        let mode = self.dialogs.last().and_then(|d| d.mode);
-        self.add_dialog(title, mode);
-        Some(self.dialogs.len() - 1)
-    }
-
     /// Push a turn.  A `User` turn starts a new dialog; all other roles
     /// append to the last dialog (creating one if none exists yet).
     pub fn push_turn(&mut self, turn: Turn) {

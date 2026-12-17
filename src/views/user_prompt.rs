@@ -1,8 +1,6 @@
 use iced::{
     Alignment, Element, Fill, Length, Padding, Widget, padding,
-    widget::{
-        button, checkbox, column, container, rich_text, row, scrollable, span, text, text::Wrapping,
-    },
+    widget::{button, checkbox, column, container, rich_text, row, span, text, text::Wrapping},
 };
 
 use crate::views::theme::{color_accent, color_muted};
@@ -15,6 +13,7 @@ use super::system_prompt::expandable_header;
 use crate::WORKSPACE_TREE;
 use crate::app::FileTreePane;
 use crate::widgets::popup_menu::PopupMenu;
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::textarea::TextArea;
 use crate::{FocusedTarget, PromptEvent};
 use crabot::i18n::Lang;

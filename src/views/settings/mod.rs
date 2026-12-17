@@ -4,6 +4,7 @@ use super::theme::{
     color_dialog_bg, color_muted, color_on_accent, color_recessed, color_surface,
     color_text_strong,
 };
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::textarea::TextArea;
 use crabot::model::{ModelConfig, ModelList, Provider, TaskModels};
 use crabot::model_database::ModelDatabase;
@@ -14,7 +15,7 @@ use crabot::tools::mcp::{McpList, McpServer, McpTransport};
 use iced::padding;
 use iced::{
     Alignment, Border, Color, Element, Length, Widget as _,
-    widget::{button, column, container, mouse_area, row, rule, scrollable, svg, text, text_input},
+    widget::{button, column, container, mouse_area, row, rule, svg, text, text_input},
 };
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashMap};

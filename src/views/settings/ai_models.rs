@@ -10,6 +10,7 @@ use crate::views::theme::{
     color_accent, color_border, color_card, color_danger_text, color_muted, color_selection,
     color_surface, color_text_strong,
 };
+use crate::widgets::scoped_scrollable::scrollable;
 use crabot::i18n::Lang;
 use crabot::model::{Cost, Model, currency_symbol};
 use crabot::model_database::ModelDatabase;
@@ -17,8 +18,9 @@ use genai::adapter::AdapterKind;
 use iced::{
     Alignment, Border, Element, Length, Widget as _, mouse,
     widget::{
-        PickList, Row, button, checkbox, column, container, mouse_area, row, scrollable, text,
-        text_input,
+        PickList, Row, button, checkbox, column, container, mouse_area, row,
+        scrollable::{Direction, Scrollbar},
+        text, text_input,
     },
 };
 
@@ -762,9 +764,7 @@ pub(super) fn label_tab_view<'a>(state: &'a SettingsState) -> Element<'a, Settin
     }
 
     let labels_section = scrollable(row(chips).spacing(8).align_y(Alignment::Center))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default(),
-        ))
+        .direction(Direction::Horizontal(Scrollbar::default()))
         .width(Length::Fill);
 
     let hint = text(lang.tr("Drag labels to reorder · Click + to add a new label"))

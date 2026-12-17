@@ -1,6 +1,6 @@
 use iced::{
     Element, Fill, Length, Widget as _,
-    widget::{column, container, scrollable},
+    widget::{column, container},
 };
 
 use super::model_config::model_config_view;
@@ -18,6 +18,7 @@ use super::user_prompt::user_prompt_view;
 use crate::FilepathEntry;
 use crate::app::{ConversationState, PromptWorkspaceState, ToolState};
 use crate::views::session_list::SessionEntry;
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::textarea::TextArea;
 use crate::{LeftPaneEvent, PromptEvent, ToolEvent};
 use crabot::user::WorkMode;

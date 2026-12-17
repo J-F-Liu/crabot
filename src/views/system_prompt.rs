@@ -1,8 +1,8 @@
 use iced::{
     Alignment, Element, Fill, Length, Widget,
     widget::{
-        Space, button, checkbox, column, container, mouse_area, row, scrollable, text,
-        text::Wrapping, text_input,
+        Space, button, checkbox, column, container, mouse_area, row, text, text::Wrapping,
+        text_input,
     },
 };
 
@@ -12,6 +12,7 @@ use crabot::i18n::Lang;
 
 use super::styles::{menu_container_style, styled_pick_list};
 use crate::widgets::popup_menu::PopupMenu;
+use crate::widgets::scoped_scrollable::scrollable;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

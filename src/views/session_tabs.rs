@@ -3,7 +3,7 @@ use iced::widget::operation::{Animation, scrollable as scrollable_op};
 use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Widget as _, font, mouse,
-    widget::{Space, button, container, mouse_area, row, scrollable, svg, text},
+    widget::{Space, button, container, mouse_area, row, svg, text},
 };
 
 use super::PANE_HEADER_HEIGHT;
@@ -14,6 +14,7 @@ use super::icons::{
 use super::styles::{bordered_bar_style, session_tab_style, tab_close_button_style};
 use super::theme;
 use crate::app::{ConversationState, SessionEndStatus, SessionTab, conversation::TabBarDirection};
+use crate::widgets::scoped_scrollable::scrollable;
 use crate::{CenterPaneEvent, ConversationEvent};
 use crabot::i18n::Lang;
 

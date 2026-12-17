@@ -383,13 +383,7 @@ pub(crate) fn update(
         }
         SessionEvent::ToolCalls(tcs) => {
             *modified_files_error = None;
-            // An `ask` call starts its own dialog, like a user prompt.
-            if let Some(index) = tcs
-                .iter()
-                .find_map(|tc| session.open_ask_dialog(&tc.name, &tc.args))
-            {
-                expanded_dialogs.insert(index);
-            }
+            // Live `ask` turns stay in this dialog; reload splits them (`rebuild_dialogs`).
             session.push_turn(Turn::from_tool_results(vec![]));
             session.push_turn(Turn::from_tool_calls(tcs));
             return if viewing {

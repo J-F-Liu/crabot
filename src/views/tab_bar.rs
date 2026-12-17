@@ -4,13 +4,14 @@ use iced::{
     Alignment, Background, Border, Element, Length, Theme, Widget,
     border::Radius,
     widget::scrollable::{Direction, Scrollbar},
-    widget::{button, row, scrollable, text},
+    widget::{button, row, text},
 };
 
 use super::theme::{
     color_accent, color_accent_hover, color_border, color_on_accent, color_surface,
     color_text_strong,
 };
+use crate::widgets::scoped_scrollable::scrollable;
 
 const TAB_RADIUS: Radius = Radius {
     top_left: 6.0,

@@ -411,19 +411,6 @@ fn rebuild_dialogs_groups_prompts_ask_and_attachments() {
     session.rebuild_dialogs();
     assert_eq!(session.dialogs.len(), 2);
     assert_eq!(session.dialogs[1].turns.len(), 3);
-
-    // Live: ask opens and inherits the mode; other tools do not.
-    assert_eq!(
-        session.open_ask_dialog("read", &serde_json::json!({})),
-        None
-    );
-    let index = session.open_ask_dialog(
-        "ask",
-        &serde_json::json!({ "question": "Continue?", "options": [] }),
-    );
-    assert_eq!(index, Some(2));
-    assert_eq!(session.dialogs[2].title, "Continue?");
-    assert_eq!(session.dialogs[2].mode, Some(WorkMode::from("code")));
 }
 
 #[test]
