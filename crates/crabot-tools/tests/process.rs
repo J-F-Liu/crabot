@@ -427,6 +427,56 @@ fn wait_window_times_out_for_windowless_process() {
 
 // ── host command resolution ───────────────────────────────────────
 
+/// Windows: VFS absolute args (`/tmp/...`, `/d/...`, `--out=/tmp/...`) are
+/// rewritten to native host paths like the `bash` bridge, while slash options
+/// (`/f`) pass through untouched.
+#[cfg(windows)]
+#[test]
+fn start_converts_vfs_path_args_for_host() {
+    let tmp = TempDir::new("proc_args").unwrap();
+    let bin = tmp.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("crabot-args.cmd"),
+        "@echo off\r\necho A1=%~1\r\necho A2=%~2\r\necho A3=%~3\r\necho A4=%~4\r\necho A5=%~5\r\n",
+    )
+    .unwrap();
+
+    let vfs = crabot_tools::convert_path_to_unix_style(&bin);
+    let id = start_with(
+        &tmp,
+        json!({
+            "action": "start",
+            "command":
+                "crabot-args /tmp/crabot_arg.txt /d/crabot_drive.txt --out=/tmp/crabot_out.txt /tmp//crabot_nested/dir_arg.txt /f",
+            "env": {"PATH": vfs},
+        }),
+    );
+
+    let waited = wait_exit(&tmp, id);
+    assert!(waited.contains("exited with code 0"), "wait: {waited}");
+    let out = logs(&tmp, id);
+    let temp = crabot_tools::tmp_host_dir();
+    assert!(
+        out.contains(&format!("A1={}", temp.join("crabot_arg.txt").display())),
+        "logs: {out}"
+    );
+    assert!(out.contains("A2=D:\\crabot_drive.txt"), "logs: {out}");
+    assert!(
+        out.contains(&format!(
+            "A3=--out={}",
+            temp.join("crabot_out.txt").display()
+        )),
+        "logs: {out}"
+    );
+    let nested = temp.join("crabot_nested").join("dir_arg.txt");
+    assert!(
+        out.contains(&format!("A4={}", nested.display())),
+        "logs: {out}"
+    );
+    assert!(out.contains("A5=/f"), "logs: {out}");
+}
+
 /// A command behind a shell shim starts like a shell would run it: Windows
 /// `.cmd`/`.bat` launchers (`npx` → `npx.cmd`, invisible to `CreateProcess`)
 /// and extension-less executables on Unix.

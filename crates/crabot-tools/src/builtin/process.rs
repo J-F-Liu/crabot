@@ -742,7 +742,9 @@ fn start_command(
     env: HashMap<String, String>,
     tab: Option<usize>,
 ) -> Result<Arc<ProcessEntry>, String> {
-    let (exe, exe_args) = parts
+    // VFS absolute args (`/tmp/...`, `/d/...`, `--opt=/tmp/...`) become native paths.
+    let converted = crate::convert_args_for_host(&parts);
+    let (exe, exe_args) = converted
         .split_first()
         .expect("command was validated non-empty");
     let encoding = argv_encoding(exe, exe_args);

@@ -180,6 +180,28 @@ fn bashkit_python_vfs_open() {
     assert!(result.contains("Crabot"), "unexpected: {result}");
 }
 
+/// Windows: a `/tmp/...` argument passed to host Python is rewritten to the
+/// shared temp dir, so scripts taking a path argument work unchanged.
+#[cfg(windows)]
+#[test]
+fn bashkit_python_arg_tmp_converts_to_host_tmp() {
+    if !host_command_exists("python") {
+        return;
+    }
+    let tmp = TempDir::new("python_arg_tmp").unwrap();
+    let result = run_bash(
+        "python -c 'import sys; print(sys.argv[1])' /tmp/crabot_arg_probe.txt",
+        &tmp.path,
+        None,
+    )
+    .unwrap();
+    let expected = tmp_host_dir().join("crabot_arg_probe.txt");
+    assert!(
+        result.contains(&expected.to_string_lossy().into_owned()),
+        "unexpected: {result}"
+    );
+}
+
 /// Python output must arrive in live chunks in both modes: pipe drains for
 /// the host interpreter, the interpreter callback for the embedded sandbox.
 #[test]

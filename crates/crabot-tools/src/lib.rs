@@ -116,8 +116,9 @@ pub use paths::{
     workspace_key,
 };
 pub(crate) use paths::{
-    arg_str, arg_u64, candidate_path, canonical_workspace, convert_path_list_to_native,
-    make_workspace_relative, required_path, required_str, resolve_optional_path,
+    arg_str, arg_u64, candidate_path, canonical_workspace, convert_args_for_host,
+    convert_path_list_to_native, make_workspace_relative, required_path, required_str,
+    resolve_optional_path,
 };
 
 // ── glob ────────────────────────────────────────────────────────────
@@ -163,9 +164,7 @@ pub use capture::{ChunkForwarder, OutStream};
 // ── interpreter-only helpers ────────────────────────────────────────
 // `bash_kit` addresses shared helpers as `crate::<item>`.
 #[cfg(all(windows, feature = "bashkit"))]
-pub(crate) use paths::{
-    convert_path_to_windows_style, drive_style_to_windows, is_drive_path, map_path_list,
-};
+pub(crate) use paths::{is_drive_path, vfs_to_host_path};
 #[cfg(feature = "bashkit")]
 pub(crate) use {
     capture::{timeout_message, try_lock_for},

@@ -29,8 +29,8 @@
 //! [`detach_request`] refuses those scripts with a `process` tool hint.
 //!
 //! Windows path translation is bidirectional, MSYS2-style:
-//! [`convert_args_for_host`] rewrites VFS paths in bridged-command args to
-//! native form before spawning, and [`rewrite_host_paths`] rewrites
+//! [`crate::convert_args_for_host`] rewrites VFS paths in bridged-command args
+//! to native form before spawning, and [`rewrite_host_paths`] rewrites
 //! host-style paths in builtin args to VFS form (`E:/...` → `/e/...`).
 //! `$PATH` is seeded MSYS-style too (`/c/...`, `:`) and translated back on spawn.
 
@@ -1385,7 +1385,6 @@ fn apply_child_env(
     env: &HashMap<String, String>,
     path: Option<&str>,
     home: Option<&RealMount>,
-    mounts: &[RealMount],
 ) {
     cmd.env_clear();
     for (key, value) in env {
@@ -1404,7 +1403,7 @@ fn apply_child_env(
         }
     }
     if let Some(path) = path {
-        cmd.env("PATH", path_list_for_host(path, mounts));
+        cmd.env("PATH", super::convert_path_list_to_native(path));
     }
     // No host home: keep the inherited HOME as a fallback.
     if home.is_none()
@@ -1419,22 +1418,17 @@ impl HostCommand {
     fn prepare(&self, ctx: &CommandContext<'_>) -> Result<tokio::process::Command, String> {
         let cwd = resolve_cwd(ctx.cwd, &self.mounts)?;
         let path = ctx.env.get("PATH").map(String::as_str);
-        let paths = path_lists_for_host(path, &self.mounts);
+        let paths = path_lists_for_host(path);
         let mut cmd =
             tokio::process::Command::new(super::resolve_command(&self.program, &paths, &cwd));
-        cmd.args(convert_args_for_host(ctx.args, &self.mounts))
+        let args = super::convert_args_for_host(ctx.args);
+        cmd.args(args.iter())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        apply_child_env(
-            cmd.as_std_mut(),
-            ctx.env,
-            path,
-            self.home.as_ref(),
-            &self.mounts,
-        );
+        apply_child_env(cmd.as_std_mut(), ctx.env, path, self.home.as_ref());
         super::detach_child(cmd.as_std_mut());
         Ok(cmd)
     }
@@ -1800,7 +1794,7 @@ impl CommandLookup {
         // spawn there ([`HostCommand`]) — and a stand-in cwd would only
         // resolve relative `$PATH` entries against the wrong directory.
         let cwd = resolve_cwd(ctx.cwd, &self.mounts).ok()?;
-        let paths = path_lists_for_host(path, &self.mounts);
+        let paths = path_lists_for_host(path);
         let resolved = super::resolve_command(name, &paths, &cwd);
         let host = resolved.to_string_lossy();
         // `resolve_command` echoes a name it could not resolve: a bare name
@@ -2112,83 +2106,13 @@ fn resolve_vfs(vfs: &Path, mount_specs: &[RealMount]) -> Option<PathBuf> {
     mount_table::host_path_of(vfs, mount_specs, false)
 }
 
-/// Translate the interpreter's MSYS-style `PATH` back to the native form a host
-/// child needs — MSYS2 does the same for its own native children.
-#[cfg(windows)]
-fn path_list_for_host(value: &str, mounts: &[RealMount]) -> String {
-    super::map_path_list(value, ";", |entry| convert_posix_arg(entry, mounts))
-}
-
-/// Native form on Unix: the interpreter's `PATH` already is the host's own.
-#[cfg(not(windows))]
-fn path_list_for_host(value: &str, _mounts: &[RealMount]) -> String {
-    value.to_string()
-}
-
 /// `PATH` lists a command is resolved through: the script's own, then the
 /// host's — the system environment.
-fn path_lists_for_host(path: Option<&str>, mounts: &[RealMount]) -> Vec<String> {
-    path.map(|path| path_list_for_host(path, mounts))
+fn path_lists_for_host(path: Option<&str>) -> Vec<String> {
+    path.map(super::convert_path_list_to_native)
         .into_iter()
         .chain(super::host_path_lists(None))
         .collect()
-}
-
-/// Rewrite VFS absolute paths in host-command args to native paths,
-/// MSYS2-style; identity on Unix, where VFS paths are the real paths.
-#[cfg(windows)]
-fn convert_args_for_host(args: &[String], mounts: &[RealMount]) -> Vec<String> {
-    args.iter()
-        .map(|arg| convert_arg_for_host(arg, mounts))
-        .collect()
-}
-
-/// Identity on Unix: VFS paths are already the real host paths, so the args
-/// pass through without copying.
-#[cfg(not(windows))]
-fn convert_args_for_host<'a>(args: &'a [String], _mounts: &[RealMount]) -> &'a [String] {
-    args
-}
-
-/// Convert one argument: standalone POSIX absolute paths and the value part
-/// of `--opt=<path>` forms; everything else passes through untouched.
-#[cfg(windows)]
-fn convert_arg_for_host(arg: &str, mounts: &[RealMount]) -> String {
-    // Quoted globs stay VFS-shaped: the pattern matches VFS names, not host paths.
-    if arg.contains(['*', '?']) {
-        return arg.to_string();
-    }
-    match arg.split_once('=') {
-        Some((flag, value)) if flag.starts_with("--") => {
-            format!("{flag}={}", convert_posix_arg(value, mounts))
-        }
-        _ => convert_posix_arg(arg, mounts),
-    }
-}
-
-/// Convert a POSIX absolute path to its host form; other strings unchanged.
-#[cfg(windows)]
-fn convert_posix_arg(value: &str, mounts: &[RealMount]) -> String {
-    // Drive-letter paths (`/d/...`) convert directly, MSYS2-style: a native
-    // tool never accepts `/d/...`. UNC and other absolutes follow below.
-    if let Some(win) = value
-        .strip_prefix('/')
-        .and_then(super::drive_style_to_windows)
-    {
-        return win;
-    }
-    if value.starts_with('/') {
-        if let Some(host) = resolve_vfs(Path::new(value), mounts) {
-            return host.to_string_lossy().into_owned();
-        }
-        if value.starts_with("//") {
-            // MSYS2 keeps both slashes: `//d/x` is UNC `\\d\x` (server `d`,
-            // share `x`), NOT the drive form `/d/x` — verified against the
-            // MSYS2 runtime itself (`cygpath -w //d/x` → `\\d\x`).
-            return value.replace('/', "\\");
-        }
-    }
-    value.to_string()
 }
 
 /// Rewrite host-style paths in builtin args to VFS form. A string is replaced
@@ -2877,6 +2801,7 @@ fn workspace_error(workspace: &Path, step: &str, error: impl std::fmt::Display) 
 }
 
 /// VFS mount table shared by the VFS, `HostCommand`, and the path policy.
+/// `paths::vfs_special_to_host` mirrors the `/tmp` and drive/UNC roots here.
 fn mounts(workspace: &Path, home: Option<&RealMount>) -> Vec<RealMount> {
     let mut list = vec![
         RealMount::rw(workspace, super::convert_path_to_unix_style(workspace)),
@@ -3015,7 +2940,7 @@ fn home_host_path() -> Option<PathBuf> {
     {
         // Git Bash exports HOME as an MSYS path like `/c/Users/...`.
         #[cfg(windows)]
-        if let Some(win) = super::convert_path_to_windows_style(&home)
+        if let Some(win) = super::vfs_to_host_path(&home)
             && win.is_dir()
         {
             return Some(win);

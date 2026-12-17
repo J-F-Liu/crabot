@@ -21,7 +21,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Do not background work (`&`, `nohup`, `setsid`); use `process` for anything that must outlive the call. A timeout, cancellation, or repeated-stderr abort kills the whole process tree. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one."
+        "Run Bash commands in the workspace for builds, tests, Git, package managers, and CLI tools. Default timeout is 120 seconds; `timeout` is in milliseconds. Do not background work (`&`, `nohup`, `setsid`); use `process` for anything that must outlive the call. A timeout, cancellation, or repeated-stderr abort kills the whole process tree. Use `read`, `write`, `search`, and `find` for file operations. Be aware `grep -r` uses GNU semantics and does not respect `.gitignore` or skip hidden/build directories, use `search` or `rg` instead. `compgen -b` lists built-ins; `help <cmd>` describes one. `/tmp` is the shared system temp dir in shell words, redirects, and file tools; inside code run by native programs (e.g. Python), use `tempfile.gettempdir()` or `$TEMP` instead of a literal `/tmp`."
     }
 
     fn schema(&self) -> Value {

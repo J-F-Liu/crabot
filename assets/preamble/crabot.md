@@ -7,6 +7,8 @@ If a popular external library exists to solve a problem, use it and properly ins
 
 You are not alone in the codebase — the user or other agents may be working simultaneously.
 
+Temp files: `/tmp` in shell commands, redirects, and the file tools is the shared system temp dir; inside code run by native programs (e.g. Python), use `tempfile.gettempdir()` or `$TEMP` instead of a literal `/tmp`.
+
 # Coding Rules
 - Write clean code with meaningful variable names. Favor code that is short, readable, and performant.
 - Don't stop when the code is merely workable. Always look for ways to improve its quality.

@@ -186,12 +186,7 @@ pub fn convert_path_list_to_posix(value: &str) -> &str {
 /// Windows Git-Bash form (`/c/a:/c/b`) becomes `C:\a;C:\b`.
 #[cfg(windows)]
 pub fn convert_path_list_to_native(value: &str) -> String {
-    map_path_list(value, ";", |entry| {
-        match convert_path_to_windows_style(entry) {
-            Some(native) => native.to_string_lossy().into_owned(),
-            None => entry.to_string(),
-        }
-    })
+    map_path_list(value, ";", convert_posix_arg)
 }
 
 /// Identity on Unix: the host `PATH` already is the native list in use.
@@ -202,7 +197,7 @@ pub fn convert_path_list_to_native(value: &str) -> String {
 
 /// Rewrite every entry of a `PATH` value with `convert` and join them by `sep`.
 #[cfg(windows)]
-pub(crate) fn map_path_list(value: &str, sep: &str, convert: impl Fn(&str) -> String) -> String {
+fn map_path_list(value: &str, sep: &str, convert: impl Fn(&str) -> String) -> String {
     split_env_path_list(value)
         .into_iter()
         .map(convert)
@@ -277,34 +272,54 @@ pub(crate) fn candidate_path(path: &str, workspace: &std::path::Path) -> std::pa
     workspace.join(p)
 }
 
-/// On Windows, rewrite a Unix-style absolute path to native form with forward
-/// slashes: `/d/x` → `D:/x`, `/tmp/x` → the shared tmp dir ([`tmp_host_dir`]).
+/// Convert a Unix-style absolute path to native form with forward slashes
+/// (`/d/x` → `D:/x`, `/tmp/x` → [`tmp_host_dir`]); `None` if not `/...`.
 #[cfg(windows)]
 pub(crate) fn unix_style_to_windows_path(path: &str) -> Option<String> {
-    // `/tmpfoo` stays root-relative, like the `bash` tool's mount.
-    if let Some(rest) = path.strip_prefix("/tmp")
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
-        let dir = tmp_host_dir().join(rest.trim_start_matches('/'));
-        return Some(dir.to_string_lossy().replace('\\', "/"));
-    }
-    convert_path_to_windows_style(path).map(|p| p.to_string_lossy().replace('\\', "/"))
+    vfs_to_host_path(path).map(|p| p.to_string_lossy().replace('\\', "/"))
 }
 
-/// On Windows, convert a Unix‑style path like `/c/Users/...` into a native
-/// `C:\Users\...` `PathBuf`. Returns `None` when `path` is not Unix‑style
-/// absolute (i.e. does not start with `/`).
+/// Convert a Unix-style absolute path to a native Windows path (`/tmp/...`,
+/// `/d/...`, UNC `//server/share`, or root-relative); `None` if not `/...`.
 #[cfg(windows)]
-pub(crate) fn convert_path_to_windows_style(path: &str) -> Option<std::path::PathBuf> {
-    let stripped = path.strip_prefix('/')?;
-    let native = drive_style_to_windows(stripped).unwrap_or_else(|| path.replace('/', "\\"));
-    Some(std::path::PathBuf::from(native))
+pub(crate) fn vfs_to_host_path(path: &str) -> Option<PathBuf> {
+    path.starts_with('/').then(|| {
+        vfs_special_to_host(path).unwrap_or_else(|| PathBuf::from(path.replace('/', "\\")))
+    })
+}
+
+/// Convert VFS absolute prefixes with dedicated mounts (`/tmp`, `/d/...`,
+/// UNC `//server/share`) to native Windows paths.
+#[cfg(windows)]
+fn vfs_special_to_host(path: &str) -> Option<PathBuf> {
+    // `/tmpfoo` stays root-relative, like the `bash` tool's mount.
+    if let Some(rest) = path.strip_prefix("/tmp")
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+    {
+        let mut host = tmp_host_dir();
+        for segment in rest
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            host.push(segment);
+        }
+        return Some(host);
+    }
+    if let Some(win) = path.strip_prefix('/').and_then(drive_style_to_windows) {
+        return Some(PathBuf::from(win));
+    }
+    // MSYS2 parity: `//d/x` is UNC `\\d\x`, not the drive form `/d/x`.
+    if path.starts_with("//") {
+        return Some(PathBuf::from(path.replace('/', "\\")));
+    }
+    None
 }
 
 /// Convert the drive-letter form `d/rest` (of a stripped `/d/rest` path) to
 /// `D:\rest`; `None` when `d` is not a single ASCII letter.
 #[cfg(windows)]
-pub(crate) fn drive_style_to_windows(stripped: &str) -> Option<String> {
+fn drive_style_to_windows(stripped: &str) -> Option<String> {
     let (drive, rest) = stripped.split_once('/')?;
     (drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()).then(|| {
         format!(
@@ -313,6 +328,43 @@ pub(crate) fn drive_style_to_windows(stripped: &str) -> Option<String> {
             rest.replace('/', "\\")
         )
     })
+}
+
+/// Rewrite VFS paths in host-command args to native Windows paths
+/// (`/tmp/...`, `/d/...`, `--opt=<path>`); globs pass through. Identity on Unix.
+pub(crate) fn convert_args_for_host(args: &[String]) -> std::borrow::Cow<'_, [String]> {
+    #[cfg(windows)]
+    {
+        std::borrow::Cow::Owned(args.iter().map(|arg| convert_arg_for_host(arg)).collect())
+    }
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(args)
+    }
+}
+
+/// Convert one argument's standalone path or `--opt=<path>` value.
+#[cfg(windows)]
+fn convert_arg_for_host(arg: &str) -> String {
+    // Globs match VFS names, not host paths.
+    if arg.contains(['*', '?']) {
+        return arg.to_string();
+    }
+    match arg.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => {
+            format!("{flag}={}", convert_posix_arg(value))
+        }
+        _ => convert_posix_arg(arg),
+    }
+}
+
+/// Convert a POSIX path token to native Windows form, leaving other strings
+/// unchanged. Bare `/x` stays untouched so Windows slash options remain usable.
+#[cfg(windows)]
+fn convert_posix_arg(value: &str) -> String {
+    vfs_special_to_host(value)
+        .map(|host| host.to_string_lossy().into_owned())
+        .unwrap_or_else(|| value.to_string())
 }
 
 pub fn resolve_path(
