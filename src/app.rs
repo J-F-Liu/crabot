@@ -608,8 +608,8 @@ pub(crate) enum ConversationEvent {
     NavigateSession(bool),
     DefocusSessionPicker,
     ResendSessionHistory,
-    /// Fork the viewing session into a new tab.
-    ForkSession,
+    /// Clone the viewing session into a new tab.
+    CloneSession,
     /// Compact the viewing session into a new tab.
     CompactSession,
     AskInputChanged(String),

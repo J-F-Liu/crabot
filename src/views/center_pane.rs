@@ -1257,7 +1257,7 @@ pub(crate) fn center_pane<'a>(
 
 // ── session header ──────────────────────────────────────────────────
 
-/// Header bar with a collapsed actions popup (copy/resend/fork/compact/export).
+/// Header bar with a collapsed actions popup (copy/resend/clone/compact/export).
 fn session_header<'a>(
     prompt: &'a str,
     conversation: &'a ConversationState,
@@ -1279,7 +1279,7 @@ fn session_header<'a>(
     )
 }
 
-/// The "…" trigger and its copy/resend/fork/compact/export popup menu.
+/// The "…" trigger and its copy/resend/clone/compact/export popup menu.
 fn header_actions_menu(
     conversation: &ConversationState,
     lang: Lang,
@@ -1301,8 +1301,8 @@ fn header_actions_menu(
         ),
         (
             icons::FORK,
-            lang.tr("Fork session"),
-            has_reply.then_some(ConversationEvent::ForkSession),
+            lang.tr("Clone session"),
+            has_reply.then_some(ConversationEvent::CloneSession),
         ),
         (
             icons::COMPACT,

@@ -133,6 +133,10 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
             app.prompt.skills_menu_expanded = false;
         }
         PromptEvent::SelectWorkMode(mode) => {
+            // Review mode works from diffs, so drop the workspace tree toggle.
+            if mode != app.prompt.workmode && mode.is_review() {
+                app.prompt.files.enabled = false;
+            }
             app.prompt.workmode = mode;
         }
         PromptEvent::ToggleWorkMode(enabled) => {

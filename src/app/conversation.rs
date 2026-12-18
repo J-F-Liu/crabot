@@ -104,9 +104,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             close_header_menu(app);
             return resend_session(app);
         }
-        ConversationEvent::ForkSession => {
+        ConversationEvent::CloneSession => {
             close_header_menu(app);
-            return fork_session(app);
+            return clone_session(app);
         }
         ConversationEvent::CompactSession => {
             close_header_menu(app);
@@ -1146,12 +1146,12 @@ fn resend_session(app: &mut App) -> Task<Message> {
     start_dialog(app, tab_pos, &model, None, None)
 }
 
-/// Fork the viewing session into a new tab; needs a completed reply.
-fn fork_session(app: &mut App) -> Task<Message> {
+/// Clone the viewing session into a new tab; needs a completed reply.
+fn clone_session(app: &mut App) -> Task<Message> {
     if !app.conversation.viewing().session.has_reply() {
         return Task::none();
     }
-    derive_session(app, Session::fork, "forked")
+    derive_session(app, Session::fork, "cloned")
 }
 
 /// Compact the viewing session into a new tab; needs a completed reply and no active stream.

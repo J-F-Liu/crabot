@@ -38,6 +38,11 @@ impl WorkMode {
         lang.tr(self.name.as_str())
     }
 
+    /// Whether this is the built-in `review` work mode.
+    pub fn is_review(&self) -> bool {
+        self.name.eq_ignore_ascii_case("review")
+    }
+
     /// The default mode (the one named `"Code"`, or the first mode).
     pub fn default_mode() -> WorkMode {
         WorkMode::all()

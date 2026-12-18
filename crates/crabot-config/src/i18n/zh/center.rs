@@ -23,7 +23,7 @@ pub static TABLE: &[(&str, &str)] = &[
     // ── session header menu & info (center_pane.rs) ──
     ("Copy title", "复制标题"),
     ("Resend session", "重新发送"),
-    ("Fork session", "克隆会话"),
+    ("Clone session", "克隆会话"),
     ("Compact session", "压缩会话"),
     ("Export as HTML", "导出为 HTML"),
     ("Discard pending prompt", "撤销待发送的提示"),
