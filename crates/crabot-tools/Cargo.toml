@@ -117,10 +117,11 @@ windows-sys = { workspace = true, features = [
 # `send_input` raises windows (`_NET_ACTIVE_WINDOW`).
 x11rb.workspace = true
 
-# App-level window activation for `send_input` on macOS.
+# Window activation and pointer location for `send_input` on macOS.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "libc",
     "NSRunningApplication",
+    "NSEvent",
 ] }

@@ -160,7 +160,7 @@ fn make_nullable(value: &mut Value) {
     if let Some(type_val) = obj.get_mut("type") {
         match type_val {
             Value::String(s)
-                if ["string", "number", "integer", "boolean"].contains(&s.as_str()) =>
+                if ["string", "number", "integer", "boolean", "array"].contains(&s.as_str()) =>
             {
                 *type_val =
                     Value::Array(vec![Value::String(s.clone()), Value::String("null".into())]);
@@ -199,10 +199,7 @@ fn make_nullable(value: &mut Value) {
 /// wrong-kind strings are left as-is so the callee reports the mismatch.
 pub fn decode_stringified_args(schema: &Value, value: &mut Value) {
     if let Value::String(s) = &*value
-        && let Some(ty) = schema.get("type").and_then(Value::as_str)
-        && matches!(ty, "object" | "array")
-        && let Ok(decoded) = serde_json::from_str::<Value>(s)
-        && ((ty == "object" && decoded.is_object()) || (ty == "array" && decoded.is_array()))
+        && let Some(decoded) = decode_container(schema, s)
     {
         *value = decoded;
     }
@@ -228,6 +225,23 @@ pub fn decode_stringified_args(schema: &Value, value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Decode a JSON-encoded object or array that a strict-mode model sent as a
+/// string, when the schema declares that container type (nullable unions included).
+fn decode_container(schema: &Value, text: &str) -> Option<Value> {
+    let declares = |wanted: &str| match schema.get("type") {
+        Some(Value::String(ty)) => ty == wanted,
+        Some(Value::Array(types)) => types.iter().any(|ty| ty.as_str() == Some(wanted)),
+        _ => false,
+    };
+    let (wants_object, wants_array) = (declares("object"), declares("array"));
+    if !wants_object && !wants_array {
+        return None;
+    }
+    let decoded: Value = serde_json::from_str(text).ok()?;
+    ((wants_object && decoded.is_object()) || (wants_array && decoded.is_array()))
+        .then_some(decoded)
 }
 
 /// Reject unknown action keys and missing required fields before serde runs.

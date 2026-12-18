@@ -1,10 +1,11 @@
-//! Absolute pointer coordinates across the virtual desktop.
-//!
-//! Windows pointer APIs use the thread's DPI-scaled desktop. Queries and moves
-//! here temporarily use per-monitor awareness to keep physical pixels.
+//! Absolute pointer coordinates in each platform's native screen units:
+//! physical pixels on Windows (via a per-monitor DPI context), raw X on
+//! Linux, and NSEvent points flipped to top-left on macOS.
 
 #[cfg(any(windows, test))]
 use crate::Rect;
+#[cfg(windows)]
+use crate::coords::UNIT;
 #[cfg(not(windows))]
 use enigo::Coordinate;
 use enigo::{Enigo, Mouse};
@@ -30,7 +31,7 @@ pub(crate) fn move_pointer(_enigo: &mut Enigo, x: i32, y: i32) -> Result<(), Str
     if !desktop.contains((x as f32, y as f32)) {
         return Err(format!(
             "move to ({x}, {y}) failed: outside the virtual screen \
-             ({}, {}) {}x{}",
+             ({}, {}) {}x{} {UNIT}",
             desktop.x, desktop.y, desktop.width, desktop.height
         ));
     }
@@ -43,11 +44,42 @@ pub(crate) fn move_pointer(_enigo: &mut Enigo, x: i32, y: i32) -> Result<(), Str
     Ok(())
 }
 
-/// The pointer's absolute position, in physical pixels on Windows.
+/// The pointer's absolute position in native screen units.
+#[cfg(target_os = "macos")]
+pub(crate) fn pointer_location(_enigo: &Enigo) -> Option<(i32, i32)> {
+    let height = primary_screen_height()?;
+    // NSEvent uses points with the origin at the primary screen's bottom-left.
+    let point = objc2_app_kit::NSEvent::mouseLocation();
+    Some(flip_y((point.x, point.y), height))
+}
+
+/// The pointer's absolute position in native screen units.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn pointer_location(enigo: &Enigo) -> Option<(i32, i32)> {
     #[cfg(windows)]
     let _physical = PhysicalPixels::enter().ok()?;
     enigo.location().ok()
+}
+
+/// Flip an event point's bottom-left y into the crate's top-left space.
+#[cfg(any(target_os = "macos", test))]
+fn flip_y((x, y): (f64, f64), primary_height: f32) -> (i32, i32) {
+    (
+        x.round() as i32,
+        (f64::from(primary_height) - y).round() as i32,
+    )
+}
+
+/// The primary display's height in points.
+#[cfg(target_os = "macos")]
+fn primary_screen_height() -> Option<f32> {
+    let monitors = xcap::Monitor::all().ok()?;
+    let monitor = monitors
+        .iter()
+        .find(|monitor| monitor.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())?;
+    let height = monitor.height().ok()? as f32;
+    (height > 0.0).then_some(height)
 }
 
 /// The virtual desktop, in physical screen pixels.

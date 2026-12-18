@@ -11,6 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use xcap::Monitor;
 
+use crate::coords::{monitor_geometry, scale_factor};
 use crate::lock;
 use crate::{CANCEL_REASON, Rect};
 
@@ -34,7 +35,7 @@ const POLL: Duration = Duration::from_millis(25);
 pub struct Frame {
     /// Window geometry, in logical pixels.
     pub rect: Rect,
-    /// Physical pixels per logical pixel on this frame's monitor.
+    /// Native screen units per logical pixel on this frame's monitor.
     pub scale: f32,
     /// Whether this frame shows the label; only one frame per notice does.
     pub announce: bool,
@@ -59,8 +60,8 @@ impl Frame {
         )
     }
 
-    /// The frame window's rectangle in physical pixels.
-    pub fn physical(&self) -> Rect {
+    /// The frame window's rectangle in native screen units.
+    pub fn native(&self) -> Rect {
         self.rect.scaled(self.scale)
     }
 }
@@ -142,7 +143,7 @@ fn frames_from(
 ) -> Vec<Frame> {
     let pointer = pointer.map(|(x, y)| (x as f32, y as f32));
     let current = pointer
-        .and_then(|pointer| screens.iter().position(|s| s.physical.contains(pointer)))
+        .and_then(|pointer| screens.iter().position(|s| s.native.contains(pointer)))
         .or_else(|| screens.iter().position(|screen| screen.primary))
         .unwrap_or(0);
     // Only the pointer's screen announces, even when the target sits elsewhere.
@@ -158,7 +159,7 @@ fn frames_from(
     if let Some(rect) = window.filter(|rect| rect.is_usable())
         && let Some(screen) = screens
             .iter()
-            .find(|screen| screen.physical.contains(rect.center()))
+            .find(|screen| screen.native.contains(rect.center()))
     {
         frames.push(Frame {
             rect: rect.scaled(1.0 / screen.scale).expand(BORDER),
@@ -196,11 +197,11 @@ pub fn show(frames: Vec<Frame>, cancel: &CancellationToken) -> Result<Option<Not
     }
 }
 
-/// A monitor in physical pixels and `iced` logical pixels.
+/// A monitor in native screen units and `iced` logical pixels.
 struct Screen {
-    physical: Rect,
+    native: Rect,
     logical: Rect,
-    /// Physical pixels per logical pixel.
+    /// Native screen units per logical pixel.
     scale: f32,
     primary: bool,
 }
@@ -217,42 +218,22 @@ fn screens() -> Vec<Screen> {
 }
 
 fn screen(monitor: &Monitor) -> Option<Screen> {
-    let rect = Rect::from_geometry(
-        monitor.x().unwrap_or_default(),
-        monitor.y().unwrap_or_default(),
-        monitor.width().unwrap_or_default(),
-        monitor.height().unwrap_or_default(),
-    );
-    if !rect.is_usable() {
+    let geometry = monitor_geometry(monitor);
+    let (x, y) = geometry.position.unwrap_or_default();
+    let native = Rect::from_geometry(x, y, geometry.width, geometry.height);
+    if !native.is_usable() {
         return None;
     }
-    // XCap uses physical pixels on Windows, logical pixels on X11, and points on macOS.
-    #[cfg(windows)]
-    let (physical, logical, scale) = {
-        let scale = monitor_scale(monitor);
-        (rect, rect.scaled(1.0 / scale), scale)
+    // `iced` places windows in logical pixels; macOS points already are.
+    let logical_scale = if cfg!(target_os = "macos") {
+        1.0
+    } else {
+        scale_factor(geometry.scale)
     };
-    #[cfg(target_os = "linux")]
-    let (physical, logical, scale) = {
-        let scale = monitor_scale(monitor);
-        (rect.scaled(scale), rect, scale)
-    };
-    #[cfg(target_os = "macos")]
-    let (physical, logical, scale) = (rect, rect, 1.0);
     Some(Screen {
-        physical,
-        logical,
-        scale,
+        native,
+        logical: native.scaled(1.0 / logical_scale),
+        scale: logical_scale,
         primary: monitor.is_primary().unwrap_or(false),
     })
-}
-
-/// Physical pixels per logical pixel.
-#[cfg(not(target_os = "macos"))]
-fn monitor_scale(monitor: &Monitor) -> f32 {
-    monitor
-        .scale_factor()
-        .ok()
-        .filter(|scale| *scale > 0.0)
-        .unwrap_or(1.0)
 }

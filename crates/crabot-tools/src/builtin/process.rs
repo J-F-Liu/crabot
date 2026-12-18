@@ -24,6 +24,7 @@ use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, RawHandle};
 
+use crate::coords::UNIT;
 use crate::lock;
 use crate::{
     CANCEL_REASON, ChunkDecoder, OutputSink, PlainTextDecoder, ProcessSignal, StdinWriteError,
@@ -521,7 +522,7 @@ fn window_message(root: u32, window: &WindowFacts) -> String {
         format!(" child {}", window.pid)
     };
     format!(
-        "Process {root}{owner} opened window \"{}\" (id {}, {}x{})",
+        "Process {root}{owner} opened window \"{}\" (id {}, {}x{} {UNIT})",
         window.title, window.id, window.width, window.height
     )
 }

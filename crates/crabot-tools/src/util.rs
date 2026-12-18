@@ -35,25 +35,36 @@ pub(crate) fn lock_or_cancel<'a, T>(
     }
 }
 
+/// True for a strict-mode "unset" string: blank or case-insensitive "null".
+pub(crate) fn is_unset_text(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.eq_ignore_ascii_case("null")
+}
+
+/// Parse a JSON number or numeric string as a `u32`.
+pub(crate) fn parse_u32_value(raw: &Value) -> Option<u32> {
+    let value = match raw {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    u32::try_from(value).ok()
+}
+
 /// Parse an optional `window_id` argument; models often send it as a string.
 pub(crate) fn parse_window_id(raw: Option<&Value>) -> Result<Option<u32>, String> {
     let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
         return Ok(None);
     };
-    let parsed = match raw {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.trim().parse::<u64>().ok(),
-        _ => None,
-    };
-    let id = parsed
-        .and_then(|id| u32::try_from(id).ok())
-        .filter(|id| *id != 0)
-        .ok_or_else(|| {
-            format!(
-                "Invalid window_id {raw}: use the numeric window id listed by `screenshot` or \
-                 `process` `wait_window`."
-            )
-        })?;
+    if raw.as_str().is_some_and(is_unset_text) {
+        return Ok(None);
+    }
+    let id = parse_u32_value(raw).filter(|id| *id != 0).ok_or_else(|| {
+        format!(
+            "Invalid window_id {raw}: use the numeric window id listed by `screenshot` or \
+             `process` `wait_window`."
+        )
+    })?;
     Ok(Some(id))
 }
 

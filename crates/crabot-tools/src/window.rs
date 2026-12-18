@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use xcap::Window;
 
+use crate::coords::UNIT;
 use crate::{DISPLAY_HINT, await_worker};
 
 /// A screen rectangle in pixels; callers name the coordinate space.
@@ -78,6 +79,7 @@ pub(crate) struct WindowFacts {
     pub id: u32,
     pub title: String,
     pub app: String,
+    /// Size and position in native screen units.
     pub width: u32,
     pub height: u32,
     pub position: Option<(i32, i32)>,
@@ -91,6 +93,7 @@ impl WindowFacts {
         self.minimized.unwrap_or(false)
     }
 
+    /// The window's rectangle in native screen units.
     pub(crate) fn rect(&self) -> Option<Rect> {
         let (x, y) = self.position?;
         let rect = Rect::from_geometry(x, y, self.width, self.height);
@@ -134,7 +137,6 @@ pub(crate) fn window_facts_by_id(
 
 /// Extract `window`'s facts.
 pub(crate) fn window_facts(window: &Window) -> WindowFacts {
-    let position = window.x().ok().zip(window.y().ok());
     WindowFacts {
         pid: window.pid().unwrap_or_default(),
         id: window.id().unwrap_or_default(),
@@ -142,7 +144,7 @@ pub(crate) fn window_facts(window: &Window) -> WindowFacts {
         app: window.app_name().unwrap_or_default(),
         width: window.width().unwrap_or_default(),
         height: window.height().unwrap_or_default(),
-        position,
+        position: window.x().ok().zip(window.y().ok()),
         minimized: window.is_minimized().ok(),
     }
 }
@@ -175,8 +177,8 @@ pub(crate) fn position_text(position: Option<(i32, i32)>) -> String {
         .unwrap_or_default()
 }
 
-/// One `id … "title"` line for window listings and ambiguity errors.
-pub(crate) fn window_line(facts: &WindowFacts) -> String {
+/// One `id … "title"` line for window listings.
+fn window_line(facts: &WindowFacts) -> String {
     let mut line = format!(
         "  id {} \"{}\"{}",
         facts.id,
@@ -184,23 +186,65 @@ pub(crate) fn window_line(facts: &WindowFacts) -> String {
         app_text(facts)
     );
     line.push_str(&position_text(facts.position));
-    line.push_str(&format!(", {}x{}", facts.width, facts.height));
+    line.push_str(&format!(", {}x{} {UNIT}", facts.width, facts.height));
     if facts.is_minimized() {
         line.push_str(", minimized");
     }
     line
 }
 
+/// Header for a window listing, optionally narrowed by a filter.
+pub(crate) fn window_list_header(filter: Option<&str>) -> String {
+    match filter {
+        Some(filter) => format!("Windows matching \"{filter}\""),
+        None => "Windows".to_string(),
+    }
+}
+
 /// Human-readable window listing: header plus up to `MAX_LISTED_WINDOWS` lines.
 pub(crate) fn format_windows(facts: &[WindowFacts]) -> String {
-    let listed: Vec<&WindowFacts> = facts
+    format_window_listing(facts, None)
+}
+
+/// Window listing filtered by a case-insensitive title/app substring.
+pub(crate) fn format_windows_matching(facts: &[WindowFacts], filter: &str) -> String {
+    format_window_listing(facts, Some(filter))
+}
+
+fn format_window_listing(facts: &[WindowFacts], filter: Option<&str>) -> String {
+    let needle = filter.map(str::to_lowercase);
+    let listed = listed_windows(facts, needle.as_deref());
+    let empty_note = if filter.is_some() && facts.iter().any(has_window_name) {
+        "(no window matched; use an empty `filter` or try a broader substring)"
+    } else {
+        "(none found; on macOS, grant Screen Recording permission)"
+    };
+    format_window_list(&listed, &window_list_header(filter), empty_note)
+}
+
+fn listed_windows<'a>(facts: &'a [WindowFacts], needle: Option<&str>) -> Vec<&'a WindowFacts> {
+    facts
         .iter()
-        .filter(|facts| !facts.title.is_empty() || !facts.app.is_empty())
-        .collect();
+        .filter(|facts| has_window_name(facts))
+        .filter(|facts| match needle {
+            Some(needle) => {
+                facts.title.to_lowercase().contains(needle)
+                    || facts.app.to_lowercase().contains(needle)
+            }
+            None => true,
+        })
+        .collect()
+}
+
+fn has_window_name(facts: &WindowFacts) -> bool {
+    !facts.title.is_empty() || !facts.app.is_empty()
+}
+
+fn format_window_list(listed: &[&WindowFacts], header: &str, empty_note: &str) -> String {
     if listed.is_empty() {
-        return "Windows:\n  (none found; on macOS, grant Screen Recording permission)".into();
+        return format!("{header}:\n  {empty_note}");
     }
-    let mut lines = vec![format!("Windows ({}):", listed.len())];
+    let mut lines = vec![format!("{header} ({}):", listed.len())];
     lines.extend(
         listed
             .iter()

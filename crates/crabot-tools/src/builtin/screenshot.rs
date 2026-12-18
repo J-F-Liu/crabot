@@ -1,18 +1,19 @@
 //! Screenshot tool: capture a monitor or window with XCap.
 
-use std::path::Path;
-use std::time::Duration;
+use std::{fmt, path::Path, time::Duration};
 
 use image::RgbaImage;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use xcap::{Monitor, Window};
 
+use crate::coords::{UNIT, capture_scale, monitor_geometry};
 use crate::{
-    CANCEL_REASON, DISPLAY_HINT, ImageAttachment, ImageBudget, MAX_CANDIDATES, OutputSink, Tool,
-    ToolOutput, WindowFacts, app_text, current_tab_number, format_windows, make_workspace_relative,
-    position_text, prepare_for_request, route_images, tool_limits, unique_image_path, window_facts,
-    window_line, window_title,
+    CANCEL_REASON, DISPLAY_HINT, ImageAttachment, ImageBudget, OutputSink, Tool, ToolOutput,
+    WindowFacts, app_text, current_tab_number, format_windows, format_windows_matching,
+    is_unset_text, make_workspace_relative, parse_u32_value, parse_window_id, position_text,
+    prepare_for_request, route_images, tool_limits, unique_image_path, window_facts,
+    window_list_header, window_title,
 };
 
 /// Workspace-relative folder holding captured screenshots.
@@ -30,22 +31,42 @@ impl Tool for ScreenshotTool {
     }
 
     fn description(&self) -> &str {
-        "Capture and attach a monitor or window picture. Pass `null` for both targets (or omit them) to list monitors and windows. `monitor`: 0-based index, name substring, or \"primary\"; `window`: title, app name, or ID. Saves to `.agent/screenshots/` and downscales automatically."
+        "Capture a monitor or window and attach the image, or list available capture targets. Captures the primary monitor by default; list targets first to discover monitor indexes and window IDs. Saves images to `.agent/screenshots/` and downscales them automatically for model input. Listings return at most 40 windows. Reported geometry and `crop` coordinates use pixels on Windows/Linux and points on macOS, consistent with `send_input`."
     }
 
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["capture", "list"],
+                    "description": "\"capture\" (default) captures the selected monitor or window; \"list\" returns available monitors and windows. In list mode, only `filter` is used and capture arguments are ignored."
+                },
                 "monitor": {
                     "type": "string",
-                    "description": "0-based monitor index, name substring, or \"primary\"."
+                    "description": "Monitor to capture: 0-based index, case-insensitive name substring, or \"primary\" (default). Ignored when `window_id` is set."
                 },
-                "window": {
+                "window_id": {
+                    "type": "integer",
+                    "description": "Window to capture, identified by an ID from `action: \"list\"` or `process` `wait_window`."
+                },
+                "filter": {
                     "type": "string",
-                    "description": "Window title, title substring, app name, or numeric id."
+                    "description": "List-only case-insensitive substring matched against window titles and application names. Omit or pass an empty string to include all windows (up to 40)."
+                },
+                "crop": {
+                    "type": "array",
+                    "description": "Optional capture rectangle `[left, upper, right, lower]` in screen units, relative to the target's top-left corner. Left/upper are inclusive; right/lower are exclusive. The rectangle must be non-empty and within the target bounds. Applied before image downscaling; omit or pass null for no crop.",
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "integer",
+                        "minimum": 0
+                    }
                 }
-            }
+            },
+            "additionalProperties": false
         })
     }
 
@@ -55,7 +76,8 @@ impl Tool for ScreenshotTool {
         workspace: &Path,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        run(parse_target(args)?, workspace, cancel).map(|(text, _)| text)
+        self.execute_with_outputs_inner(args, workspace, cancel, None)
+            .result
     }
 
     fn execute_with_outputs_inner(
@@ -65,110 +87,295 @@ impl Tool for ScreenshotTool {
         cancel: &CancellationToken,
         _sink: Option<&OutputSink>,
     ) -> ToolOutput {
-        let target = match parse_target(args) {
-            Ok(target) => target,
+        let request = match parse_request(args) {
+            Ok(request) => request,
             Err(error) => return ToolOutput::new(Err(error)),
         };
-        if !matches!(&target, Target::List)
+        if !matches!(&request.target, Target::List(_))
             && let Some(reason) = vision_refusal()
         {
             return ToolOutput::new(Err(reason));
         }
-        match run(target, workspace, cancel) {
+        match run(request, workspace, cancel) {
             Ok((text, images)) => ToolOutput::with_images(Ok(text), images),
             Err(error) => ToolOutput::new(Err(error)),
         }
     }
 }
 
-/// What one call asked for: a target listing or one capture target.
+/// What one call asked for.
+#[derive(Debug)]
 enum Target {
-    List,
+    /// List monitors and windows, keeping those matching a title/app substring.
+    List(Option<String>),
+    /// Capture the monitor named by index, name substring, or `"primary"`.
     Monitor(String),
-    Window(String),
+    /// Capture the window with this id.
+    Window(u32),
+}
+
+/// Parsed arguments: the capture target and optional crop rectangle.
+#[derive(Debug)]
+struct Request {
+    target: Target,
+    crop: Option<Crop>,
+}
+
+/// Crop rectangle in native screen units from the capture's top-left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Crop {
+    left: u32,
+    upper: u32,
+    right: u32,
+    lower: u32,
+}
+
+impl fmt::Display for Crop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "({}, {}, {}, {})",
+            self.left, self.upper, self.right, self.lower
+        )
+    }
+}
+
+impl Crop {
+    fn parse(value: Option<&Value>) -> Result<Option<Self>, String> {
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let invalid = || {
+            format!(
+                "Invalid crop {value}: expected [left, upper, right, lower] non-negative integers."
+            )
+        };
+        // Strict-mode models stringify arrays and send "null" for an unset field.
+        let decoded = match value {
+            Value::String(text) if is_unset_text(text) => return Ok(None),
+            Value::String(text) => serde_json::from_str::<Value>(text).map_err(|_| invalid())?,
+            _ => value.clone(),
+        };
+        let items = decoded
+            .as_array()
+            .filter(|items| items.len() == 4)
+            .ok_or_else(invalid)?;
+        let mut coords = [0_u32; 4];
+        for (slot, item) in coords.iter_mut().zip(items) {
+            *slot = parse_u32_value(item).ok_or_else(invalid)?;
+        }
+        let [left, upper, right, lower] = coords;
+        let crop = Self {
+            left,
+            upper,
+            right,
+            lower,
+        };
+        if left >= right || upper >= lower {
+            return Err(format!(
+                "Invalid crop {crop}: expected left < right and upper < lower."
+            ));
+        }
+        Ok(Some(crop))
+    }
+
+    /// Reject a crop outside the capture, tolerating a one-unit rounding gap at
+    /// the far edges when X11 scale recovery may have reported the size short.
+    fn check_bounds(self, (width, height): (u32, u32), rounding_gap: bool) -> Result<(), String> {
+        let slack = u32::from(rounding_gap);
+        let fits = self.left < width
+            && self.upper < height
+            && self.right <= width.saturating_add(slack)
+            && self.lower <= height.saturating_add(slack);
+        if fits {
+            return Ok(());
+        }
+        Err(format!(
+            "Crop {self} is outside the {width}x{height} {UNIT} capture (coordinates are screen units from the capture's top-left corner, not image pixels). Retry without `crop` to capture the full image."
+        ))
+    }
+
+    fn apply(
+        self,
+        image: RgbaImage,
+        native: (u32, u32),
+        rounding_gap: bool,
+    ) -> Result<RgbaImage, String> {
+        self.check_bounds(native, rounding_gap)?;
+        let (x, y, width, height) = self.pixel_rect(native, image.dimensions());
+        Ok(image::imageops::crop_imm(&image, x, y, width, height).to_image())
+    }
+
+    /// The crop's rectangle in capture pixels; crop units differ from pixels on
+    /// scaled displays.
+    fn pixel_rect(self, native: (u32, u32), pixels: (u32, u32)) -> (u32, u32, u32, u32) {
+        let (scale_x, scale_y) = capture_scale(native, pixels);
+        let (width, height) = (pixels.0.max(1), pixels.1.max(1));
+        let scaled = |value: u32, scale: f64| (f64::from(value) * scale).round() as u32;
+        let left = scaled(self.left, scale_x).min(width - 1);
+        let upper = scaled(self.upper, scale_y).min(height - 1);
+        let right = scaled(self.right, scale_x).clamp(left + 1, width);
+        let lower = scaled(self.lower, scale_y).clamp(upper + 1, height);
+        (left, upper, right - left, lower - upper)
+    }
 }
 
 /// A monitor's facts, used to select and describe it without the XCap handle.
 struct MonitorFacts {
     name: String,
     friendly: String,
+    /// Dimensions and position in native screen units.
     width: u32,
     height: u32,
     position: Option<(i32, i32)>,
     scale: Option<f32>,
     primary: bool,
+    /// X11 scale reconstruction can leave the size one unit short.
+    rounding_gap: bool,
 }
 
 /// One captured picture plus its description and filename label.
 struct Capture {
     image: RgbaImage,
+    /// The captured target's size in native screen units.
+    native: (u32, u32),
+    /// Whether `native` can be one unit short from X11 scale truncation.
+    rounding_gap: bool,
     target: String,
     label: String,
 }
 
+/// A capture's size in native screen units, naming the image pixels when they differ.
+fn capture_size_text(native: (u32, u32), pixels: (u32, u32)) -> String {
+    let (width, height) = native;
+    if native == pixels {
+        format!("{width}x{height} {UNIT}")
+    } else {
+        format!(
+            "{width}x{height} {UNIT} captured as {}x{} px",
+            pixels.0, pixels.1
+        )
+    }
+}
+
 /// Run a screenshot call: list targets, or capture one and attach it.
 fn run(
-    target: Target,
+    request: Request,
     workspace: &Path,
     cancel: &CancellationToken,
 ) -> Result<(String, Vec<ImageAttachment>), String> {
+    let Request { target, crop } = request;
     match target {
-        Target::List => {
-            let worker_cancel = cancel.clone();
-            await_worker(
-                move || list_targets(&worker_cancel),
-                cancel,
-                "Screenshot listing",
-            )
-            .map(|text| (text, Vec::new()))
-        }
-        Target::Monitor(query) => {
-            let worker_cancel = cancel.clone();
-            let capture = await_worker(
-                move || capture_monitor(&query, &worker_cancel),
-                cancel,
-                "Screenshot capture",
-            )?;
-            save_capture(capture, workspace, cancel)
-        }
-        Target::Window(query) => {
-            let worker_cancel = cancel.clone();
-            let capture = await_worker(
-                move || capture_window(&query, &worker_cancel),
-                cancel,
-                "Screenshot capture",
-            )?;
-            save_capture(capture, workspace, cancel)
-        }
+        Target::List(filter) => await_worker(
+            move |cancel| list_targets(cancel, filter.as_deref()),
+            cancel,
+            "Screenshot listing",
+        )
+        .map(|text| (text, Vec::new())),
+        Target::Monitor(query) => capture_and_save(
+            move |cancel| capture_monitor(&query, cancel),
+            crop,
+            workspace,
+            cancel,
+        ),
+        Target::Window(id) => capture_and_save(
+            move |cancel| capture_window(id, cancel),
+            crop,
+            workspace,
+            cancel,
+        ),
     }
+}
+
+fn capture_and_save(
+    task: impl FnOnce(&CancellationToken) -> Result<Capture, String> + Send + 'static,
+    crop: Option<Crop>,
+    workspace: &Path,
+    cancel: &CancellationToken,
+) -> Result<(String, Vec<ImageAttachment>), String> {
+    let capture = await_worker(task, cancel, "Screenshot capture")?;
+    save_capture(capture, crop, workspace, cancel)
 }
 
 /// Run one blocking list/capture task on a worker thread, returning early on
 /// cancel or timeout; a timed-out task is detached and cannot be interrupted.
 fn await_worker<T: Send + 'static>(
-    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+    task: impl FnOnce(&CancellationToken) -> Result<T, String> + Send + 'static,
     cancel: &CancellationToken,
     what: &str,
 ) -> Result<T, String> {
-    crate::await_worker(task, cancel, WORKER_TIMEOUT, what, DISPLAY_HINT)
+    let worker_cancel = cancel.clone();
+    crate::await_worker(
+        move || task(&worker_cancel),
+        cancel,
+        WORKER_TIMEOUT,
+        what,
+        DISPLAY_HINT,
+    )
 }
 
-fn parse_target(args: &Value) -> Result<Target, String> {
-    match (arg_text(args, "window"), arg_text(args, "monitor")) {
-        (Some(_), Some(_)) => Err("Pass either 'window' or 'monitor', not both.".into()),
-        (Some(query), None) => Ok(Target::Window(query)),
-        (None, Some(query)) => Ok(Target::Monitor(query)),
-        (None, None) => Ok(Target::List),
+/// What the call should do: capture one target or list monitors and windows.
+enum Action {
+    Capture,
+    List,
+}
+
+impl Action {
+    /// Parse `action`; absent, blank, and strict-mode `"null"` mean a capture.
+    fn parse(args: &Value) -> Result<Self, String> {
+        let Some(value) = args.get("action").filter(|value| !value.is_null()) else {
+            return Ok(Self::Capture);
+        };
+        let text = value.as_str();
+        if text.is_some_and(is_unset_text) {
+            return Ok(Self::Capture);
+        }
+        match text.map(str::trim) {
+            Some(action) if action.eq_ignore_ascii_case("capture") => Ok(Self::Capture),
+            Some(action) if action.eq_ignore_ascii_case("list") => Ok(Self::List),
+            _ => Err(format!(
+                "Invalid action {value}: expected \"capture\" or \"list\"."
+            )),
+        }
+    }
+}
+
+fn parse_request(args: &Value) -> Result<Request, String> {
+    if !args.is_object() {
+        return Err("Invalid screenshot arguments: expected a JSON object.".into());
+    }
+    for (legacy, hint) in [
+        ("window", "pass the numeric window id as `window_id`"),
+        ("list", "pass action=\"list\" (optionally with `filter`)"),
+    ] {
+        if args.get(legacy).is_some_and(|value| !value.is_null()) {
+            return Err(format!("`{legacy}` is not supported; {hint}."));
+        }
+    }
+    match Action::parse(args)? {
+        // A listing ignores every capture argument.
+        Action::List => Ok(Request {
+            target: Target::List(arg_text(args, "filter")),
+            crop: None,
+        }),
+        Action::Capture => {
+            let crop = Crop::parse(args.get("crop"))?;
+            // `window_id` wins over the default or an explicit `monitor`.
+            let target = match parse_window_id(args.get("window_id"))? {
+                Some(id) => Target::Window(id),
+                None => Target::Monitor(
+                    arg_text(args, "monitor").unwrap_or_else(|| "primary".to_string()),
+                ),
+            };
+            Ok(Request { target, crop })
+        }
     }
 }
 
 /// An optional string target; blanks and strict-mode `"null"` mean absent.
 fn arg_text(args: &Value, key: &str) -> Option<String> {
     match args.get(key)? {
-        Value::String(text) => {
-            let text = text.trim();
-            (!text.is_empty() && !text.eq_ignore_ascii_case("null")).then(|| text.to_string())
-        }
+        Value::String(text) => (!is_unset_text(text)).then(|| text.trim().to_string()),
         Value::Number(id) => Some(id.to_string()),
         _ => None,
     }
@@ -186,15 +393,16 @@ fn vision_refusal() -> Option<String> {
 }
 
 fn monitor_facts(monitor: &Monitor) -> MonitorFacts {
-    let position = monitor.x().ok().zip(monitor.y().ok());
+    let geometry = monitor_geometry(monitor);
     MonitorFacts {
         name: monitor.name().unwrap_or_default(),
         friendly: monitor.friendly_name().unwrap_or_default(),
-        width: monitor.width().unwrap_or_default(),
-        height: monitor.height().unwrap_or_default(),
-        position,
-        scale: monitor.scale_factor().ok(),
+        width: geometry.width,
+        height: geometry.height,
+        position: geometry.position,
+        scale: geometry.scale,
         primary: monitor.is_primary().unwrap_or(false),
+        rounding_gap: geometry.rounding_gap,
     }
 }
 
@@ -208,8 +416,8 @@ fn monitor_name(facts: &MonitorFacts) -> &str {
     }
 }
 
-/// List monitors and windows for discovery when no target is given.
-fn list_targets(cancel: &CancellationToken) -> Result<String, String> {
+/// List all monitors and windows (optionally filtered by window name).
+fn list_targets(cancel: &CancellationToken, window_filter: Option<&str>) -> Result<String, String> {
     if cancel.is_cancelled() {
         return Err(CANCEL_REASON.into());
     }
@@ -222,9 +430,15 @@ fn list_targets(cancel: &CancellationToken) -> Result<String, String> {
     let windows = match Window::all() {
         Ok(windows) => {
             let facts: Vec<WindowFacts> = windows.iter().map(window_facts).collect();
-            format_windows(&facts)
+            match window_filter {
+                Some(filter) => format_windows_matching(&facts, filter),
+                None => format_windows(&facts),
+            }
         }
-        Err(error) => format!("Windows:\n  (failed to enumerate: {error})"),
+        Err(error) => format!(
+            "{}:\n  (failed to enumerate: {error})",
+            window_list_header(window_filter)
+        ),
     };
     Ok(format!("{}\n\n{windows}", format_monitors(&monitor_facts)))
 }
@@ -245,7 +459,7 @@ fn format_monitors(facts: &[MonitorFacts]) -> String {
 
 fn monitor_line(index: usize, facts: &MonitorFacts) -> String {
     let mut line = format!(
-        "  [{index}] \"{}\" {}x{}",
+        "  [{index}] \"{}\" {}x{} {UNIT}",
         monitor_name(facts),
         facts.width,
         facts.height
@@ -282,26 +496,28 @@ fn capture_monitor(query: &str, cancel: &CancellationToken) -> Result<Capture, S
         )
     })?;
     check_image(&image)?;
+    let native = (selected.width, selected.height);
     Ok(Capture {
         label: format!("monitor-{index}"),
         target: format!(
-            "monitor {index} \"{}\"{}, {}x{}",
+            "monitor {index} \"{}\"{}, {}",
             monitor_name(selected),
             position_text(selected.position),
-            selected.width,
-            selected.height
+            capture_size_text(native, image.dimensions())
         ),
+        native,
+        rounding_gap: selected.rounding_gap,
         image,
     })
 }
 
-fn capture_window(query: &str, cancel: &CancellationToken) -> Result<Capture, String> {
+fn capture_window(id: u32, cancel: &CancellationToken) -> Result<Capture, String> {
     if cancel.is_cancelled() {
         return Err(CANCEL_REASON.into());
     }
     let windows = Window::all().map_err(|error| format!("Failed to enumerate windows: {error}"))?;
     let facts: Vec<WindowFacts> = windows.iter().map(window_facts).collect();
-    let index = select_window(&facts, query)?;
+    let index = select_window(&facts, id)?;
     if cancel.is_cancelled() {
         return Err(CANCEL_REASON.into());
     }
@@ -313,17 +529,19 @@ fn capture_window(query: &str, cancel: &CancellationToken) -> Result<Capture, St
         )
     })?;
     check_image(&image)?;
+    let native = (selected.width, selected.height);
     Ok(Capture {
         label: format!("window-{}", sanitize_label(window_title(selected))),
         target: format!(
-            "window \"{}\" (id {}{}){}, {}x{}",
+            "window \"{}\" (id {}{}){}, {}",
             window_title(selected),
             selected.id,
             app_text(selected),
             position_text(selected.position),
-            selected.width,
-            selected.height
+            capture_size_text(native, image.dimensions())
         ),
+        native,
+        rounding_gap: false,
         image,
     })
 }
@@ -381,78 +599,13 @@ fn select_monitor(facts: &[MonitorFacts], query: &str) -> Result<usize, String> 
     }
 }
 
-fn select_window(facts: &[WindowFacts], query: &str) -> Result<usize, String> {
-    let query = query.trim();
-    let lower = query.to_lowercase();
-    if let Ok(id) = query.parse::<u32>()
-        && let Some(index) = facts.iter().position(|facts| facts.id == id)
-    {
-        return ensure_window_visible(facts, index);
-    }
-
-    // Rank: exact title, exact app, title substring, app substring.
-    let rank = |facts: &WindowFacts| {
-        let title = facts.title.to_lowercase();
-        let app = facts.app.to_lowercase();
-        if title == lower {
-            Some(0)
-        } else if app == lower {
-            Some(1)
-        } else if title.contains(&lower) {
-            Some(2)
-        } else if app.contains(&lower) {
-            Some(3)
-        } else {
-            None
-        }
-    };
-    let ranked: Vec<(u8, usize)> = facts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, facts)| rank(facts).map(|rank| (rank, index)))
-        .collect();
-    let Some(best) = ranked.iter().map(|(rank, _)| *rank).min() else {
+fn select_window(facts: &[WindowFacts], id: u32) -> Result<usize, String> {
+    let Some(index) = facts.iter().position(|facts| facts.id == id) else {
         return Err(format!(
-            "No window matched \"{query}\".\n{}",
+            "No window with id {id}; current windows:\n{}",
             format_windows(facts)
         ));
     };
-    let matches = ranked
-        .into_iter()
-        .filter(|(rank, _)| *rank == best)
-        .map(|(_, index)| index)
-        .collect();
-    choose_window(facts, matches, query)
-}
-
-fn choose_window(facts: &[WindowFacts], matches: Vec<usize>, query: &str) -> Result<usize, String> {
-    if let [only] = matches.as_slice() {
-        return ensure_window_visible(facts, *only);
-    }
-    let visible: Vec<usize> = matches
-        .iter()
-        .copied()
-        .filter(|&index| !facts[index].is_minimized())
-        .collect();
-    if let [only] = visible.as_slice() {
-        return Ok(*only);
-    }
-    let mut listing = matches
-        .iter()
-        .take(MAX_CANDIDATES)
-        .map(|&index| window_line(&facts[index]))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let more = matches.len().saturating_sub(MAX_CANDIDATES);
-    if more > 0 {
-        listing.push_str(&format!("\n  … {more} more matches"));
-    }
-    Err(format!(
-        "Multiple windows match \"{query}\":\n{listing}\nPass a more specific title or the window id."
-    ))
-}
-
-fn ensure_window_visible(facts: &[WindowFacts], index: usize) -> Result<usize, String> {
     let window = &facts[index];
     if window.is_minimized() {
         return Err(format!(
@@ -466,6 +619,7 @@ fn ensure_window_visible(facts: &[WindowFacts], index: usize) -> Result<usize, S
 
 fn save_capture(
     capture: Capture,
+    crop: Option<Crop>,
     workspace: &Path,
     cancel: &CancellationToken,
 ) -> Result<(String, Vec<ImageAttachment>), String> {
@@ -473,10 +627,17 @@ fn save_capture(
         return Err(CANCEL_REASON.into());
     }
     let Capture {
-        image,
-        target,
+        mut image,
+        native,
+        rounding_gap,
+        mut target,
         label,
     } = capture;
+    if let Some(crop) = crop {
+        image = crop.apply(image, native, rounding_gap)?;
+        let (width, height) = (crop.right - crop.left, crop.lower - crop.upper);
+        target.push_str(&format!(", cropped to {crop} ({width}x{height} {UNIT})"));
+    }
     let dir = workspace.join(SCREENSHOT_DIR);
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;

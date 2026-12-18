@@ -31,6 +31,7 @@ pub(crate) mod a11y;
 mod capture;
 mod cargo_registry;
 mod context;
+mod coords;
 mod exec;
 mod focus;
 mod glob;
@@ -75,7 +76,8 @@ pub use util::{
 };
 pub(crate) use util::{
     CANCEL_POLL, MAX_CANDIDATES, action_failure, app_title, cancelled_action, count_actions,
-    lock_or_cancel, parse_window_id, quoted_fields, remaining_actions,
+    is_unset_text, lock_or_cancel, parse_u32_value, parse_window_id, quoted_fields,
+    remaining_actions,
 };
 
 pub use context::{current_tab_number, with_tab_scope};
@@ -184,8 +186,8 @@ pub(crate) use pointer::{move_pointer, pointer_location};
 // ── window ──────────────────────────────────────────────────────────
 pub use window::Rect;
 pub(crate) use window::{
-    WindowFacts, all_window_facts, app_text, format_windows, position_text, window_facts,
-    window_facts_by_id, window_line, window_title,
+    WindowFacts, all_window_facts, app_text, format_windows, format_windows_matching,
+    position_text, window_facts, window_facts_by_id, window_list_header, window_title,
 };
 
 // ── worker ──────────────────────────────────────────────────────────

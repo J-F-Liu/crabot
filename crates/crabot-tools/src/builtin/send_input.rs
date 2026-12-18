@@ -60,55 +60,55 @@ struct Args {
 const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         kind: "click",
-        description: "Move to (x, y) and left-click.",
+        description: "Move the pointer to `(x, y)` and left-click.",
         required: &["x", "y"],
         optional: &[],
     },
     ActionSpec {
         kind: "double_click",
-        description: "Move to (x, y) and left-double-click.",
+        description: "Move the pointer to `(x, y)` and double-click with the left button.",
         required: &["x", "y"],
         optional: &[],
     },
     ActionSpec {
         kind: "right_click",
-        description: "Move to (x, y) and right-click.",
+        description: "Move the pointer to `(x, y)` and right-click.",
         required: &["x", "y"],
         optional: &[],
     },
     ActionSpec {
         kind: "move_to",
-        description: "Move the pointer to (x, y).",
+        description: "Move the pointer to `(x, y)` without clicking.",
         required: &["x", "y"],
         optional: &[],
     },
     ActionSpec {
         kind: "scroll",
-        description: "Move to (x, y), then scroll: +delta_y = down, +delta_x = right.",
+        description: "Move the pointer to `(x, y)`, then scroll vertically and/or horizontally. At least one delta must be non-zero.",
         required: &["x", "y", "delta_y"],
         optional: &["delta_x"],
     },
     ActionSpec {
         kind: "drag",
-        description: "Press a mouse button at (from_x, from_y), drag to (to_x, to_y), and release.",
+        description: "Hold `button` at `(from_x, from_y)`, drag to `(to_x, to_y)`, and release.",
         required: &["from_x", "from_y", "to_x", "to_y"],
         optional: &["button"],
     },
     ActionSpec {
         kind: "type_text",
-        description: "Type text into the focused control; newlines and tabs become Enter and Tab.",
+        description: "Type `text` into the focused control; newlines and tabs are sent as Enter and Tab.",
         required: &["text"],
         optional: &[],
     },
     ActionSpec {
         kind: "press_key",
-        description: "Press keys as one chord and release them in reverse order, e.g. [\"CTRL\", \"O\"].",
+        description: "Press all `keys` together as a chord, then release them in reverse order, e.g. `[\"CTRL\", \"O\"]`.",
         required: &["keys"],
         optional: &[],
     },
     ActionSpec {
         kind: "wait",
-        description: "Pause before the next action.",
+        description: "Wait `duration_ms` before continuing to the next action.",
         required: &["duration_ms"],
         optional: &[],
     },
@@ -125,7 +125,7 @@ impl Tool for SendInputTool {
     }
 
     fn description(&self) -> &str {
-        "Run ordered mouse and keyboard actions: click, double_click, right_click, move_to, scroll, drag, type_text, press_key, and wait. Coordinates are absolute physical screen pixels across every monitor; take a screenshot first. `screenshot` does not activate windows. Non-empty actions must activate the target with `window_id` (from `screenshot` or `process` `wait_window`); empty `actions` only activates it. `press_key` takes chords like [\"CTRL\", \"O\"]; `type_text` targets the focused control."
+        "Execute ordered mouse and keyboard actions: clicks, pointer movement, scrolling, drags, typing, key chords, and waits. Take a `screenshot` first to choose coordinates. Coordinates are absolute across all monitors in pixels on Windows/Linux and points on macOS, matching `screenshot` geometry. Pass `window_id` from `screenshot` or `process` `wait_window` to activate the target before input; screenshots alone do not change focus. Without `window_id`, input goes to the currently focused window. An empty `actions` array with `window_id` activates the window without sending input."
     }
 
     fn schema(&self) -> Value {
@@ -165,7 +165,7 @@ impl Tool for SendInputTool {
             .transpose()?;
         // Announce the input on screen; the countdown ends right before the first action.
         let rect = focused.as_ref().and_then(|focused| focused.rect);
-        // Match the physical pixels used by window rectangles.
+        // Window rectangles and pointer coordinates share the native screen units.
         let pointer = pointer_location(&enigo);
         let _notice = notice::show(notice::frames_for(rect, pointer), cancel)?;
         // Showing the frame must not leave another window holding the focus.
@@ -786,11 +786,11 @@ fn build_schema() -> Value {
         "properties": {
             "window_id": {
                 "type": "integer",
-                "description": "Target window ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. Required to activate the target before mouse/keyboard input; screenshots do not activate windows."
+                "description": "Window to activate before running actions, identified by an ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. If omitted, actions use the current focus. Required with an empty `actions` array to activate a window without input."
             },
             "actions": actions_schema(
                 ACTIONS,
-                "Ordered actions; each has `type` and only its own fields. Empty with `window_id` means focus only.",
+                "Ordered actions to execute. Each item has a `type` and only that action's fields. With `window_id`, an empty array activates the window without sending input.",
                 None,
                 MAX_ACTIONS,
                 |_, field| field_schema(field),
@@ -802,27 +802,29 @@ fn build_schema() -> Value {
 
 fn field_schema(field: &str) -> Value {
     match field {
-        "x" | "from_x" | "to_x" => integer("Absolute screen x in physical pixels."),
-        "y" | "from_y" | "to_y" => integer("Absolute screen y in physical pixels."),
-        "delta_y" => integer("Vertical notches; positive scrolls down."),
+        "x" | "from_x" | "to_x" => integer("Absolute screen X coordinate across all monitors."),
+        "y" | "from_y" | "to_y" => integer("Absolute screen Y coordinate across all monitors."),
+        "delta_y" => {
+            integer("Vertical wheel notches; positive scrolls down and negative scrolls up.")
+        }
         "delta_x" => json!({
             "type": "integer",
             "default": 0,
-            "description": "Horizontal notches; positive scrolls right. Defaults to 0."
+            "description": "Horizontal wheel notches; positive scrolls right and negative scrolls left."
         }),
         "button" => json!({
             "type": "string",
             "enum": ["left", "right", "middle"],
             "default": "left",
-            "description": "Mouse button to drag with. Defaults to left."
+            "description": "Mouse button to hold while dragging. Defaults to `left`."
         }),
         "text" => json!({
             "type": "string",
-            "description": "Text to type, including newlines and tabs."
+            "description": format!("Text to enter into the focused control, including newlines and tabs. Maximum {MAX_TEXT_CHARS} characters.")
         }),
         "keys" => json!({
             "type": "array",
-            "description": "Chord keys: CTRL, SHIFT, ALT, META, ENTER, ESC, TAB, F1-F20, or one character.",
+            "description": "Keys to press together: modifiers (CTRL, SHIFT, ALT, META), ENTER, ESC, TAB, SPACE, BACKSPACE, DELETE, navigation keys, F1-F20, or single characters.",
             "minItems": 1,
             "maxItems": MAX_CHORD_KEYS,
             "items": {"type": "string"}
@@ -831,7 +833,7 @@ fn field_schema(field: &str) -> Value {
             "type": "integer",
             "minimum": 0,
             "maximum": MAX_WAIT_MS,
-            "description": "Milliseconds to wait."
+            "description": format!("Delay before the next action in milliseconds. Total wait time per call cannot exceed {MAX_TOTAL_WAIT_MS} ms.")
         }),
         _ => unreachable!("missing schema for action field `{field}`"),
     }

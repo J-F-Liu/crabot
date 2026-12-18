@@ -526,6 +526,24 @@ fn decode_stringified_args_decodes_objects_and_arrays() {
 }
 
 #[test]
+fn decode_stringified_args_handles_nullable_container_unions() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "obj": { "type": ["object", "null"] },
+            "arr": { "type": ["array", "null"], "items": { "type": "integer" } }
+        }
+    });
+    let mut args = json!({
+        "obj": r#"{"a":1}"#,
+        "arr": "[1,2]"
+    });
+    decode_stringified_args(&schema, &mut args);
+    assert_eq!(args["obj"], json!({ "a": 1 }));
+    assert_eq!(args["arr"], json!([1, 2]));
+}
+
+#[test]
 fn decode_stringified_args_recurses_into_properties_and_items() {
     let schema = json!({
         "type": "object",

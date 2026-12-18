@@ -336,13 +336,13 @@ mod shape {
         let hwnd = raw.hwnd.get() as HWND;
         // SAFETY: the handle belongs to this window.
         unsafe {
-            // Use physical pixels because the toolkit may assume another DPI.
-            let physical = frame.physical();
+            // Use native screen units because the toolkit may assume another DPI.
+            let native = frame.native();
             let wanted = (
-                pixel(physical.x),
-                pixel(physical.y),
-                pixel(physical.width),
-                pixel(physical.height),
+                pixel(native.x),
+                pixel(native.y),
+                pixel(native.width),
+                pixel(native.height),
             );
             let mut current = RECT::default();
             GetWindowRect(hwnd, &mut current);
@@ -442,15 +442,15 @@ mod shape {
             _ => return,
         };
         with_connection(|connection| {
-            // Use physical pixels because the toolkit may assume another DPI.
-            let physical = frame.physical();
+            // Use native screen units because the toolkit may assume another DPI.
+            let native = frame.native();
             let _ = connection.configure_window(
                 id,
                 &ConfigureWindowAux::new()
-                    .x(physical.x as i32)
-                    .y(physical.y as i32)
-                    .width(physical.width as u32)
-                    .height(physical.height as u32),
+                    .x(native.x as i32)
+                    .y(native.y as i32)
+                    .width(native.width as u32)
+                    .height(native.height as u32),
             );
             let _ = connection.flush();
             let Ok(cookie) = connection.get_geometry(id) else {
