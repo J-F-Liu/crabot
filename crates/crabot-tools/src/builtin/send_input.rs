@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use crate::focus::resolve_window;
 use crate::notice;
 use crate::{
-    ActionSpec, CANCEL_POLL, CANCEL_REASON, Tool, action_failure, actions_schema, cancelled_action,
+    ActionSpec, CANCEL_REASON, Tool, action_failure, actions_schema, cancelled_action,
     count_actions, lock_or_cancel, move_pointer, parse_action_list, parse_window_id,
-    pointer_location, remaining_actions,
+    pointer_location, remaining_actions, sleep_or_cancel,
 };
 
 /// Most actions accepted in one call.
@@ -764,19 +764,6 @@ fn release_keys(enigo: &mut Enigo, keys: &[Key]) -> Result<(), String> {
     match first_error {
         Some(error) => Err(error),
         None => Ok(()),
-    }
-}
-
-fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> Result<(), String> {
-    let deadline = Instant::now() + duration;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(CANCEL_REASON.into());
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(());
-        };
-        std::thread::sleep(remaining.min(CANCEL_POLL));
     }
 }
 

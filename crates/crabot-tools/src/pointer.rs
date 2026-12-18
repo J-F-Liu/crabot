@@ -162,3 +162,15 @@ impl Drop for PhysicalPixels {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::flip_y;
+
+    #[test]
+    fn flip_y_maps_bottom_left_to_top_left() {
+        assert_eq!(flip_y((100.4, 100.4), 1080.0), (100, 980));
+        assert_eq!(flip_y((0.0, 0.0), 1080.0), (0, 1080));
+        assert_eq!(flip_y((1920.0, 1080.0), 1080.0), (1920, 0));
+    }
+}

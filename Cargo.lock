@@ -1395,6 +1395,8 @@ dependencies = [
  "libc",
  "memchr",
  "objc2-app-kit",
+ "objc2-application-services",
+ "objc2-core-foundation",
  "pulldown-cmark",
  "reqwest",
  "rmcp",

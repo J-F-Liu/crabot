@@ -2,7 +2,7 @@
 //! capture, broadcast ticks, the error envelope, and the HTTP user agent.
 
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,23 @@ pub(crate) fn lock_or_cancel<'a, T>(
             Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
         }
+    }
+}
+
+/// Sleep up to `duration`, waking early to report a cancel.
+pub(crate) fn sleep_or_cancel(
+    duration: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(crate::CANCEL_REASON.into());
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        std::thread::sleep(remaining.min(CANCEL_POLL));
     }
 }
 

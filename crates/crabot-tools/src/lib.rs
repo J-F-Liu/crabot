@@ -77,7 +77,7 @@ pub use util::{
 pub(crate) use util::{
     CANCEL_POLL, MAX_CANDIDATES, action_failure, app_title, cancelled_action, count_actions,
     is_unset_text, lock_or_cancel, parse_u32_value, parse_window_id, quoted_fields,
-    remaining_actions,
+    remaining_actions, sleep_or_cancel,
 };
 
 pub use context::{current_tab_number, with_tab_scope};
