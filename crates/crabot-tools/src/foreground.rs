@@ -101,6 +101,8 @@ mod macos {
         let pid = i64::from(app.processIdentifier());
         let options =
             CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        // SAFETY: the CoreGraphics window keys are immutable constants.
+        let (owner_pid_key, number_key) = unsafe { (kCGWindowOwnerPID, kCGWindowNumber) };
         // On-screen windows come front to back.
         let windows = CGWindowListCopyWindowInfo(options, 0)?;
         for index in 0..windows.count() {
@@ -109,10 +111,10 @@ mod macos {
             let Some(entry) = (unsafe { entry.as_ref() }) else {
                 continue;
             };
-            if number(entry, kCGWindowOwnerPID) != Some(pid) {
+            if number(entry, owner_pid_key) != Some(pid) {
                 continue;
             }
-            if let Some(id) = number(entry, kCGWindowNumber) {
+            if let Some(id) = number(entry, number_key) {
                 return Some(id as u32);
             }
         }
