@@ -1,3 +1,16 @@
+# Crabot v1.5.0
+
+- **Background desktop automation (`computer_use`)** — a new built-in tool reads another window's accessibility tree and acts on its controls without moving the pointer or stealing focus: selector-based element lookup, `find`/`wait_for`, verified actions (`click`, `toggle`, `set_value`, `expand`, `collapse`), text selection, background typing and key chords, and scrolling; hung backends are retired and restarted.
+- **`screenshot` targeting and cropping** — `action: "list"` lists monitors and windows (optional `filter`, capped at 40); captures use numeric `window_id` (from listings or `process wait_window`) instead of title text, report native screen units (pixels on Windows/Linux, points on macOS, matching `send_input`), and accept a `[left, upper, right, lower]` crop rectangle; untargeted `send_input` calls now report the foreground window's id.
+- **Wider `search` and shared glob grammar** — `search` gains `output_mode` (`content`, `files_with_matches`, `count`), `type` and `multiline` filters, and path-sorted `offset`/`head_limit` paging; `search` and `find` share gitignore-style globs (bare names match anywhere, `**` recurses, `!` excludes, explicit globs re-include ignored files).
+- **Inline Markdown everywhere** — replies stay rendered while the `Ctrl+F` bar is open, plain text renders verbatim with line breaks kept, and search matches highlight inline across text, reasoning, and code blocks.
+- **Six ambient-light themes** — Midnight Graphite, Moonlit Ocean, Dusk Ember, Soft Graphite, Daylight Ocean, and Sunlit Ember, ranging from near-dark to strong daylight.
+- **`bash` and path fixes** — the interpreter's live-memory budget rises to 64MB and reports the largest scanned files on exhaustion; `/tmp` resolves to the shared system temp dir across shell, redirects, bridged commands, `process`, and file tools; custom tools convert Unix-style paths to native paths on Windows.
+- **Workspace split into crates** — tools and config move into `crabot-tools` and `crabot-config` for faster builds and GUI-free tests; `bashkit` becomes an optional default-on feature; `crate_source` falls back to the newest cached source for projects without a `Cargo.lock`.
+- **Session and UI polish** — session tab titles show the workspace folder name (truncated to 20 chars) and the window title drops it; "Fork session" is renamed "Clone session" and Review mode unchecks Workspace tree; live `ask` turns stay in the current dialog and question text is selectable; background retrying status shows indicator, hiding Retry once stopping; the recipe dropdown sizes to its content.
+
+**Full Changelog**: [`v1.4.0...v1.5.0`](https://github.com/J-F-Liu/crabot/compare/v1.4.0...v1.5.0)
+
 # Crabot v1.4.0
 
 - **Desktop automation (`send_input`)** — the agent can focus a window and drive desktop apps with ordered mouse and keyboard actions: click, double-click, right-click, move, scroll, drag, type text, press key chords, and wait. Coordinates are physical pixels across the entire virtual desktop (scaled monitors included), so `screenshot` first is the intended workflow. Before acting, the call frames the pointer's screen and the target window for two seconds, then flashes the taskbar while it runs and brings Crabot back afterwards.
@@ -17,6 +30,18 @@
 - **Other fixes** — tool guidance moved into the declarations, dropping the system prompt's Tools section (and sending a one-line default prompt when every section is off); text files normalize to LF so Windows release builds no longer bake CRLF into embedded assets; message and reasoning spacing, dialog layout, and HTML export are refreshed; the renderer picker now offers Auto, Wgpu, and Software.
 
 **Full Changelog**: [`v1.3.0...v1.4.0`](https://github.com/J-F-Liu/crabot/compare/v1.3.0...v1.4.0)
+
+# Crabot v1.3.0
+
+- **Paste images from the clipboard** — `Ctrl/Cmd+V` in the prompt editor turns a clipboard image into an image attachment, saved as a PNG under `.agent/attachments/` and sent through the same image pipeline as other attachments; clipboard text still pastes as text.
+- **Built-in `crate_source` tool** — crate lookup moves from a bundled custom command to a built-in tool: it reads `Cargo.lock` to find the local source directory of registry, git, and path dependencies without scanning the cargo cache, `name@version` picks an exact or partial locked version when several exist, and missing crates.io sources include a download URL.
+- **Whole-cargo-registry searches refused** — `search` and `bash` now refuse to scan an entire cargo registry (`registry`, `registry/src`, or a registry-id directory) instead of grinding through every cached crate's source.
+- **Status-bar Retry button** — a retry button in the status bar skips the LLM auto-retry countdown and resends the request immediately.
+- **Delete a dialog** — hovering a dialog header reveals a delete action that removes the dialog and its turns after confirmation; on an `ask` dialog the ask call and response stay and only the turns after them are removed.
+- **Auto-scroll to `ask` questions** — the conversation scrolls to a pending `ask` question and focuses its answer input when it appears or when its tab is opened.
+- **New-session "+" button** — the session tab bar ends with a "+" button that creates a new session.
+
+**Full Changelog**: [`v1.2.1...v1.3.0`](https://github.com/J-F-Liu/crabot/compare/v1.2.1...v1.3.0)
 
 # Crabot v1.2.0
 
