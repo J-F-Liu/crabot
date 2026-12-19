@@ -467,8 +467,16 @@ async fn connect_stdio(
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
+    // rmcp wraps Windows children in a JobObject, which overwrites flags set
+    // directly on the command; register CREATE_NO_WINDOW as a wrapper instead.
+    let cmd = rmcp::transport::child_process::process_wrap::tokio::CommandWrap::from(cmd);
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: no console flash.
+    let cmd = {
+        use rmcp::transport::child_process::process_wrap::tokio::CreationFlags;
+        let mut cmd = cmd;
+        cmd.wrap(CreationFlags(0x0800_0000)); // CREATE_NO_WINDOW: no console flash.
+        cmd
+    };
     // Builder forces stderr to null; `::new()` would inherit into our console.
     let transport = TokioChildProcess::builder(cmd)
         .stdin(std::process::Stdio::piped())
