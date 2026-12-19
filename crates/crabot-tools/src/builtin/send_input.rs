@@ -125,7 +125,7 @@ impl Tool for SendInputTool {
     }
 
     fn description(&self) -> &str {
-        "Execute ordered mouse and keyboard actions: clicks, pointer movement, scrolling, drags, typing, key chords, and waits. Take a `screenshot` first to choose coordinates. Coordinates are absolute across all monitors in pixels on Windows/Linux and points on macOS, matching `screenshot` geometry. Pass `window_id` from `screenshot` or `process` `wait_window` to activate the target before input; screenshots alone do not change focus. Without `window_id`, input goes to the currently focused window and the result reports that window's id, plus the new foreground when the actions move it. An empty `actions` array with `window_id` activates the window without sending input."
+        "Execute ordered mouse and keyboard actions: clicks, pointer movement, scrolling, drags, typing, key chords, and waits. Take a `screenshot` first to choose coordinates. Coordinates are absolute across all monitors in pixels on Windows/Linux and points on macOS, matching `screenshot` geometry."
     }
 
     fn schema(&self) -> Value {
@@ -798,7 +798,7 @@ fn build_schema() -> Value {
         "properties": {
             "window_id": {
                 "type": "integer",
-                "description": "Window to activate before running actions, identified by an ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. If omitted, actions use the current focus and the result reports the foreground window's id, plus the new foreground when the actions move it. Required with an empty `actions` array to activate a window without input."
+                "description": "Window to activate before executing actions, identified by an ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. Defaults to the current foreground window. Required when `actions` is empty to activate a window without sending input."
             },
             "actions": actions_schema(
                 ACTIONS,

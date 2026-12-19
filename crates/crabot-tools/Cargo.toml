@@ -55,10 +55,10 @@ rustls = { version = "0.23", default-features = false, features = [
     "logging",
 ] }
 dom_smoothie = "0.20.0"
-htmd = "0.7.0"
+htmd = "0.8.0"
 semver.workspace = true
 memchr = "2"
-bashkit = { version = "=0.23.0", optional = true, default-features = false, features = [
+bashkit = { version = "=0.24.0", optional = true, default-features = false, features = [
     "http_client",
     "realfs",
     # 0.17: crypto backend is explicit now (ring = default, aws-lc-rs = FIPS).
@@ -80,7 +80,7 @@ strum.workspace = true
 which.workspace = true
 anstyle-parse = { version = "1.0.0", default-features = false }
 # Screen capture for the `screenshot` tool; Linux builds need the PipeWire/XCB dev libs.
-xcap = "0.9.8"
+xcap = "0.10.2"
 # Percent-encode custom HTTP tool parameters in URLs.
 url = "2"
 enigo = "0.6.1"

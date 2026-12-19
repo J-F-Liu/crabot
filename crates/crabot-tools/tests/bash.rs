@@ -539,9 +539,9 @@ fn bashkit_protected_workspace_paths_are_readonly() {
         );
     }
 
-    // `rm -f` swallows remove errors; the host files must still survive.
+    // `rm -f` reports remove errors since bashkit 0.24; the host files must survive.
     let result = run_bash("rm -rf .git .agent/sessions", &tmp.path, None).unwrap();
-    assert!(!result.contains("Exit code"), "unexpected: {result}");
+    assert!(result.contains("Exit code: 1"), "unexpected: {result}");
     assert!(tmp.join(".git/config").exists());
     assert!(tmp.join(".agent/sessions/keep.jsonl").exists());
 }
@@ -639,9 +639,9 @@ fn assert_parent_link_protected(tmp: &TempDir) {
     let reads = run_bash("cat link/sessions/keep.jsonl", &tmp.path, None).unwrap();
     assert!(reads.contains("keep"), "unexpected: {reads}");
 
-    // `rm -f` swallows the refusal; the host tree must survive.
+    // `rm -f` reports the refusal since bashkit 0.24; the host tree must survive.
     let result = run_bash("rm -rf link/sessions", &tmp.path, None).unwrap();
-    assert!(!result.contains("Exit code"), "unexpected: {result}");
+    assert!(result.contains("Exit code: 1"), "unexpected: {result}");
     assert!(tmp.join(".agent/sessions/keep.jsonl").exists());
 
     for command in [

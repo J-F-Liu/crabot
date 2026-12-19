@@ -26,5 +26,7 @@ pub fn config_dir() -> PathBuf {
 /// only errors when a provider is already installed (bashkit installs this one).
 /// Tool clients call it lazily; the host may also call it once at startup.
 pub fn install_crypto_provider() {
+    // Ring is kept for build speed; aws-lc-rs is the only provider with PQ support.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
