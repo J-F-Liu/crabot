@@ -13,7 +13,7 @@ publish = false
 members = ["crates/crabot-tools", "crates/crabot-config"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/J-F-Liu/crabot"
