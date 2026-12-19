@@ -74,8 +74,8 @@ pub enum Command {
         /// Released when the countdown ends; a closed channel also ends the wait.
         go: Sender<()>,
     },
-    /// Stop framing; `refocus` brings Crabot back once the actions are over.
-    Finish { refocus: bool },
+    /// Stop framing once the actions are over.
+    Finish,
 }
 
 static COMMANDS: LazyLock<Mutex<Vec<Command>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -113,17 +113,12 @@ pub fn take_commands() -> Vec<Command> {
     std::mem::take(&mut *lock(&COMMANDS))
 }
 
-/// Closes the notice when the actions finish, fail, or are cancelled.
-pub struct Notifier {
-    /// Whether the main window should return once the actions are over.
-    refocus: bool,
-}
+/// Drop guard that closes the notice when the actions end, fail, or are cancelled.
+pub struct Notifier;
 
 impl Drop for Notifier {
     fn drop(&mut self) {
-        push(Command::Finish {
-            refocus: self.refocus,
-        });
+        push(Command::Finish);
     }
 }
 
@@ -177,8 +172,8 @@ pub fn show(frames: Vec<Frame>, cancel: &CancellationToken) -> Result<Option<Not
     }
     let (go, released) = std::sync::mpsc::channel();
     push(Command::Show { frames, go });
-    // Any early return drops the notifier, which queues `Finish`.
-    let mut notifier = Notifier { refocus: true };
+    // Queues `Finish` on drop, including on early returns.
+    let notifier = Notifier;
     let deadline = Instant::now() + SHOW_TIMEOUT;
     loop {
         if cancel.is_cancelled() {
@@ -188,7 +183,6 @@ pub fn show(frames: Vec<Frame>, cancel: &CancellationToken) -> Result<Option<Not
             Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(Some(notifier)),
             Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                 // Late frames must not cover the actions or steal their focus.
-                notifier.refocus = false;
                 tracing::warn!("the screen notice timed out; starting the actions");
                 return Ok(None);
             }

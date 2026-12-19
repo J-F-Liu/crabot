@@ -13,8 +13,8 @@ use crate::focus::resolve_window;
 use crate::notice;
 use crate::{
     ActionSpec, CANCEL_REASON, Tool, action_failure, actions_schema, cancelled_action,
-    count_actions, lock_or_cancel, move_pointer, parse_action_list, parse_window_id,
-    pointer_location, remaining_actions, sleep_or_cancel,
+    count_actions, focused_window_id, lock_or_cancel, move_pointer, parse_action_list,
+    parse_window_id, pointer_location, remaining_actions, sleep_or_cancel,
 };
 
 /// Most actions accepted in one call.
@@ -125,7 +125,7 @@ impl Tool for SendInputTool {
     }
 
     fn description(&self) -> &str {
-        "Execute ordered mouse and keyboard actions: clicks, pointer movement, scrolling, drags, typing, key chords, and waits. Take a `screenshot` first to choose coordinates. Coordinates are absolute across all monitors in pixels on Windows/Linux and points on macOS, matching `screenshot` geometry. Pass `window_id` from `screenshot` or `process` `wait_window` to activate the target before input; screenshots alone do not change focus. Without `window_id`, input goes to the currently focused window. An empty `actions` array with `window_id` activates the window without sending input."
+        "Execute ordered mouse and keyboard actions: clicks, pointer movement, scrolling, drags, typing, key chords, and waits. Take a `screenshot` first to choose coordinates. Coordinates are absolute across all monitors in pixels on Windows/Linux and points on macOS, matching `screenshot` geometry. Pass `window_id` from `screenshot` or `process` `wait_window` to activate the target before input; screenshots alone do not change focus. Without `window_id`, input goes to the currently focused window and the result reports that window's id, plus the new foreground when the actions move it. An empty `actions` array with `window_id` activates the window without sending input."
     }
 
     fn schema(&self) -> Value {
@@ -173,13 +173,21 @@ impl Tool for SendInputTool {
             target.raise(cancel)?;
             sleep_or_cancel(RAISE_SETTLE, cancel)?;
         }
+        // Report the foreground before and after untargeted input.
+        let untargeted = target.is_none();
+        let before = untargeted.then(|| focused_window_id(cancel)).flatten();
+
         perform_actions(&actions, &mut enigo, cancel)?;
 
+        let after = untargeted.then(|| focused_window_id(cancel)).flatten();
         let mut report = Vec::new();
         if let Some(focused) = focused.as_ref()
             && focused.restored
         {
             report.push(focused.line.clone());
+        }
+        if untargeted {
+            report.extend(foreground_lines(before, after));
         }
         report.push(format!(
             "Executed {} successfully.",
@@ -187,6 +195,23 @@ impl Tool for SendInputTool {
         ));
         Ok(report.join("\n"))
     }
+}
+
+/// Report the initial foreground and any subsequent focus change.
+fn foreground_lines(before: Option<u32>, after: Option<u32>) -> Vec<String> {
+    let mut lines = vec![match before {
+        Some(id) => format!("Foreground window id {id}."),
+        None => "Could not determine the foreground window id; pass `window_id` to target a \
+                 window explicitly."
+            .to_string(),
+    }];
+    if after != before {
+        lines.push(match after {
+            Some(id) => format!("Foreground window changed to id {id}."),
+            None => "Could not determine the foreground window id after the actions.".to_string(),
+        });
+    }
+    lines
 }
 
 /// Run actions in order, stopping at the first failure or cancel.
@@ -773,7 +798,7 @@ fn build_schema() -> Value {
         "properties": {
             "window_id": {
                 "type": "integer",
-                "description": "Window to activate before running actions, identified by an ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. If omitted, actions use the current focus. Required with an empty `actions` array to activate a window without input."
+                "description": "Window to activate before running actions, identified by an ID from `screenshot` or `process` `wait_window`; accepts a number or numeric string. If omitted, actions use the current focus and the result reports the foreground window's id, plus the new foreground when the actions move it. Required with an empty `actions` array to activate a window without input."
             },
             "actions": actions_schema(
                 ACTIONS,

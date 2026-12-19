@@ -135,12 +135,12 @@ fn window_label(facts: &WindowFacts) -> &str {
 #[cfg(windows)]
 fn focus_native(id: u32, _pid: u32) -> Result<(), String> {
     // xcap truncates HWND to u32; sign-extend it back to a handle.
-    foreground(id as i32 as isize, true)
+    foreground(id as i32 as isize)
 }
 
-/// Foreground a native handle; `settle` is skipped on the UI thread.
+/// Foreground a native handle.
 #[cfg(windows)]
-pub fn foreground(hwnd: isize, settle: bool) -> Result<(), String> {
+fn foreground(hwnd: isize) -> Result<(), String> {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -153,10 +153,8 @@ pub fn foreground(hwnd: isize, settle: bool) -> Result<(), String> {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
-            if settle {
-                // Restoring is asynchronous; let the window become visible first.
-                std::thread::sleep(RESTORE_SETTLE);
-            }
+            // Restoring is asynchronous; let the window become visible first.
+            std::thread::sleep(RESTORE_SETTLE);
         }
         if SetForegroundWindow(hwnd) != 0 {
             return Ok(());

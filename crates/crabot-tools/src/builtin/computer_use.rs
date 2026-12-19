@@ -1443,7 +1443,7 @@ fn checked_label(checked: bool) -> &'static str {
 
 /// Enumerate windows through XCap, keeping its ids comparable with `screenshot`.
 fn list_windows_text(cancel: &CancellationToken) -> Result<String, String> {
-    Ok(format_windows(&all_window_facts(cancel)?))
+    Ok(format_windows(&all_window_facts(cancel)?, cancel))
 }
 
 /// Resolve a selector to one element of `snapshot`.

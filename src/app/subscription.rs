@@ -206,12 +206,13 @@ fn map_event(event: Event, status: event::Status) -> Option<Message> {
 
 /// Global event subscription mapping raw OS/input events to domain [`Message`]s.
 pub(crate) fn subscription(state: &App) -> Subscription<Message> {
-    let event_sub = event::listen_with(|event, status, window| {
-        if is_main_window(window) {
-            map_event(event, status)
-        } else {
-            None
+    let event_sub = event::listen_with(|event, status, id| {
+        if is_main_window(id) {
+            return map_event(event, status);
         }
+        // The notice waits for its frames to report that they closed.
+        matches!(event, Event::Window(window::Event::Closed))
+            .then_some(Message::Notice(super::notice::NoticeEvent::Closed(id)))
     });
 
     // Only subscribe to the auto-repeat timer while an arrow is held,

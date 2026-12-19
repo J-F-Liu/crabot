@@ -34,6 +34,7 @@ mod context;
 mod coords;
 mod exec;
 mod focus;
+mod foreground;
 mod glob;
 mod guard;
 mod http;
@@ -176,9 +177,8 @@ pub(crate) use {
     tool::CAPTURE_GRACE,
 };
 
-// ── focus ───────────────────────────────────────────────────────────
-#[cfg(windows)]
-pub use focus::foreground;
+// ── foreground ──────────────────────────────────────────────────────
+pub(crate) use foreground::focused_window_id;
 
 // ── pointer ─────────────────────────────────────────────────────────
 pub(crate) use pointer::{move_pointer, pointer_location};

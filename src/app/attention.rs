@@ -28,6 +28,18 @@ pub(crate) enum Owner {
 /// The owner of the outstanding request, so one feature cannot cancel another's.
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
+/// Flash the taskbar once, replacing any outstanding request.
+fn flash(main: window::Id) -> Task<Message> {
+    #[cfg(windows)]
+    {
+        window::run(main, win32::flash).discard()
+    }
+    #[cfg(not(windows))]
+    {
+        window::request_user_attention(main, Some(window::UserAttention::Informational))
+    }
+}
+
 /// Raise attention for an unfocused window.
 pub(crate) fn raise(
     main: window::Id,
@@ -39,23 +51,18 @@ pub(crate) fn raise(
         return Task::none();
     }
     *crabot::lock(&OWNER) = Some(owner);
-    // Windows flashes only the taskbar button: once, or repeatedly until focus.
-    #[cfg(windows)]
-    return match attention {
-        Attention::Flash => window::run(main, win32::flash).discard(),
+    match attention {
+        Attention::Flash => flash(main),
+        // Windows flashes only the taskbar button; elsewhere the dock or taskbar bounces.
         Attention::UntilFocused => {
-            window::request_user_attention(main, Some(window::UserAttention::Informational))
+            let level = if cfg!(windows) {
+                window::UserAttention::Informational
+            } else {
+                window::UserAttention::Critical
+            };
+            window::request_user_attention(main, Some(level))
         }
-    };
-    // Elsewhere the dock or taskbar bounces once, or repeats until focus.
-    #[cfg(not(windows))]
-    window::request_user_attention(
-        main,
-        Some(match attention {
-            Attention::Flash => window::UserAttention::Informational,
-            Attention::UntilFocused => window::UserAttention::Critical,
-        }),
-    )
+    }
 }
 
 /// Drop the request `owner` raised; anyone else's request is left alone.
@@ -68,6 +75,23 @@ pub(crate) fn clear(main: window::Id, owner: Owner) -> Task<Message> {
         *current = None;
     }
     window::request_user_attention(main, None)
+}
+
+/// Drop `owner`'s request, leaving one flash when the window is unfocused.
+pub(crate) fn clear_and_flash(
+    main: window::Id,
+    owner: Owner,
+    window_focused: bool,
+) -> Task<Message> {
+    if !owned_by(owner) {
+        return Task::none();
+    }
+    let cue = if window_focused {
+        Task::none()
+    } else {
+        flash(main)
+    };
+    clear(main, owner).chain(cue)
 }
 
 /// Whether `owner` has an outstanding request.

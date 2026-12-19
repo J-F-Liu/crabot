@@ -431,8 +431,8 @@ fn list_targets(cancel: &CancellationToken, window_filter: Option<&str>) -> Resu
         Ok(windows) => {
             let facts: Vec<WindowFacts> = windows.iter().map(window_facts).collect();
             match window_filter {
-                Some(filter) => format_windows_matching(&facts, filter),
-                None => format_windows(&facts),
+                Some(filter) => format_windows_matching(&facts, filter, cancel),
+                None => format_windows(&facts, cancel),
             }
         }
         Err(error) => format!(
@@ -517,7 +517,7 @@ fn capture_window(id: u32, cancel: &CancellationToken) -> Result<Capture, String
     }
     let windows = Window::all().map_err(|error| format!("Failed to enumerate windows: {error}"))?;
     let facts: Vec<WindowFacts> = windows.iter().map(window_facts).collect();
-    let index = select_window(&facts, id)?;
+    let index = select_window(&facts, id, cancel)?;
     if cancel.is_cancelled() {
         return Err(CANCEL_REASON.into());
     }
@@ -599,11 +599,15 @@ fn select_monitor(facts: &[MonitorFacts], query: &str) -> Result<usize, String> 
     }
 }
 
-fn select_window(facts: &[WindowFacts], id: u32) -> Result<usize, String> {
+fn select_window(
+    facts: &[WindowFacts],
+    id: u32,
+    cancel: &CancellationToken,
+) -> Result<usize, String> {
     let Some(index) = facts.iter().position(|facts| facts.id == id) else {
         return Err(format!(
             "No window with id {id}; current windows:\n{}",
-            format_windows(facts)
+            format_windows(facts, cancel)
         ));
     };
     let window = &facts[index];

@@ -124,6 +124,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "libc",
     "NSRunningApplication",
     "NSEvent",
+    "NSWorkspace",
 ] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFNumber", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFNumber",
+    "CFString",
+    "CFArray",
+    "CFDictionary",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGWindow"] }

@@ -1,7 +1,7 @@
 //! UI state for the frames shown before `send_input`.
-//! Closing the frames and releasing the waiting tool happen in one update.
+//! Frame closure releases the waiting tool, with a timeout fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -13,10 +13,10 @@ use crabot::tools::notice::{self, Command, Frame};
 use super::attention::{self, Attention, Owner};
 use super::{App, Message};
 
-/// How long the closed frames get to disappear before the main window returns.
-const RESTORE_SETTLE: Duration = Duration::from_millis(80);
 /// Re-place frames after monitor/DPI changes settle.
 const SETTLE_DELAYS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1500)];
+/// Longest wait for the closed frames to report back before the actions start.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Messages routed to the notice state machine.
 #[derive(Debug, Clone)]
@@ -29,8 +29,10 @@ pub(crate) enum NoticeEvent {
     Countdown(u64),
     /// Re-apply the frame geometry after the window manager settled it.
     Settle(u64),
-    /// Give the main window the foreground after the frames close.
-    FocusMain(u64),
+    /// A frame window finished closing.
+    Closed(window::Id),
+    /// Release the waiting call when a frame never reports closing.
+    ReleaseTimeout(u64),
 }
 
 #[derive(Default)]
@@ -39,7 +41,9 @@ pub(crate) struct NoticeState {
     frames: HashMap<window::Id, Frame>,
     /// Frame windows still being created.
     opening: usize,
-    /// Invalidates stale countdowns and focus requests.
+    /// Frame windows the countdown closed, not yet reported as closed.
+    closing: HashSet<window::Id>,
+    /// Invalidates stale countdowns and timeouts.
     generation: u64,
     /// Releases the waiting tool call when the countdown ends.
     go: Option<Sender<()>>,
@@ -74,7 +78,7 @@ pub(crate) fn update(app: &mut App, event: NoticeEvent) -> Task<Message> {
                 .fold(Task::none(), |task, command| {
                     let next = match command {
                         Command::Show { frames, go } => show(app, frames, go),
-                        Command::Finish { refocus } => finish(app, refocus),
+                        Command::Finish => finish(app),
                     };
                     task.chain(next)
                 })
@@ -82,7 +86,8 @@ pub(crate) fn update(app: &mut App, event: NoticeEvent) -> Task<Message> {
         NoticeEvent::Opened(id) => opened(app, id),
         NoticeEvent::Countdown(generation) => countdown(app, generation),
         NoticeEvent::Settle(generation) => settle(app, generation),
-        NoticeEvent::FocusMain(generation) => focus_main(app, generation),
+        NoticeEvent::Closed(id) => closed(app, id),
+        NoticeEvent::ReleaseTimeout(generation) => release_timeout(app, generation),
     }
 }
 
@@ -90,7 +95,8 @@ pub(crate) fn update(app: &mut App, event: NoticeEvent) -> Task<Message> {
 fn show(app: &mut App, frames: Vec<Frame>, go: Sender<()>) -> Task<Message> {
     app.notice.generation += 1;
     app.notice.go = Some(go);
-    let mut tasks = vec![close(app)];
+    let (_, close_task) = close(app);
+    let mut tasks = vec![close_task];
     for frame in frames {
         let (id, opened) = window::open(overlay_settings(&frame));
         app.notice.frames.insert(id, frame);
@@ -136,12 +142,40 @@ fn settle(app: &mut App, generation: u64) -> Task<Message> {
     )
 }
 
-/// Close the frame and release the waiting actions.
+/// Close the frames and release the waiting actions once they are gone.
 fn countdown(app: &mut App, generation: u64) -> Task<Message> {
     if !app.notice.is_live(generation) {
         return Task::none();
     }
-    Task::batch([close(app), release(app)])
+    let (closing, close_task) = close(app);
+    if closing.is_empty() {
+        return Task::batch([close_task, release(app)]);
+    }
+    app.notice.closing = closing;
+    // A missing `Closed` event must not stall the call.
+    Task::batch([
+        close_task,
+        after(CLOSE_TIMEOUT, NoticeEvent::ReleaseTimeout(generation)),
+    ])
+}
+
+/// A frame window closed: release the actions once every frame is gone.
+fn closed(app: &mut App, id: window::Id) -> Task<Message> {
+    let was_closing = app.notice.closing.remove(&id);
+    if was_closing && app.notice.closing.is_empty() && app.notice.go.is_some() {
+        release(app)
+    } else {
+        Task::none()
+    }
+}
+
+/// The frames did not report back in time; start the actions anyway.
+fn release_timeout(app: &mut App, generation: u64) -> Task<Message> {
+    if !app.notice.is_live(generation) {
+        return Task::none();
+    }
+    app.notice.closing.clear();
+    release(app)
 }
 
 /// Start the taskbar flash and release the waiting call.
@@ -164,62 +198,25 @@ fn release(app: &mut App) -> Task<Message> {
     )
 }
 
-/// The actions ended: stop flashing and bring the main window back.
-fn finish(app: &mut App, refocus: bool) -> Task<Message> {
+/// The actions ended: close the frames and leave one cue, without taking focus.
+fn finish(app: &mut App) -> Task<Message> {
     // Invalidate a countdown still pending for this call.
     app.notice.generation += 1;
     app.notice.go = None;
-    let generation = app.notice.generation;
-    let main = app.main_window;
-    let mut tasks = vec![close(app), attention::clear(main, Owner::Notice)];
-    if refocus {
-        // Let the frames disappear before the main window comes back.
-        tasks.push(window::minimize(main, false));
-        tasks.push(after(RESTORE_SETTLE, NoticeEvent::FocusMain(generation)));
-    }
-    Task::batch(tasks)
-}
-
-/// Bring the main window back; Windows needs its native foreground path.
-fn focus_main(app: &App, generation: u64) -> Task<Message> {
-    // A newer notice owns the screen; leave its target in front.
-    if generation != app.notice.generation {
-        return Task::none();
-    }
-    let id = app.main_window;
-    #[cfg(windows)]
-    {
-        window::run(id, activate).discard()
-    }
-    #[cfg(not(windows))]
-    {
-        window::gain_focus(id)
-    }
-}
-
-/// Activate the window from its native handle, logging a refusal.
-#[cfg(windows)]
-fn activate(window: &dyn window::Window) {
-    use iced::window::raw_window_handle::RawWindowHandle;
-
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    if let RawWindowHandle::Win32(raw) = handle.as_raw()
-        && let Err(error) = crabot::tools::foreground(raw.hwnd.get(), false)
-    {
-        tracing::debug!("could not bring the main window back: {error}");
-    }
+    let (_, close_task) = close(app);
+    Task::batch([
+        close_task,
+        attention::clear_and_flash(app.main_window, Owner::Notice, app.layout.window_focused),
+    ])
 }
 
 /// Close every frame window, keeping the state ready for the next notice.
-fn close(app: &mut App) -> Task<Message> {
+fn close(app: &mut App) -> (HashSet<window::Id>, Task<Message>) {
     app.notice.opening = 0;
-    Task::batch(
-        std::mem::take(&mut app.notice.frames)
-            .into_keys()
-            .map(window::close),
-    )
+    app.notice.closing.clear();
+    let closing: HashSet<_> = std::mem::take(&mut app.notice.frames).into_keys().collect();
+    let task = Task::batch(closing.iter().copied().map(window::close));
+    (closing, task)
 }
 
 /// Native Wayland cannot clip frames; X11/XWayland and other backends can.

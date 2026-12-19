@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use xcap::Window;
 
 use crate::coords::UNIT;
-use crate::{DISPLAY_HINT, await_worker};
+use crate::{DISPLAY_HINT, await_worker, focused_window_id};
 
 /// A screen rectangle in pixels; callers name the coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,7 +107,7 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// Enumerate every window's facts on a bounded worker.
 pub(crate) fn all_window_facts(cancel: &CancellationToken) -> Result<Vec<WindowFacts>, String> {
     await_worker(
-        move || {
+        || {
             let windows =
                 Window::all().map_err(|error| format!("Failed to enumerate windows: {error}"))?;
             Ok(windows.iter().map(window_facts).collect())
@@ -177,8 +177,8 @@ pub(crate) fn position_text(position: Option<(i32, i32)>) -> String {
         .unwrap_or_default()
 }
 
-/// One `id … "title"` line for window listings.
-fn window_line(facts: &WindowFacts) -> String {
+/// One `id … "title"` line for window listings, marking `focused`.
+fn window_line(facts: &WindowFacts, focused: Option<u32>) -> String {
     let mut line = format!(
         "  id {} \"{}\"{}",
         facts.id,
@@ -189,6 +189,9 @@ fn window_line(facts: &WindowFacts) -> String {
     line.push_str(&format!(", {}x{} {UNIT}", facts.width, facts.height));
     if facts.is_minimized() {
         line.push_str(", minimized");
+    }
+    if focused == Some(facts.id) {
+        line.push_str(", focused");
     }
     line
 }
@@ -202,16 +205,24 @@ pub(crate) fn window_list_header(filter: Option<&str>) -> String {
 }
 
 /// Human-readable window listing: header plus up to `MAX_LISTED_WINDOWS` lines.
-pub(crate) fn format_windows(facts: &[WindowFacts]) -> String {
-    format_window_listing(facts, None)
+pub(crate) fn format_windows(facts: &[WindowFacts], cancel: &CancellationToken) -> String {
+    format_window_listing(facts, None, focused_window_id(cancel))
 }
 
 /// Window listing filtered by a case-insensitive title/app substring.
-pub(crate) fn format_windows_matching(facts: &[WindowFacts], filter: &str) -> String {
-    format_window_listing(facts, Some(filter))
+pub(crate) fn format_windows_matching(
+    facts: &[WindowFacts],
+    filter: &str,
+    cancel: &CancellationToken,
+) -> String {
+    format_window_listing(facts, Some(filter), focused_window_id(cancel))
 }
 
-fn format_window_listing(facts: &[WindowFacts], filter: Option<&str>) -> String {
+fn format_window_listing(
+    facts: &[WindowFacts],
+    filter: Option<&str>,
+    focused: Option<u32>,
+) -> String {
     let needle = filter.map(str::to_lowercase);
     let listed = listed_windows(facts, needle.as_deref());
     let empty_note = if filter.is_some() && facts.iter().any(has_window_name) {
@@ -219,7 +230,7 @@ fn format_window_listing(facts: &[WindowFacts], filter: Option<&str>) -> String 
     } else {
         "(none found; on macOS, grant Screen Recording permission)"
     };
-    format_window_list(&listed, &window_list_header(filter), empty_note)
+    format_window_list(&listed, &window_list_header(filter), empty_note, focused)
 }
 
 fn listed_windows<'a>(facts: &'a [WindowFacts], needle: Option<&str>) -> Vec<&'a WindowFacts> {
@@ -240,7 +251,12 @@ fn has_window_name(facts: &WindowFacts) -> bool {
     !facts.title.is_empty() || !facts.app.is_empty()
 }
 
-fn format_window_list(listed: &[&WindowFacts], header: &str, empty_note: &str) -> String {
+fn format_window_list(
+    listed: &[&WindowFacts],
+    header: &str,
+    empty_note: &str,
+    focused: Option<u32>,
+) -> String {
     if listed.is_empty() {
         return format!("{header}:\n  {empty_note}");
     }
@@ -249,7 +265,7 @@ fn format_window_list(listed: &[&WindowFacts], header: &str, empty_note: &str) -
         listed
             .iter()
             .take(MAX_LISTED_WINDOWS)
-            .map(|facts| window_line(facts)),
+            .map(|facts| window_line(facts, focused)),
     );
     if listed.len() > MAX_LISTED_WINDOWS {
         lines.push(format!(
