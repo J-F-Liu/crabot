@@ -31,6 +31,7 @@ impl PartialEq for FilepathEntry {
     }
 }
 
+use crate::app::conversation::{ensure_current_listed, refresh_session_list};
 use crate::app::{App, ConversationEvent, FocusedTarget, Message, PromptEvent};
 
 /// Today's local date in the format shown in the Date field.
@@ -470,12 +471,13 @@ fn session_list_task(app: &mut App, path: PathBuf, reuse_cache: bool) -> Task<Me
         Some(entries) if reuse_cache => {
             app.conversation.session_list = entries;
             app.conversation.session_list_loading = false;
+            ensure_current_listed(app);
             Task::none()
         }
         _ => {
             app.conversation.session_list.clear();
             app.conversation.session_list_loading = true;
-            crate::app::conversation::refresh_session_list(path)
+            refresh_session_list(path)
         }
     }
 }

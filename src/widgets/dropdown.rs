@@ -188,6 +188,10 @@ where
     on_open: Option<Message>,
     /// Optional predicate: returns `true` if the item at this index is a non-selectable header.
     item_is_header: Option<Box<dyn Fn(usize) -> bool + 'a>>,
+    /// Optional predicate: selecting the item at this index keeps the menu open.
+    item_keeps_open: Option<Box<dyn Fn(usize) -> bool + 'a>>,
+    /// Optional predicate: the item at this index is disabled (muted, non-selectable).
+    item_disabled: Option<Box<dyn Fn(usize) -> bool + 'a>>,
     /// Font used for header items (usually a bold variant).
     header_font: Option<Font>,
     /// Left-padding for non-header items, in logical pixels.
@@ -265,6 +269,8 @@ where
             style: Box::new(|_, _| Style::default()),
             on_open: None,
             item_is_header: None,
+            item_keeps_open: None,
+            item_disabled: None,
             header_font: None,
             item_indent: 0.0,
             _renderer: PhantomData,
@@ -310,6 +316,18 @@ where
     /// Provide a predicate that marks certain items as non-selectable headers.
     pub fn item_is_header(mut self, f: impl Fn(usize) -> bool + 'a) -> Self {
         self.item_is_header = Some(Box::new(f));
+        self
+    }
+
+    /// Provide a predicate that marks items whose selection keeps the menu open.
+    pub fn item_keeps_open(mut self, f: impl Fn(usize) -> bool + 'a) -> Self {
+        self.item_keeps_open = Some(Box::new(f));
+        self
+    }
+
+    /// Provide a predicate that marks items as disabled (muted, non-selectable).
+    pub fn item_disabled(mut self, f: impl Fn(usize) -> bool + 'a) -> Self {
+        self.item_disabled = Some(Box::new(f));
         self
     }
 
@@ -630,6 +648,8 @@ where
                 is_dragging_scrollbar: &mut state.is_dragging_scrollbar,
                 scrollbar_drag_offset: &mut state.scrollbar_drag_offset,
                 is_header: self.item_is_header.as_deref(),
+                keeps_open: self.item_keeps_open.as_deref(),
+                disabled: self.item_disabled.as_deref(),
                 header_font: self.header_font,
                 item_indent: self.item_indent,
             }))]
@@ -672,6 +692,10 @@ struct Overlay<'a, T, Message> {
     scrollbar_drag_offset: &'a mut f32,
     /// Optional predicate: `true` if the item at this index is a header.
     is_header: Option<&'a dyn Fn(usize) -> bool>,
+    /// Optional predicate: `true` if selecting the item at this index keeps the menu open.
+    keeps_open: Option<&'a dyn Fn(usize) -> bool>,
+    /// Optional predicate: `true` if the item at this index is disabled.
+    disabled: Option<&'a dyn Fn(usize) -> bool>,
     /// Font for header items (typically a bold variant).
     header_font: Option<Font>,
     /// Left-indent for non-header items, in logical pixels.
@@ -689,29 +713,45 @@ impl<'a, T, Message> Overlay<'a, T, Message> {
         self.option_height() * self.options.len() as f32
     }
 
-    /// Advance `idx` forward past any header items.  Returns `option_count - 1`
-    /// if all remaining items are headers.
-    fn skip_headers_forward(&self, mut idx: usize, option_count: usize) -> usize {
-        while idx < option_count && self.is_header.is_some_and(|f| f(idx)) {
+    /// Whether the item at `idx` can be selected (in range, not a header or disabled).
+    fn is_selectable(&self, idx: usize) -> bool {
+        idx < self.options.len()
+            && !self.is_header.is_some_and(|f| f(idx))
+            && !self.disabled.is_some_and(|f| f(idx))
+    }
+
+    /// Advance `idx` forward past non-selectable items, clamping to the last one.
+    fn skip_non_selectable_forward(&self, mut idx: usize) -> usize {
+        let last = self.options.len().saturating_sub(1);
+        while idx < last && !self.is_selectable(idx) {
             idx += 1;
         }
-        if idx >= option_count {
-            idx = option_count - 1;
+        idx.min(last)
+    }
+
+    /// Retreat `idx` backward past non-selectable items.
+    fn skip_non_selectable_backward(&self, mut idx: usize) -> usize {
+        while idx > 0 && !self.is_selectable(idx) {
+            idx -= 1;
+        }
+        if !self.is_selectable(idx) {
+            idx = self.skip_non_selectable_forward(idx + 1);
         }
         idx
     }
 
-    /// Retreat `idx` backward past any header items.
-    fn skip_headers_backward(&self, mut idx: usize) -> usize {
-        while idx > 0 && self.is_header.is_some_and(|f| f(idx)) {
-            idx = idx.saturating_sub(1);
+    /// Publish selection, keeping the menu open only for `keeps_open` rows.
+    fn select(&mut self, idx: usize, option: T, shell: &mut Shell<'_, Message>) {
+        if self.keeps_open.is_some_and(|f| f(idx)) {
+            // The list may grow at this row; drop the stale highlight.
+            *self.hovered_option = None;
+        } else {
+            *self.is_open = false;
+            *self.is_dragging_scrollbar = false;
         }
-        // If idx is still a header (happens when idx == 0 is a header),
-        // move forward to the first non-header item instead.
-        if self.is_header.is_some_and(|f| f(idx)) {
-            idx = self.skip_headers_forward(idx + 1, self.options.len());
-        }
-        idx
+        shell.publish((self.on_select)(option));
+        shell.request_redraw();
+        shell.capture_event();
     }
 }
 
@@ -762,16 +802,12 @@ where
                     }
                 }
                 // Priority 3: clicking on an option selects it.
-                if cursor.is_over(bounds)
-                    && let Some(idx) = *self.hovered_option
-                    && let Some(option) = self.options.get(idx)
-                {
-                    // Ignore clicks on header items.
-                    if !self.is_header.is_some_and(|f| f(idx)) {
-                        *self.is_open = false;
-                        *self.is_dragging_scrollbar = false;
-                        shell.publish((self.on_select)(option.clone()));
-                        shell.capture_event();
+                if let Some(pos) = cursor.position_in(bounds) {
+                    let idx = ((pos.y + *self.scroll_offset) / option_height) as usize;
+                    if let Some(option) = self.options.get(idx).cloned()
+                        && self.is_selectable(idx)
+                    {
+                        self.select(idx, option, shell);
                     }
                 }
             }
@@ -804,12 +840,10 @@ where
                     // `position_in` returns coordinates relative to `bounds`,
                     // so `pos.y` is already relative to the menu top.
                     let idx = ((pos.y + *self.scroll_offset) / option_height) as usize;
-                    // Skip header items when hovering — they're not selectable.
-                    if idx < self.options.len()
-                        && *self.hovered_option != Some(idx)
-                        && !self.is_header.is_some_and(|f| f(idx))
-                    {
-                        *self.hovered_option = Some(idx);
+                    // Skip non-selectable items when hovering; clear a stale highlight.
+                    let hovered = self.is_selectable(idx).then_some(idx);
+                    if *self.hovered_option != hovered {
+                        *self.hovered_option = hovered;
                         shell.request_redraw();
                     }
                 }
@@ -844,7 +878,7 @@ where
                             None => 0,
                             Some(idx) => (idx + 1).min(option_count - 1),
                         };
-                        let new_idx = self.skip_headers_forward(start, option_count);
+                        let new_idx = self.skip_non_selectable_forward(start);
                         *self.hovered_option = Some(new_idx);
                         scroll_to_option(
                             self.scroll_offset,
@@ -861,7 +895,7 @@ where
                             None => option_count - 1,
                             Some(idx) => idx.saturating_sub(1),
                         };
-                        let new_idx = self.skip_headers_backward(start);
+                        let new_idx = self.skip_non_selectable_backward(start);
                         *self.hovered_option = Some(new_idx);
                         scroll_to_option(
                             self.scroll_offset,
@@ -878,7 +912,7 @@ where
                             None => 0,
                             Some(idx) => (idx + page_steps).min(option_count - 1),
                         };
-                        let new_idx = self.skip_headers_forward(start, option_count);
+                        let new_idx = self.skip_non_selectable_forward(start);
                         *self.hovered_option = Some(new_idx);
                         scroll_to_option(
                             self.scroll_offset,
@@ -895,7 +929,7 @@ where
                             None => option_count - 1,
                             Some(idx) => idx.saturating_sub(page_steps),
                         };
-                        let new_idx = self.skip_headers_backward(start);
+                        let new_idx = self.skip_non_selectable_backward(start);
                         *self.hovered_option = Some(new_idx);
                         scroll_to_option(
                             self.scroll_offset,
@@ -908,8 +942,8 @@ where
                         shell.capture_event();
                     }
                     keyboard::Key::Named(Named::Home) => {
-                        let new_idx = self.skip_headers_forward(0, option_count);
-                        *self.hovered_option = Some(new_idx.min(option_count - 1));
+                        let new_idx = self.skip_non_selectable_forward(0);
+                        *self.hovered_option = Some(new_idx);
                         *self.scroll_offset = 0.0;
                         shell.request_redraw();
                         shell.capture_event();
@@ -922,16 +956,10 @@ where
                     }
                     keyboard::Key::Named(Named::Enter) => {
                         if let Some(idx) = *self.hovered_option
-                            && let Some(option) = self.options.get(idx)
+                            && let Some(option) = self.options.get(idx).cloned()
+                            && self.is_selectable(idx)
                         {
-                            // Ignore Enter on header items.
-                            if !self.is_header.is_some_and(|f| f(idx)) {
-                                *self.is_open = false;
-                                *self.is_dragging_scrollbar = false;
-                                shell.publish((self.on_select)(option.clone()));
-                                shell.request_redraw();
-                                shell.capture_event();
-                            }
+                            self.select(idx, option, shell);
                         }
                     }
                     keyboard::Key::Named(Named::Escape) => {
@@ -1006,7 +1034,9 @@ where
                 };
 
                 let is_header_item = self.is_header.is_some_and(|f| f(i));
-                let is_hovered = !is_header_item && *self.hovered_option == Some(i);
+                let is_disabled_item = self.disabled.is_some_and(|f| f(i));
+                let is_hovered =
+                    !is_header_item && !is_disabled_item && *self.hovered_option == Some(i);
 
                 if is_hovered {
                     renderer.fill_quad(
@@ -1025,6 +1055,8 @@ where
 
                 let text_color = if is_hovered {
                     style.selected_text_color
+                } else if is_disabled_item {
+                    theme::color_muted()
                 } else {
                     style.text_color
                 };

@@ -23,7 +23,10 @@ use crate::system;
 use crate::tools::process;
 use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
 use crate::views::export;
-use crate::views::session_list::{SessionEntry, insert_listed_entry};
+use crate::views::session_list::{
+    SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
+    mark_loading, relabel_actions, restore_load_earlier,
+};
 use crate::views::session_tabs::TAB_SCROLL_STEP;
 use crate::views::{self, ASK_INPUT, SCROLL_STEP, reveal_ask, scroll_to_end};
 
@@ -158,7 +161,10 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             return close_tab(app, number);
         }
         ConversationEvent::AskAction(action) => return ask_action(app, action),
-        ConversationEvent::SessionListLoaded(workspace, entries) => {
+        ConversationEvent::SessionListLoaded(workspace, mut entries) => {
+            // The scan may predate a language switch, so relabel before storing.
+            let lang = app.settings.language;
+            relabel_actions(&mut entries, lang);
             if workspace == app.prompt.workspace.1 {
                 app.conversation.session_list = entries.clone();
                 app.conversation.session_list_loading = false;
@@ -166,6 +172,20 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             app.conversation
                 .session_list_cache
                 .insert(workspace, entries);
+            ensure_current_listed(app);
+        }
+        ConversationEvent::EarlierSessionsLoaded(workspace, batch) => {
+            let lang = app.settings.language;
+            if let Some(batch) = batch {
+                update_session_lists(app, &workspace, |list| {
+                    append_older_entries(list, &batch, lang);
+                });
+                ensure_current_listed(app);
+            } else {
+                update_session_lists(app, &workspace, |list| {
+                    restore_load_earlier(list, lang);
+                });
+            }
         }
         ConversationEvent::WorkspaceContentReady(scan) => {
             // Only apply if the workspace hasn't changed while the scan was in flight.
@@ -624,7 +644,13 @@ fn collapse_tool_turns(tab: &mut SessionTab, dialog_index: Option<usize>) {
     }
 }
 
-fn load_session(app: &mut App, entry: views::session_list::SessionEntry) -> Task<Message> {
+fn load_session(app: &mut App, entry: SessionEntry) -> Task<Message> {
+    if let Some(before) = entry.load_before() {
+        return load_earlier_sessions(app, before.to_owned());
+    }
+    if !entry.is_session() {
+        return Task::none();
+    }
     // If the session is already open in a tab, just switch to it.
     if let Some(existing) = app
         .conversation
@@ -671,6 +697,50 @@ fn load_session(app: &mut App, entry: views::session_list::SessionEntry) -> Task
     restore_viewing_tab(app, app.conversation.viewing)
 }
 
+/// Load the next batch of older months into the session dropdown.
+fn load_earlier_sessions(app: &mut App, before: String) -> Task<Message> {
+    let workspace = app.prompt.workspace.1.clone();
+    let lang = app.settings.language;
+    // Repeat clicks and stale snapshots find no clickable row to swap.
+    if !mark_loading(&mut app.conversation.session_list, &before, lang) {
+        return Task::none();
+    }
+    if let Some(cached) = app.conversation.session_list_cache.get_mut(&workspace) {
+        mark_loading(cached, &before, lang);
+    }
+    Task::perform(
+        async move {
+            let path = workspace.clone();
+            let label = workspace.display().to_string();
+            let batch = tokio::task::spawn_blocking(move || fetch_older_entries(&path, &before))
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!(workspace = %label, "older session scan failed: {err}");
+                })
+                .ok();
+            (workspace, batch)
+        },
+        |(workspace, batch)| {
+            Message::Conversation(ConversationEvent::EarlierSessionsLoaded(workspace, batch))
+        },
+    )
+}
+
+/// Apply `f` to the active session list when it shows `workspace`, and to its cache.
+fn update_session_lists(app: &mut App, workspace: &Path, f: impl Fn(&mut Vec<SessionEntry>)) {
+    if workspace == app.prompt.workspace.1 {
+        f(&mut app.conversation.session_list);
+    }
+    if let Some(cached) = app.conversation.session_list_cache.get_mut(workspace) {
+        f(cached);
+    }
+}
+
+/// Ensure the viewing session is listed in the picker and its workspace cache.
+pub(crate) fn ensure_current_listed(app: &mut App) {
+    surface_session_in_list(app, app.conversation.viewing);
+}
+
 fn navigate_session(app: &mut App, up: bool) -> Task<Message> {
     let viewing_is_streaming = app.conversation.viewing_is_streaming();
     let list_empty = app.conversation.session_list.is_empty();
@@ -692,7 +762,7 @@ fn navigate_session(app: &mut App, up: bool) -> Task<Message> {
         .iter()
         .position(|entry| entry.id == app.conversation.viewing().session.id);
 
-    // Find the next non-header entry, wrapping around the list.
+    // Find the next session entry, wrapping around the list.
     let next_idx = |idx: usize, up: bool| -> Option<usize> {
         let len = app.conversation.session_list.len();
         let step = |i: usize| {
@@ -705,12 +775,12 @@ fn navigate_session(app: &mut App, up: bool) -> Task<Message> {
         let start = step(idx);
         let mut i = start;
         loop {
-            if !app.conversation.session_list[i].is_header {
+            if app.conversation.session_list[i].is_session() {
                 return Some(i);
             }
             i = step(i);
             if i == start {
-                return None; // all entries are headers
+                return None; // no sessions to navigate to
             }
         }
     };
@@ -1236,26 +1306,18 @@ fn prepare_session_tab(
 /// Record the session in its workspace's list cache once, and surface it in
 /// the active session list when its workspace matches the prompt's.
 fn surface_session_in_list(app: &mut App, tab_pos: usize) {
-    let Some(entry) = SessionEntry::from_session(&app.conversation.session_tabs[tab_pos].session)
-    else {
+    let session = &app.conversation.session_tabs[tab_pos].session;
+    let Some(entry) = SessionEntry::from_session(session) else {
         return;
     };
-    let ws = app.conversation.session_tabs[tab_pos]
-        .session
-        .workspace
-        .clone();
-    let cached = app
-        .conversation
+    let workspace = session.workspace.clone();
+    app.conversation
         .session_list_cache
-        .entry(ws.clone())
+        .entry(workspace.clone())
         .or_default();
-    if cached.contains(&entry) {
-        return;
-    }
-    insert_listed_entry(cached, entry.clone());
-    if ws == app.prompt.workspace.1 && !app.conversation.session_list.contains(&entry) {
-        insert_listed_entry(&mut app.conversation.session_list, entry);
-    }
+    update_session_lists(app, &workspace, |list| {
+        insert_listed_entry(list, entry.clone());
+    });
 }
 
 /// Prepare and launch an LLM dialog stream for the given tab.
@@ -1385,12 +1447,9 @@ pub(crate) fn refresh_session_list(workspace: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             let path = workspace.clone();
-            let entries = tokio::task::spawn_blocking(move || {
-                crate::views::session_list::list_entries(&path)
-            })
-            .await
-            .unwrap_or(Ok(Vec::new()))
-            .unwrap_or_default();
+            let entries = tokio::task::spawn_blocking(move || list_entries(&path))
+                .await
+                .unwrap_or_default();
             (workspace, entries)
         },
         |(workspace, entries)| {

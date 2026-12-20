@@ -5,6 +5,7 @@ use iced::Task;
 use crate::app::{App, Message, ModelSettingsEvent, session_state, tool_state};
 use crate::tools;
 use crate::views::model_config;
+use crate::views::session_list::relabel_actions;
 use crate::views::settings::{
     self, SettingsTab,
     about::{AboutEvent, HOMEPAGE, UpdateCheck},
@@ -72,6 +73,10 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
         SettingsEvent::SetLanguage(lang) => {
             app.settings_dialog.update(event);
             app.settings.language = lang;
+            relabel_actions(&mut app.conversation.session_list, lang);
+            for entries in app.conversation.session_list_cache.values_mut() {
+                relabel_actions(entries, lang);
+            }
         }
         SettingsEvent::SetThemePreset(preset) => {
             app.settings_dialog.update(event);

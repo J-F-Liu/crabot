@@ -1257,7 +1257,7 @@ impl Session {
         if !self.workspace.is_dir() {
             return None;
         }
-        let base = self.workspace.join(".agent").join("sessions");
+        let base = sessions_dir(&self.workspace);
         let year_month = year_month_from_id(&self.id);
         Some(base.join(&year_month).join(format!("{}.jsonl", self.id)))
     }
@@ -1774,6 +1774,11 @@ fn is_jsonl(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "jsonl")
 }
 
+/// Workspace session store directory.
+fn sessions_dir(workspace: &Path) -> PathBuf {
+    workspace.join(".agent").join("sessions")
+}
+
 /// Extract YYYY-MM from a session id (format: YYYYMMDD-HHMMSS).
 pub fn year_month_from_id(id: &str) -> String {
     if id.len() >= 6 {
@@ -1783,61 +1788,71 @@ pub fn year_month_from_id(id: &str) -> String {
     }
 }
 
-/// List JSONL session paths for a workspace (newest first). Scans `month`
-/// (`YYYY-MM`) or the last 3 months, plus the flat base directory.
-pub fn list_session_paths(workspace: &Path, month: Option<&str>) -> Result<Vec<PathBuf>, String> {
-    let base = workspace.join(".agent").join("sessions");
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
+/// Months scanned initially and loaded per "Load earlier…" batch.
+pub const MONTHS_PER_BATCH: usize = 3;
 
-    // Year-month subdirectories to scan (None = last 3 months).
-    let year_months: Vec<String> = match month {
+/// The `count` most recent calendar months as `YYYY-MM`, newest first.
+pub fn recent_months(count: usize) -> Vec<String> {
+    let now = chrono::Local::now();
+    let current = now.year() * 12 + now.month() as i32 - 1;
+    (0..count)
+        .map(|i| {
+            let index = current - i as i32;
+            format!(
+                "{:04}-{:02}",
+                index.div_euclid(12),
+                index.rem_euclid(12) + 1
+            )
+        })
+        .collect()
+}
+
+/// Whether `name` is a `YYYY-MM` month directory name.
+fn is_year_month(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 7
+        && b[4] == b'-'
+        && b[..4].iter().chain(&b[5..]).all(u8::is_ascii_digit)
+        && matches!((b[5] - b'0') * 10 + (b[6] - b'0'), 1..=12)
+}
+
+/// Existing `YYYY-MM` session month directories for a workspace, newest first.
+pub fn list_session_months(workspace: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir(workspace)) else {
+        return Vec::new();
+    };
+    let mut months: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_year_month(name))
+        .collect();
+    months.sort_unstable_by(|a, b| b.cmp(a));
+    months
+}
+
+/// List JSONL session paths newest-first for `month` (`YYYY-MM`), or the last
+/// [`MONTHS_PER_BATCH`] calendar months when `month` is `None`.
+pub fn list_session_paths(workspace: &Path, month: Option<&str>) -> Vec<PathBuf> {
+    let base = sessions_dir(workspace);
+    let months = match month {
         Some(month) => vec![month.to_string()],
-        None => {
-            let now = chrono::Local::now();
-            let (year, current_month) = (now.year(), now.month());
-            (0..3i32)
-                .map(|i| {
-                    let mut m = current_month as i32 - i;
-                    let mut y = year;
-                    while m <= 0 {
-                        m += 12;
-                        y -= 1;
-                    }
-                    format!("{:04}-{:02}", y, m)
-                })
-                .collect()
-        }
+        None => recent_months(MONTHS_PER_BATCH),
     };
 
-    // Deduplicate by session id; the flat base may shadow a month directory.
-    let mut seen: HashMap<String, PathBuf> = HashMap::new();
-
-    fn collect_into(dir: &Path, seen: &mut HashMap<String, PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+    let mut paths = Vec::new();
+    for month in &months {
+        let Ok(entries) = std::fs::read_dir(base.join(month)) else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_jsonl(&path) {
-                continue;
-            }
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            seen.insert(stem.to_string(), path);
-        }
+        paths.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| is_jsonl(path)),
+        );
     }
-
-    for ym in &year_months {
-        let dir = base.join(ym);
-        if dir.is_dir() {
-            collect_into(&dir, &mut seen);
-        }
-    }
-    // Older JSONL sessions may sit directly under the base directory.
-    collect_into(&base, &mut seen);
-
-    let mut paths: Vec<PathBuf> = seen.into_values().collect();
-    paths.sort_by(|a, b| b.file_stem().cmp(&a.file_stem())); // newest first by id
-    Ok(paths)
+    paths.sort_unstable_by(|a, b| b.file_stem().cmp(&a.file_stem()));
+    paths.dedup_by(|a, b| a.file_stem() == b.file_stem());
+    paths
 }

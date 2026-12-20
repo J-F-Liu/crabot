@@ -22,7 +22,10 @@ use prompt::FilepathEntry;
 
 use crate::views::{
     DividerState, PanePinned, PaneSection, PaneSections, center_pane, divider, left_pane,
-    right_pane, session_list::SessionEntry, theme, tool_list::ToolListState,
+    right_pane,
+    session_list::{OlderSessions, SessionEntry},
+    theme,
+    tool_list::ToolListState,
 };
 use crate::widgets::selection_scope::selection_scope;
 use crate::widgets::textarea::{self, TextArea};
@@ -577,6 +580,8 @@ pub(crate) enum ConversationEvent {
     LoadSession(SessionEntry),
     /// A finished workspace session-list scan, tagged with the workspace it scanned.
     SessionListLoaded(PathBuf, Vec<SessionEntry>),
+    /// Older-month batch finished off-thread; `None` clears loading without changing the list.
+    EarlierSessionsLoaded(PathBuf, Option<OlderSessions>),
     /// A finished off-thread AGENTS.md scan, tagged with the workspace it scanned.
     WorkspaceContentReady(Box<prompt::WorkspaceScan>),
     /// A prepared task-tool spawn whose blocking workspace scan finished — the

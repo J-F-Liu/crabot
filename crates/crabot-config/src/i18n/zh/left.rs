@@ -45,6 +45,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("No workspace selected.", "未选择工作区。"),
     // ── session picker (session_list.rs) ──
     ("Session", "会话"),
+    ("Load earlier…", "加载更早…"),
     // ── model config (model_config.rs) ──
     ("Open Settings", "打开设置"),
     ("Thinking Level", "思考级别"),

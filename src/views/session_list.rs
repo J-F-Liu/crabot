@@ -1,14 +1,37 @@
 use iced::{
-    Alignment, Element, Fill, Font, Widget, font,
+    Alignment, Element, Fill, Widget,
     widget::{button, column, container, row, text},
 };
 
+use crabot::i18n::Lang;
+use crabot::session::{
+    MONTHS_PER_BATCH, list_session_months, list_session_paths, recent_months, year_month_from_id,
+};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::ConversationEvent;
 use crate::widgets::dropdown::DropDown;
+
+use super::tool_message::bold_font;
+
+/// Translation keys for load-earlier rows.
+const LOAD_EARLIER_LABEL: &str = "Load earlier…";
+const LOADING_LABEL: &str = "Loading…";
+
+/// What a [`SessionEntry`] row represents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionEntryKind {
+    /// A real session file.
+    Session,
+    /// A non-selectable year-month header.
+    Header,
+    /// Trailing action loading months older than `before`.
+    LoadEarlier { before: String },
+    /// Non-selectable stand-in for [`SessionEntryKind::LoadEarlier`] while its scan runs.
+    LoadingEarlier { before: String },
+}
 
 /// Lightweight session metadata for dropdown listing.
 #[derive(Debug, Clone)]
@@ -18,30 +41,95 @@ pub(crate) struct SessionEntry {
     pub path: PathBuf,
     /// Year-month label derived from the session id (e.g. "2026-07").
     pub year_month: String,
-    /// `true` when this entry is a non-selectable year-month header.
-    pub is_header: bool,
+    kind: SessionEntryKind,
 }
 
 impl SessionEntry {
-    /// Create a year-month header entry for grouping sessions in the dropdown.
-    fn header(label: &str) -> Self {
-        Self {
-            id: String::new(),
-            title: label.to_string(),
-            path: PathBuf::new(),
-            year_month: label.to_string(),
-            is_header: true,
+    pub(crate) fn is_session(&self) -> bool {
+        matches!(self.kind, SessionEntryKind::Session)
+    }
+
+    fn is_header(&self) -> bool {
+        matches!(self.kind, SessionEntryKind::Header)
+    }
+
+    fn is_load_earlier(&self) -> bool {
+        matches!(self.kind, SessionEntryKind::LoadEarlier { .. })
+    }
+
+    fn is_loading_earlier(&self) -> bool {
+        matches!(self.kind, SessionEntryKind::LoadingEarlier { .. })
+    }
+
+    /// Whether the row is the trailing load-earlier action (pending or not).
+    fn is_action(&self) -> bool {
+        self.action_before().is_some()
+    }
+
+    /// Exclusive cutoff month of a clickable load-earlier action.
+    pub(crate) fn load_before(&self) -> Option<&str> {
+        match &self.kind {
+            SessionEntryKind::LoadEarlier { before } => Some(before),
+            _ => None,
         }
     }
 
-    /// Create a session entry for a session file; the year-month derives from the id.
+    /// Exclusive cutoff month of either action kind.
+    fn action_before(&self) -> Option<&str> {
+        match &self.kind {
+            SessionEntryKind::LoadEarlier { before }
+            | SessionEntryKind::LoadingEarlier { before } => Some(before),
+            _ => None,
+        }
+    }
+
+    /// Empty row shared by headers and actions.
+    fn row(title: String, year_month: String, kind: SessionEntryKind) -> Self {
+        Self {
+            id: String::new(),
+            title,
+            path: PathBuf::new(),
+            year_month,
+            kind,
+        }
+    }
+
+    /// Create a year-month header entry.
+    fn header(label: &str) -> Self {
+        let label = label.to_string();
+        Self::row(label.clone(), label, SessionEntryKind::Header)
+    }
+
+    /// Trailing action; the title is a key relabeled on arrival.
+    fn load_earlier(before: &str) -> Self {
+        Self::row(
+            LOAD_EARLIER_LABEL.to_string(),
+            String::new(),
+            SessionEntryKind::LoadEarlier {
+                before: before.to_string(),
+            },
+        )
+    }
+
+    /// Non-selectable row shown while an older-month scan runs.
+    fn loading_earlier(before: &str, lang: Lang) -> Self {
+        Self::row(
+            lang.tr(LOADING_LABEL).to_string(),
+            String::new(),
+            SessionEntryKind::LoadingEarlier {
+                before: before.to_string(),
+            },
+        )
+    }
+
+    /// Create a session entry; the year-month derives from the id.
     pub(crate) fn session(id: String, title: String, path: PathBuf) -> Self {
         Self {
-            year_month: crabot::session::year_month_from_id(&id),
+            year_month: year_month_from_id(&id),
             id,
             title,
             path,
-            is_header: false,
+            kind: SessionEntryKind::Session,
         }
     }
 
@@ -57,39 +145,72 @@ impl SessionEntry {
 
 impl std::fmt::Display for SessionEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_header {
-            write!(f, "{}", self.title)
-        } else if self.title.is_empty() {
-            write!(f, "{}", self.id)
-        } else {
-            write!(f, "{} — {}", self.id, self.title)
+        match self.kind {
+            SessionEntryKind::Session if self.title.is_empty() => write!(f, "{}", self.id),
+            SessionEntryKind::Session => write!(f, "{} — {}", self.id, self.title),
+            SessionEntryKind::Header
+            | SessionEntryKind::LoadEarlier { .. }
+            | SessionEntryKind::LoadingEarlier { .. } => write!(f, "{}", self.title),
         }
     }
 }
 
 impl PartialEq for SessionEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.kind == other.kind
     }
+}
+
+/// Build the session picker dropdown over a borrowed option list.
+fn session_dropdown<'a>(
+    session_options: &'a [SessionEntry],
+    current_session_id: &str,
+    running: bool,
+    lang: Lang,
+) -> Element<'a, ConversationEvent> {
+    let selected = session_options
+        .iter()
+        .find(|e| e.is_session() && e.id == current_session_id);
+
+    let list = DropDown::new(session_options, selected, ConversationEvent::LoadSession)
+        .placeholder(lang.tr("New session"))
+        .width(Fill)
+        .menu_width(600.0)
+        .text_size(14.0)
+        .item_is_header(move |i| session_options.get(i).is_some_and(SessionEntry::is_header))
+        .item_keeps_open(move |i| {
+            session_options
+                .get(i)
+                .is_some_and(SessionEntry::is_load_earlier)
+        })
+        .item_disabled(move |i| {
+            session_options
+                .get(i)
+                .is_some_and(SessionEntry::is_loading_earlier)
+        })
+        .header_font(bold_font())
+        .item_indent(16.0)
+        .on_open(ConversationEvent::SessionPickerFocused);
+    // A running session keeps the muted look but stays pickable.
+    let list = if running {
+        list.style(crate::views::muted_dropdown_style)
+    } else {
+        list.style(crate::views::secondary_dropdown_style)
+    };
+
+    container(list).boxed()
 }
 
 pub(crate) fn session_view<'a>(
     session_options: &'a [SessionEntry],
-    current_session_id: &'a str,
+    current_session_id: &str,
     running: bool,
     loading: bool,
-    lang: crabot::i18n::Lang,
+    lang: Lang,
 ) -> Element<'a, ConversationEvent> {
-    let selected = session_options.iter().find(|e| e.id == current_session_id);
-
-    let header_font = Font {
-        weight: font::Weight::Bold,
-        ..Font::DEFAULT
-    };
-
     let picker: Element<'a, ConversationEvent> = if loading {
         container(
-            text(lang.tr("Loading…"))
+            text(lang.tr(LOADING_LABEL))
                 .size(13)
                 .color(crate::views::theme::color_muted()),
         )
@@ -98,27 +219,12 @@ pub(crate) fn session_view<'a>(
         .padding([5, 8])
         .boxed()
     } else {
-        let list = DropDown::new(session_options, selected, ConversationEvent::LoadSession)
-            .width(Fill)
-            .menu_width(600.0)
-            .text_size(14.0)
-            .item_is_header(|i| session_options.get(i).is_some_and(|e| e.is_header))
-            .header_font(header_font)
-            .item_indent(16.0)
-            .on_open(ConversationEvent::SessionPickerFocused);
-        // A running session keeps the muted look but stays pickable.
-        let list = if running {
-            list.style(crate::views::muted_dropdown_style)
-        } else {
-            list.style(crate::views::secondary_dropdown_style)
-        };
-
-        container(list).boxed()
+        session_dropdown(session_options, current_session_id, running, lang)
     };
 
     column![
         row![
-            text(lang.tr("Session")).size(14).font(header_font),
+            text(lang.tr("Session")).size(14).font(bold_font()),
             picker,
             button(text(lang.tr("New")).size(13).align_x(Alignment::Center))
                 .on_press(ConversationEvent::NewSession)
@@ -147,47 +253,164 @@ fn read_meta(path: &Path) -> Option<SessionMeta> {
     serde_json::from_str(&first).ok()
 }
 
-/// List session metadata for a workspace, skipping unreadable/corrupt files.
-/// Groups entries by year-month and inserts header entries between groups.
-pub(crate) fn list_entries(workspace: &Path) -> Result<Vec<SessionEntry>, String> {
-    let paths = crabot::session::list_session_paths(workspace, None)?;
-    let mut entries: Vec<SessionEntry> = paths
-        .into_iter()
+/// Session entries for `months`, newest first, deduplicated by id.
+fn sessions_in_months(workspace: &Path, months: &[String]) -> Vec<SessionEntry> {
+    let mut entries: Vec<SessionEntry> = months
+        .iter()
+        .flat_map(|month| list_session_paths(workspace, Some(month)))
         .filter_map(|path| {
             let meta = read_meta(&path)?;
             Some(SessionEntry::session(meta.id, meta.title, path))
         })
         .collect();
-
-    // Sort by id descending (chronological order), then insert year-month headers.
     entries.sort_by(|a, b| b.id.cmp(&a.id));
+    entries.dedup_by(|a, b| a.id == b.id);
+    entries
+}
 
-    let mut grouped: Vec<SessionEntry> = Vec::new();
-    let mut last_ym: Option<String> = None;
+/// Insert a year-month header before each group of id-sorted entries.
+fn group_entries(entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
+    let mut grouped = Vec::with_capacity(entries.len() + 4);
+    let mut last_ym = String::new();
     for entry in entries {
-        if last_ym.as_ref() != Some(&entry.year_month) {
+        if entry.year_month != last_ym {
             grouped.push(SessionEntry::header(&entry.year_month));
-            last_ym = Some(entry.year_month.clone());
+            last_ym.clone_from(&entry.year_month);
         }
         grouped.push(entry);
     }
-
-    Ok(grouped)
+    grouped
 }
 
-/// Insert an entry into its year-month group (as built by [`list_entries`]),
-/// keeping ids newest-first; insert at the top when the group is missing.
+/// Existing month directories strictly older than `before`, newest first.
+fn older_months(workspace: &Path, before: &str) -> Vec<String> {
+    list_session_months(workspace)
+        .into_iter()
+        .filter(|month| month.as_str() < before)
+        .collect()
+}
+
+/// List the initial month batch plus a "Load earlier…" action while older months exist.
+pub(crate) fn list_entries(workspace: &Path) -> Vec<SessionEntry> {
+    let months = recent_months(MONTHS_PER_BATCH);
+    let mut grouped = group_entries(sessions_in_months(workspace, &months));
+    if let Some(cutoff) = months.last()
+        && !older_months(workspace, cutoff).is_empty()
+    {
+        grouped.push(SessionEntry::load_earlier(cutoff));
+    }
+    grouped
+}
+
+/// Result of an older-month scan, appended by the UI thread.
+#[derive(Debug, Clone)]
+pub(crate) struct OlderSessions {
+    /// Cutoff month of the action that requested this batch.
+    pub(crate) before: String,
+    /// Ungrouped session entries, newest first.
+    pub(crate) sessions: Vec<SessionEntry>,
+    /// Cutoff for a follow-up action when older months remain.
+    pub(crate) next_before: Option<String>,
+}
+
+/// Load the next batch of months older than `before`.
+pub(crate) fn fetch_older_entries(workspace: &Path, before: &str) -> OlderSessions {
+    let older = older_months(workspace, before);
+    let (batch, rest) = older.split_at(older.len().min(MONTHS_PER_BATCH));
+    let next_before = if rest.is_empty() {
+        None
+    } else {
+        batch.last().cloned()
+    };
+    OlderSessions {
+        before: before.to_string(),
+        sessions: sessions_in_months(workspace, batch),
+        next_before,
+    }
+}
+
+/// Append an older batch, ignoring stale results.
+pub(crate) fn append_older_entries(
+    list: &mut Vec<SessionEntry>,
+    batch: &OlderSessions,
+    lang: Lang,
+) {
+    if !list
+        .iter()
+        .any(|entry| entry.action_before() == Some(batch.before.as_str()))
+    {
+        return;
+    }
+    list.retain(|entry| !entry.is_action());
+    for entry in &batch.sessions {
+        insert_listed_entry(list, entry.clone());
+    }
+    if let Some(next) = &batch.next_before {
+        list.push(SessionEntry::load_earlier(next));
+    }
+    relabel_actions(list, lang);
+}
+
+/// Swap the matching `LoadEarlier` row for a loading row while its scan runs.
+/// Returns `false` when the row is gone or already loading.
+pub(crate) fn mark_loading(list: &mut [SessionEntry], before: &str, lang: Lang) -> bool {
+    let Some(index) = list
+        .iter()
+        .position(|entry| entry.load_before() == Some(before))
+    else {
+        return false;
+    };
+    list[index] = SessionEntry::loading_earlier(before, lang);
+    true
+}
+
+/// Swap a loading row back to its clickable action, e.g. after a failed scan.
+pub(crate) fn restore_load_earlier(list: &mut [SessionEntry], lang: Lang) {
+    for entry in list.iter_mut() {
+        if let SessionEntryKind::LoadingEarlier { before } = &mut entry.kind {
+            let before = std::mem::take(before);
+            entry.kind = SessionEntryKind::LoadEarlier { before };
+        }
+    }
+    relabel_actions(list, lang);
+}
+
+/// Update load-earlier labels after a language switch.
+pub(crate) fn relabel_actions(entries: &mut [SessionEntry], lang: Lang) {
+    for entry in entries.iter_mut() {
+        match &entry.kind {
+            SessionEntryKind::LoadEarlier { .. } => {
+                entry.title = lang.tr(LOAD_EARLIER_LABEL).to_string();
+            }
+            SessionEntryKind::LoadingEarlier { .. } => {
+                entry.title = lang.tr(LOADING_LABEL).to_string();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Insert an entry into its year-month group, creating the group in order if missing.
 pub(crate) fn insert_listed_entry(list: &mut Vec<SessionEntry>, entry: SessionEntry) {
+    if list.contains(&entry) {
+        return;
+    }
     let Some(header) = list
         .iter()
-        .position(|e| e.is_header && e.year_month == entry.year_month)
+        .position(|e| e.is_header() && e.year_month == entry.year_month)
     else {
-        list.insert(0, entry);
+        let pos = list
+            .iter()
+            .position(|e| e.is_header() && e.year_month < entry.year_month)
+            .or_else(|| list.iter().position(SessionEntry::is_action))
+            .unwrap_or(list.len());
+        list.insert(pos, SessionEntry::header(&entry.year_month));
+        list.insert(pos + 1, entry);
         return;
     };
     let end = list[header + 1..]
         .iter()
-        .position(|e| e.is_header)
+        .position(|e| e.is_header())
         .map_or(list.len(), |off| header + 1 + off);
     let pos = list[header + 1..end]
         .iter()

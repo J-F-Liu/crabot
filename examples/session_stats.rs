@@ -196,15 +196,7 @@ fn main() {
     let mut paths: Vec<PathBuf> = Vec::new();
     for workspace in &workspaces {
         let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.clone());
-        match session::list_session_paths(&workspace, Some(&target_month)) {
-            Ok(found) => paths.extend(found),
-            Err(e) => {
-                eprintln!(
-                    "Warning: cannot list sessions in {} — {e}",
-                    workspace.display()
-                );
-            }
-        }
+        paths.extend(session::list_session_paths(&workspace, Some(&target_month)));
     }
 
     if paths.is_empty() {
@@ -228,7 +220,7 @@ fn main() {
             }
         };
 
-        // Skip flat-dir JSONL files from other months.
+        // Skip files whose id falls outside the target month.
         if session::year_month_from_id(&session.id) != target_month {
             continue;
         }

@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use common::TempDir;
 use crabot::chat::{ToolResult, TurnBody};
 use crabot::model::ModelConfig;
-use crabot::session::{RENEW_HINT_PROMPT, Session, SessionRecord, list_session_paths};
+use crabot::session::{
+    RENEW_HINT_PROMPT, Session, SessionRecord, list_session_months, list_session_paths,
+    recent_months,
+};
 use crabot::tools::FileAccess;
 use genai::chat::{
     ChatMessage, ChatRole, ContentPart, MessageContent, Tool as GenaiTool, ToolCall, ToolResponse,
@@ -203,10 +206,7 @@ fn first_run_finalizes_identity() {
         path.file_stem().unwrap().to_str(),
         Some(session.id.as_str())
     );
-    assert_eq!(
-        list_session_paths(&session.workspace, None).unwrap(),
-        vec![path]
-    );
+    assert_eq!(list_session_paths(&session.workspace, None), vec![path]);
 
     // Later runs keep the finalized identity.
     let (id, created) = (session.id.clone(), session.created_at);
@@ -245,7 +245,7 @@ fn loaded_session_keeps_its_identity() {
     loaded.push_message(ChatMessage::assistant("reply"));
     loaded.save().expect("append");
     assert_eq!(loaded.save_path().unwrap(), path);
-    assert_eq!(list_session_paths(&ws, None).unwrap().len(), 1);
+    assert_eq!(list_session_paths(&ws, None).len(), 1);
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn loads_only_jsonl_and_recovers_without_meta() {
     // Unsupported sidecars are ignored by the picker and rejected by the loader.
     std::fs::write(path.with_extension("json"), "{}").unwrap();
     std::fs::write(path.with_extension("txt"), "not a session").unwrap();
-    let listed = list_session_paths(&ws, None).expect("list");
+    let listed = list_session_paths(&ws, None);
     let names: Vec<_> = listed
         .iter()
         .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
@@ -962,4 +962,42 @@ fn pop_last_turn_drops_empty_dialogs() {
     assert!(session.pop_last_turn().is_some());
     assert!(session.pop_last_turn().is_none());
     assert!(session.is_empty());
+}
+
+#[test]
+fn session_list_scans_month_dirs_not_root() {
+    let (_tmp, ws) = temp_workspace();
+    let months = recent_months(3);
+    assert_eq!(months.len(), 3);
+    assert!(months.windows(2).all(|pair| pair[0] > pair[1]));
+    let current = months[0].clone();
+
+    // A saved session lands in its YYYY-MM directory.
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    session.id = format!("{}15-120000", current.replace('-', ""));
+    session.push_message(ChatMessage::user("hello"));
+    session.save().expect("save");
+    let month_file = session.save_path().unwrap();
+    assert_eq!(list_session_paths(&ws, None), vec![month_file.clone()]);
+
+    // Loose JSONL files directly under .agent/sessions are ignored.
+    let root = ws.join(".agent").join("sessions");
+    let loose = root.join("20200101-000000.jsonl");
+    std::fs::write(&loose, "{}").unwrap();
+    assert_eq!(list_session_paths(&ws, None), vec![month_file.clone()]);
+
+    // Older month directories are discoverable, newest first, ignoring non-month names.
+    let old_dir = root.join("2020-01");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let old_file = old_dir.join("old.jsonl");
+    std::fs::write(&old_file, "{}").unwrap();
+    assert_eq!(list_session_paths(&ws, Some("2020-01")), vec![old_file]);
+    std::fs::create_dir_all(root.join("2019-12")).unwrap();
+    std::fs::create_dir_all(root.join("not-a-month")).unwrap();
+    std::fs::create_dir_all(root.join("2020-13")).unwrap();
+    assert_eq!(
+        list_session_months(&ws),
+        vec![current, "2020-01".to_string(), "2019-12".to_string()]
+    );
 }
