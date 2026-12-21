@@ -1,7 +1,7 @@
 use iced::{Task, widget, window};
 
 use crabot::HashSetExt;
-use crabot::chat::{Turn, TurnBody};
+use crabot::chat::{Turn, TurnBody, markdown_to_plain};
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
 use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserPrompt, WorkMode};
@@ -90,8 +90,8 @@ fn pin_scroll_then(
         .map(Message::Conversation)
 }
 
-/// Toggle a turn's Markdown source view; `None` clears every turn.
-pub(crate) fn toggle_markdown_source(app: &App, turn: Option<usize>) -> Task<Message> {
+/// Show raw Markdown source for `turn`, or clear all source views when `None`.
+pub(crate) fn set_markdown_source(app: &App, turn: Option<usize>) -> Task<Message> {
     pin_scroll_then(app, move |tab_number| {
         ConversationEvent::ApplyMarkdownSource(tab_number, turn)
     })
@@ -118,8 +118,13 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             close_header_menu(app);
             return iced::clipboard::write(localized_header_title(app)).discard();
         }
-        ConversationEvent::CopyCode(code) => {
-            return iced::clipboard::write(code).discard();
+        ConversationEvent::Copy { text, markdown } => {
+            let text = if markdown {
+                markdown_to_plain(&text)
+            } else {
+                text
+            };
+            return iced::clipboard::write(text).discard();
         }
         ConversationEvent::ResendSessionHistory => {
             close_header_menu(app);
@@ -229,20 +234,18 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             tab.search.invalidate_offsets();
             app.layout.focused = None;
         }
-        ConversationEvent::ToggleMarkdownSource(turn) => {
-            return toggle_markdown_source(app, Some(turn));
+        ConversationEvent::ShowMarkdownSource(turn) => {
+            return set_markdown_source(app, Some(turn));
         }
         ConversationEvent::ApplyMarkdownSource(tab_number, turn) => {
             if app.conversation.viewing_tab_number() != tab_number {
                 return Task::none();
             }
             let tab = app.conversation.viewing_mut();
-            match turn {
-                Some(turn) => {
-                    let show = !tab.markdown_source_turns.contains(&turn);
-                    tab.markdown_source_turns.set(turn, show);
-                }
-                None => tab.markdown_source_turns.clear(),
+            if let Some(turn) = turn {
+                tab.markdown_source_turns.insert(turn);
+            } else {
+                tab.markdown_source_turns.clear();
             }
             tab.search.invalidate_offsets();
         }

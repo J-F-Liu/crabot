@@ -129,7 +129,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for DoubleClick<'_, Messag
             let click = mouse::Click::new(position, mouse::Button::Left, state.previous_click);
             if click.kind() == mouse::click::Kind::Double {
                 shell.publish(self.message.clone());
-                // The view swaps after a toggle; restart the click sequence.
+                // The source view replaces the Markdown; restart the sequence.
                 state.previous_click = None;
             } else {
                 state.previous_click = Some(click);

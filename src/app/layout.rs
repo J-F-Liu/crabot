@@ -187,7 +187,7 @@ fn escape(app: &mut App) -> Task<Message> {
         return views::search_bar::update_on(views::SearchEvent::ToggleSearch, tab, tab_number)
             .map(Message::Conversation);
     } else if !app.conversation.viewing().markdown_source_turns.is_empty() {
-        return conversation::toggle_markdown_source(app, None);
+        return conversation::set_markdown_source(app, None);
     }
     Task::none()
 }

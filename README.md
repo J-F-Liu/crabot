@@ -109,7 +109,8 @@ To keep context lean, a few habits help:
 | Gesture                 | Action                                                                                     |
 | ----------------------- | ------------------------------------------------------------------------------------------ |
 | Drag across a message   | Select rendered Markdown or plain text (`Ctrl+C` copies it)                                |
-| Double-click Markdown   | Show or hide its raw source as selectable text (double-click again to switch back)         |
+| Hover a message block   | Click its top-right copy icon to copy visible text (raw source in source view)             |
+| Double-click Markdown   | Show its raw source as selectable text (`Esc` returns to rendered Markdown)                |
 | Drag files onto the app | Attach them to the next prompt                                                             |
 | `Ctrl+Click` a link     | Open the link in your default browser                                                      |
 

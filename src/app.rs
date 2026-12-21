@@ -594,9 +594,9 @@ pub(crate) enum ConversationEvent {
     /// be injected or launched.
     SendWithFreshTree(Box<conversation::PendingSend>),
     ToggleTurnExpand(usize, usize),
-    /// Pin the viewport, then toggle a turn between rendered Markdown and raw source.
-    ToggleMarkdownSource(usize),
-    /// (tab number, turn index) — apply the Markdown source toggle; `None` clears all.
+    /// Pin the viewport, then show a turn as raw selectable Markdown source.
+    ShowMarkdownSource(usize),
+    /// (tab number, turn index) — apply the source view change; `None` clears all.
     ApplyMarkdownSource(usize, Option<usize>),
     /// Toggle the inline preview for a file attachment.
     ToggleAttachmentPreview(String, AttachmentKind),
@@ -636,8 +636,11 @@ pub(crate) enum ConversationEvent {
     /// Close the currently-viewed tab (Ctrl+W).
     CloseCurrentTab,
     CopySessionTitle,
-    /// Copy a Markdown code block to the clipboard.
-    CopyCode(String),
+    /// Copy text to the clipboard; `markdown` strips Markdown syntax first.
+    Copy {
+        text: String,
+        markdown: bool,
+    },
     /// Export the current session to an HTML file (opens a save dialog).
     ExportSessionHtml,
     /// Result of the HTML export.
@@ -705,8 +708,6 @@ pub(crate) enum LeftPaneEvent {
 #[derive(Clone)]
 pub(crate) enum CenterPaneEvent {
     Conversation(ConversationEvent),
-    /// The copy button of a Markdown code block was clicked.
-    CopyCode(String),
     SessionViewScrolled(Viewport),
     LinkClicked(String),
     /// Tab bar scrollable viewport changed.
@@ -1380,9 +1381,6 @@ impl App {
             )
             .map(|event| match event {
                 CenterPaneEvent::Conversation(e) => Message::Conversation(e),
-                CenterPaneEvent::CopyCode(code) => {
-                    Message::Conversation(ConversationEvent::CopyCode(code))
-                }
                 CenterPaneEvent::SessionViewScrolled(vp) => {
                     Message::Layout(LayoutEvent::SessionViewScrolled(vp))
                 }

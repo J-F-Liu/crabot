@@ -2,7 +2,7 @@
 
 use crabot::chat::{
     attachment_marker_items, attachment_marker_message, is_plain_text, markdown_options,
-    markdown_source, replace_emoji,
+    markdown_source, markdown_to_plain, replace_emoji,
 };
 use crabot::user::{AttachmentKind, UserAttachment};
 use pulldown_cmark::{Event, Parser};
@@ -99,6 +99,70 @@ fn ignores_windows_paths_and_scheme_less() {
     assert_eq!(
         markdown_source("check www.example.com"),
         "check www.example.com"
+    );
+}
+
+#[test]
+fn markdown_to_plain_keeps_visible_text() {
+    assert_eq!(
+        markdown_to_plain("**bold** and *em* with `code`"),
+        "bold and em with code"
+    );
+    assert_eq!(
+        markdown_to_plain("[click](https://x.com) here"),
+        "click here"
+    );
+    assert_eq!(
+        markdown_to_plain("go to https://x.com now"),
+        "go to https://x.com now"
+    );
+    assert_eq!(markdown_to_plain("# Title\n\nBody"), "Title\nBody");
+    assert_eq!(markdown_to_plain("- a\n- b"), "- a\n- b");
+    assert_eq!(
+        markdown_to_plain("- [x] done\n- [ ] todo"),
+        "- [x] done\n- [ ] todo"
+    );
+    assert_eq!(markdown_to_plain("```rust\nlet x = 1;\n```"), "let x = 1;");
+    assert_eq!(
+        markdown_to_plain("| a | b |\n|---|---|\n| 1 | 2 |"),
+        "a\tb\n1\t2"
+    );
+    assert_eq!(markdown_to_plain("first\nsecond"), "first\nsecond");
+    assert_eq!(markdown_to_plain(""), "");
+}
+
+#[test]
+fn markdown_to_plain_preserves_list_structure() {
+    assert_eq!(
+        markdown_to_plain("- a\n  - b\n    - c\n- d"),
+        "- a\n  - b\n    - c\n- d"
+    );
+    assert_eq!(
+        markdown_to_plain("1. one\n2. two\n   1. sub\n3. three"),
+        "1. one\n2. two\n  1. sub\n3. three"
+    );
+    assert_eq!(markdown_to_plain("3. three\n4. four"), "3. three\n4. four");
+    assert_eq!(
+        markdown_to_plain("- a\n  1. one\n  2. two\n- b"),
+        "- a\n  1. one\n  2. two\n- b"
+    );
+    assert_eq!(
+        markdown_to_plain("- [x] done\n  - [ ] sub"),
+        "- [x] done\n  - [ ] sub"
+    );
+}
+
+#[test]
+fn markdown_to_plain_skips_hidden_and_keeps_code_whitespace() {
+    assert_eq!(markdown_to_plain("---\ntitle: x\n---\n\nbody"), "body");
+    assert_eq!(markdown_to_plain("+++\ntitle = \"x\"\n+++\n\nbody"), "body");
+    assert_eq!(
+        markdown_to_plain("```\n    indented\n        deeper\n```"),
+        "    indented\n        deeper"
+    );
+    assert_eq!(
+        markdown_to_plain("Summary:\n\n- a\n- b"),
+        "Summary:\n- a\n- b"
     );
 }
 

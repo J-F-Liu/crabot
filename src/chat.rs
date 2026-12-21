@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -806,6 +807,65 @@ pub fn is_plain_text(text: &str) -> bool {
     }
     // One line with a URL is worth the Markdown path; line breaks win otherwise.
     rebuilt.contains('\n') || LINK_FINDER.links(&rebuilt).next().is_none()
+}
+
+/// Strip Markdown syntax, keeping the visible text: formatting markers and link
+/// URLs are dropped, blocks become newlines, and nested lists are indented.
+/// Parses the same preprocessed source as the renderer.
+pub fn markdown_to_plain(text: &str) -> String {
+    let source = markdown_source(text);
+    let mut out = String::with_capacity(source.len());
+    // Per open list: next ordered number, or `None` for an unordered list.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut metadata = false;
+    for event in Parser::new_ext(&source, markdown_options()) {
+        if metadata {
+            metadata = !matches!(event, Event::End(TagEnd::MetadataBlock(_)));
+            continue;
+        }
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => metadata = true,
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                push_plain_newline(&mut out);
+                for _ in 1..lists.len() {
+                    out.push_str("  ");
+                }
+                match lists.last_mut() {
+                    Some(Some(next)) => {
+                        let _ = write!(out, "{next}. ");
+                        *next += 1;
+                    }
+                    _ => out.push_str("- "),
+                }
+            }
+            Event::TaskListMarker(done) => out.push_str(if done { "[x] " } else { "[ ] " }),
+            Event::End(TagEnd::TableCell) => out.push('\t'),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                while out.ends_with('\t') {
+                    out.pop();
+                }
+                push_plain_newline(&mut out);
+            }
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) => push_plain_newline(&mut out),
+            _ => {}
+        }
+    }
+    out.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// Append a single newline unless `out` is empty or already ends with one.
+fn push_plain_newline(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 /// Wrap bare URLs in `segment` with `<url>` autolink syntax.

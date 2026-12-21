@@ -383,8 +383,13 @@ impl<'a> TurnView<'a> {
         }
     }
 
+    /// Whether `md` renders as Markdown for `turn`, not plain text or source.
+    fn shows_markdown(&self, turn: usize, md: Option<&markdown::Content>, plain: bool) -> bool {
+        md.is_some() && !plain && !self.markdown_source_turns.contains(&turn)
+    }
+
     /// Markdown for `md`, or `text` verbatim when it holds no Markdown syntax
-    /// (which would fold its line breaks). Double-click swaps views in place.
+    /// (which would fold its line breaks). Double-click reveals raw source.
     fn body(
         &self,
         turn: usize,
@@ -394,17 +399,13 @@ impl<'a> TurnView<'a> {
         size: f32,
         style: fn(&Theme) -> text::Style,
     ) -> Element<'a, CenterPaneEvent> {
-        let Some(md) = md.filter(|_| !plain) else {
+        let show_markdown = self.shows_markdown(turn, md, plain);
+        let Some(md) = md.filter(|_| show_markdown) else {
             return self.plain_body(text, size, style);
         };
-        let body = if self.markdown_source_turns.contains(&turn) {
-            self.plain_body(text, size, style)
-        } else {
-            markdown_element(md, size, self)
-        };
         double_click(
-            body,
-            CenterPaneEvent::Conversation(ConversationEvent::ToggleMarkdownSource(turn)),
+            markdown_element(md, size, self),
+            CenterPaneEvent::Conversation(ConversationEvent::ShowMarkdownSource(turn)),
         )
     }
 
@@ -751,21 +752,12 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
             ..container::Style::default()
         });
 
-        let copy = container(icons::icon_action_with(
-            icons::COPY,
-            self.lang.tr("Copy code"),
-            || CenterPaneEvent::CopyCode(code.to_owned()),
-        ))
-        .padding(1)
-        .style(chip_style);
-        let overlay = container(copy)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start)
-            .padding(4);
-
-        hover(block, overlay)
+        hover_copy(block, self.lang.tr("Copy code"), || {
+            ConversationEvent::Copy {
+                text: code.to_owned(),
+                markdown: false,
+            }
+        })
     }
 
     fn heading(
@@ -808,6 +800,26 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
         let size = settings.text_size;
         self.text_widget(settings, text, size)
     }
+}
+
+/// Overlay `content` with a top-right copy chip shown while hovered.
+fn hover_copy<'a>(
+    content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
+    tip: &'a str,
+    on_copy: impl Fn() -> ConversationEvent + 'a,
+) -> Element<'a, CenterPaneEvent> {
+    let copy = container(icons::icon_action_with(icons::COPY, tip, move || {
+        CenterPaneEvent::Conversation(on_copy())
+    }))
+    .padding(1)
+    .style(chip_style);
+    let overlay = container(copy)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Start)
+        .padding(4);
+    hover(content, overlay).boxed()
 }
 
 /// Render Markdown as selectable rich text.
@@ -929,7 +941,19 @@ fn text_turn_block<'a>(
             })
             .boxed()
     } else {
+        container(content_body).width(Length::Fill).boxed()
+    };
+    let content_body = if tc.content.is_empty() {
         content_body
+    } else {
+        // Copy visible text: strip Markdown unless the raw source view is shown.
+        let markdown = ctx.shows_markdown(i, tc.content_md.as_deref(), tc.content_plain);
+        hover_copy(content_body, ctx.lang.tr("Copy content"), move || {
+            ConversationEvent::Copy {
+                text: tc.content.clone(),
+                markdown,
+            }
+        })
     };
     content_col = content_col.push(content_body);
 
