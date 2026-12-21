@@ -52,6 +52,8 @@ pub(crate) struct SessionTab {
     pub(crate) expanded_turns: HashSet<(usize, usize)>,
     /// Expanded dialog indices.
     pub(crate) expanded_dialogs: HashSet<usize>,
+    /// Turns whose Markdown is shown as raw selectable source.
+    pub(crate) markdown_source_turns: HashSet<usize>,
     /// Inline previews, keyed by path.
     pub(crate) attachment_previews: HashMap<String, AttachmentPreview>,
     /// Latest preview load request id.
@@ -95,6 +97,7 @@ impl SessionTab {
             session_state: SessionState::new(),
             expanded_turns: HashSet::new(),
             expanded_dialogs: HashSet::new(),
+            markdown_source_turns: HashSet::new(),
             attachment_previews: HashMap::new(),
             preview_generation: 0,
             search: SearchState::default(),

@@ -102,15 +102,16 @@ To keep context lean, a few habits help:
 | `Home` / `End`        | Scroll the message view to the top / bottom                                            |
 | `PageUp` / `PageDown` | Scroll the message view up / down by one page                                          |
 | `Space`               | Scroll the message view down by one page                                               |
-| `Esc`                 | Close the settings dialog or search bar                                                |
+| `Esc`                 | Close the settings dialog or search bar, or exit Markdown source view                  |
 
 ### Mouse
 
-| Gesture                 | Action                                                      |
-| ----------------------- | ----------------------------------------------------------- |
-| Drag across a message   | Select rendered Markdown or plain text (`Ctrl+C` copies it) |
-| Drag files onto the app | Attach them to the next prompt                              |
-| `Ctrl+Click` a link     | Open the link in your default browser                       |
+| Gesture                 | Action                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------------------------ |
+| Drag across a message   | Select rendered Markdown or plain text (`Ctrl+C` copies it)                                |
+| Double-click Markdown   | Show or hide its raw source as selectable text (double-click again to switch back)         |
+| Drag files onto the app | Attach them to the next prompt                                                             |
+| `Ctrl+Click` a link     | Open the link in your default browser                                                      |
 
 ### Prompt & inputs
 

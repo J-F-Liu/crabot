@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -417,6 +418,7 @@ pub(crate) fn update(
         search,
         expanded_dialogs,
         expanded_turns,
+        markdown_source_turns,
         end_status,
         task_path,
         snapshot_files,
@@ -649,7 +651,12 @@ pub(crate) fn update(
         SessionEvent::PhaseChange(phase) => {
             if phase == DialogPhase::LlmThinking {
                 // A retry re-emits LlmThinking — replace the failed attempt's placeholder.
-                replace_stale_placeholder(session, state.backfill_from);
+                replace_stale_placeholder(
+                    session,
+                    state.backfill_from,
+                    expanded_turns,
+                    markdown_source_turns,
+                );
                 session.push_turn(Turn::assistant(String::new(), None));
                 search.invalidate_offsets();
                 // Back-date so the first content chunk scrolls immediately.
@@ -861,14 +868,25 @@ fn backfill_assistant_turn(state: &mut SessionState, session: &mut Session, msg:
 }
 
 /// Drop the failed attempt's stale placeholder so the retried response
-/// backfills it. Stream turns only — a resend's last reply must stay put.
-fn replace_stale_placeholder(session: &mut Session, backfill_from: usize) {
+/// backfills it, clearing that turn's cached view state.
+/// Stream turns only — a resend's last reply must stay put.
+fn replace_stale_placeholder(
+    session: &mut Session,
+    backfill_from: usize,
+    expanded_turns: &mut HashSet<(usize, usize)>,
+    markdown_source_turns: &mut HashSet<usize>,
+) {
     if session.total_turns() > backfill_from
-        && let Some(last) = session.last_turn_mut()
+        && let Some(last) = session.last_turn()
         && last.role == ChatRole::Assistant
         && matches!(&last.body, TurnBody::Text(_))
     {
-        session.pop_last_turn();
+        let stale_index = session.total_turns() - 1;
+        if session.pop_last_turn().is_some() {
+            // Text turns track collapsed reasoning at sub-index 0.
+            expanded_turns.remove(&(stale_index, 0));
+            markdown_source_turns.remove(&stale_index);
+        }
     }
 }
 

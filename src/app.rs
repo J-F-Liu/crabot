@@ -594,6 +594,10 @@ pub(crate) enum ConversationEvent {
     /// be injected or launched.
     SendWithFreshTree(Box<conversation::PendingSend>),
     ToggleTurnExpand(usize, usize),
+    /// Pin the viewport, then toggle a turn between rendered Markdown and raw source.
+    ToggleMarkdownSource(usize),
+    /// (tab number, turn index) — apply the Markdown source toggle; `None` clears all.
+    ApplyMarkdownSource(usize, Option<usize>),
     /// Toggle the inline preview for a file attachment.
     ToggleAttachmentPreview(String, AttachmentKind),
     /// A decoded preview for (tab number, attachment path, request id).

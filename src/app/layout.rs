@@ -1,6 +1,7 @@
 use iced::{Point, Task};
 
 use crate::app::attention;
+use crate::app::conversation;
 use crate::app::session_state;
 use crate::app::{App, LayoutEvent, Message, ModelSettingsEvent, TabBarScrollState};
 use crate::views;
@@ -185,6 +186,8 @@ fn escape(app: &mut App) -> Task<Message> {
         let tab = app.conversation.viewing_mut();
         return views::search_bar::update_on(views::SearchEvent::ToggleSearch, tab, tab_number)
             .map(Message::Conversation);
+    } else if !app.conversation.viewing().markdown_source_turns.is_empty() {
+        return conversation::toggle_markdown_source(app, None);
     }
     Task::none()
 }

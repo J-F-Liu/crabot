@@ -79,6 +79,24 @@ fn scroll_tab_bar(s: &mut TabBarScrollState, delta: f32) -> Task<Message> {
     crate::views::session_tabs::scroll_tab_bar_to(new_x).discard()
 }
 
+/// Pin the viewport, then deliver the event built for the viewing tab's number.
+fn pin_scroll_then(
+    app: &App,
+    event: impl Fn(usize) -> ConversationEvent + Send + 'static,
+) -> Task<Message> {
+    let tab_number = app.conversation.viewing().number;
+    views::pin_scroll()
+        .then(move |()| Task::done(event(tab_number)))
+        .map(Message::Conversation)
+}
+
+/// Toggle a turn's Markdown source view; `None` clears every turn.
+pub(crate) fn toggle_markdown_source(app: &App, turn: Option<usize>) -> Task<Message> {
+    pin_scroll_then(app, move |tab_number| {
+        ConversationEvent::ApplyMarkdownSource(tab_number, turn)
+    })
+}
+
 pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
     match event {
         ConversationEvent::NavigateSession(up) => {
@@ -211,6 +229,23 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             tab.search.invalidate_offsets();
             app.layout.focused = None;
         }
+        ConversationEvent::ToggleMarkdownSource(turn) => {
+            return toggle_markdown_source(app, Some(turn));
+        }
+        ConversationEvent::ApplyMarkdownSource(tab_number, turn) => {
+            if app.conversation.viewing_tab_number() != tab_number {
+                return Task::none();
+            }
+            let tab = app.conversation.viewing_mut();
+            match turn {
+                Some(turn) => {
+                    let show = !tab.markdown_source_turns.contains(&turn);
+                    tab.markdown_source_turns.set(turn, show);
+                }
+                None => tab.markdown_source_turns.clear(),
+            }
+            tab.search.invalidate_offsets();
+        }
         ConversationEvent::ToggleAttachmentPreview(path, kind) => {
             return toggle_attachment_preview(app, path, kind);
         }
@@ -237,12 +272,11 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                 // Pause following so stream chunks don't re-snap to the end while the dialog is open.
                 tab.session_state.pause_auto_scroll();
             }
-            let tab_number = tab.number;
             app.layout.focused = None;
             // Pin the current offset before the layout changes, then toggle.
-            return views::pin_scroll()
-                .then(move |()| Task::done(ConversationEvent::ApplyDialogExpand(tab_number, index)))
-                .map(Message::Conversation);
+            return pin_scroll_then(app, move |tab_number| {
+                ConversationEvent::ApplyDialogExpand(tab_number, index)
+            });
         }
         ConversationEvent::ApplyDialogExpand(tab_number, index) => {
             if app.conversation.viewing_tab_number() != tab_number {
@@ -1269,8 +1303,9 @@ pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> T
     } else {
         tab.expanded_dialogs.clear();
     }
-    // Flat turn indices shifted — cached expansion state is stale.
+    // Flat turn indices shifted — cached expansion and source state are stale.
     tab.expanded_turns.clear();
+    tab.markdown_source_turns.clear();
     tab.search.invalidate_offsets();
     let _ = tab.search.submit(&tab.session);
     // A loaded session has no dialog title from this run; leave its header alone.

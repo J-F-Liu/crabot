@@ -27,6 +27,7 @@ use crate::app::session_state::SessionEvent;
 use crate::app::{AttachmentPreview, ConversationState, PreviewContent, SessionTab};
 use crate::llm::DialogPhase;
 use crate::views::search_bar::SearchState;
+use crate::widgets::double_click::double_click;
 use crate::widgets::popup_menu::PopupMenu;
 use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::selection_scope::selection_scope;
@@ -361,6 +362,7 @@ fn turn_count_badge(
 /// Shared context for building turn blocks.
 struct TurnView<'a> {
     expanded_turns: &'a HashSet<(usize, usize)>,
+    markdown_source_turns: &'a HashSet<usize>,
     attachment_previews: &'a HashMap<String, AttachmentPreview>,
     markdown_theme: &'a Theme,
     font_scale: f32,
@@ -382,22 +384,41 @@ impl<'a> TurnView<'a> {
     }
 
     /// Markdown for `md`, or `text` verbatim when it holds no Markdown syntax
-    /// (which would fold its line breaks).
+    /// (which would fold its line breaks). Double-click swaps views in place.
     fn body(
         &self,
+        turn: usize,
         md: Option<&'a markdown::Content>,
         plain: bool,
         text: &'a str,
         size: f32,
         style: fn(&Theme) -> text::Style,
     ) -> Element<'a, CenterPaneEvent> {
-        match md {
-            Some(md) if !plain => markdown_element(md, size, self),
-            _ => selectable(text, self.search)
-                .size(size * self.font_scale)
-                .style(style)
-                .boxed(),
-        }
+        let Some(md) = md.filter(|_| !plain) else {
+            return self.plain_body(text, size, style);
+        };
+        let body = if self.markdown_source_turns.contains(&turn) {
+            self.plain_body(text, size, style)
+        } else {
+            markdown_element(md, size, self)
+        };
+        double_click(
+            body,
+            CenterPaneEvent::Conversation(ConversationEvent::ToggleMarkdownSource(turn)),
+        )
+    }
+
+    /// Selectable plain text styled for a turn body.
+    fn plain_body(
+        &self,
+        text: &'a str,
+        size: f32,
+        style: fn(&Theme) -> text::Style,
+    ) -> Element<'a, CenterPaneEvent> {
+        selectable(text, self.search)
+            .size(size * self.font_scale)
+            .style(style)
+            .boxed()
     }
 }
 
@@ -866,6 +887,7 @@ fn text_turn_block<'a>(
         // Default expanded; badge-row click toggles collapse.
         if !ctx.expanded_turns.contains(&(i, 0)) {
             let reasoning_body = ctx.body(
+                i,
                 tc.reasoning_md.as_deref(),
                 tc.reasoning_plain,
                 reasoning,
@@ -888,6 +910,7 @@ fn text_turn_block<'a>(
     }
     // Rendered Markdown, with search matches highlighted inline.
     let content_body = ctx.body(
+        i,
         tc.content_md.as_deref(),
         tc.content_plain,
         &tc.content,
@@ -1065,6 +1088,7 @@ pub(crate) fn center_pane<'a>(
     // Set up shared context for turn block builders.
     let turn_ctx = TurnView {
         expanded_turns,
+        markdown_source_turns: &tab.markdown_source_turns,
         attachment_previews: &tab.attachment_previews,
         markdown_theme,
         font_scale,
