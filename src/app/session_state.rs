@@ -420,7 +420,6 @@ pub(crate) fn update(
         expanded_turns,
         markdown_source_turns,
         end_status,
-        task_path,
         snapshot_files,
         modified_files_error,
         ..
@@ -663,15 +662,12 @@ pub(crate) fn update(
                 state.scroll_throttle.set(Instant::now() - SCROLL_THROTTLE);
             } else if phase == DialogPhase::ToolExecuting {
                 session.stamp_response();
-                // ToolExecuting means LLM conversation still not finished.
-                // When context fill ratio exceeds the threshold, suggest the LLM renew.
-                // Only inject if no prompt is already pending to avoid overwriting an existing one.
-                // Sub-agent sessions have the renew tool stripped, so skip the hint there.
+                // Suggest renew past the fill threshold unless a prompt is pending or the tool was not sent.
                 let cooldown = state.renew_hint_cooldown.get();
                 if cooldown > 0 {
                     state.renew_hint_cooldown.set(cooldown - 1);
-                } else if task_path.is_none()
-                    && state.pending_prompt.is_none()
+                } else if state.pending_prompt.is_none()
+                    && session.tool_names().is_some_and(|n| n.contains("renew"))
                     && let Some(cw) = context_window
                     && cw >= MIN_CW_FOR_RENEW_HINT
                     && let Some(tokens) = session.latest_usage()
