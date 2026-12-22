@@ -22,7 +22,7 @@ The workspace has three crates: `crabot-tools` (tool infrastructure), `crabot-co
 | --- | --- |
 | `src/main.rs`, `src/app.rs` | Entry; root `App` state, messages, boot/view/subscription |
 | `src/app/` | Domain handlers split by concern |
-| `src/system.rs` | System prompt assembly |
+| `src/system.rs` | System prompt assembly, section names, prompt file options |
 | `src/views/` | Panes, styling, settings dialog, HTML export, self-update |
 | `src/widgets/` | `TextArea`, `DropDown`, `PopupMenu`, etc. |
 | `src/llm/` | Agent loop, retries, tool-call execution, attachments/images |

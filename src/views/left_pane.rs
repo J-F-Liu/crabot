@@ -15,8 +15,8 @@ use super::tool_list::{
     BUILTIN_TOOLS, CUSTOM_TOOLS, ToolListState, mcp_tools_section, tools_section,
 };
 use super::user_prompt::user_prompt_view;
-use crate::FilepathEntry;
 use crate::app::{ConversationState, PromptWorkspaceState, ToolState};
+use crate::system::FilepathEntry;
 use crate::views::session_list::SessionEntry;
 use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::textarea::TextArea;

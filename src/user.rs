@@ -1,7 +1,8 @@
 use arrayvec::ArrayString;
 use genai::chat::ContentPart;
 use regex::Regex;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::i18n::Lang;
@@ -110,7 +111,32 @@ impl AttachmentKind {
             Self::Image => "🖼️",
         }
     }
+
+    /// Open the native file picker filtered to this attachment kind.
+    pub async fn pick_files(self, title: String) -> Option<Vec<PathBuf>> {
+        let dialog = rfd::AsyncFileDialog::new().set_title(title);
+        let dialog = match self {
+            Self::Text => dialog
+                .add_filter("Text files", TEXT_EXTENSIONS)
+                .add_filter("All files", &["*"]),
+            Self::Image => dialog.add_filter("Image files", &crate::tools::IMAGE_EXTENSIONS),
+        };
+        let files = dialog.pick_files().await?;
+        Some(
+            files
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect(),
+        )
+    }
 }
+
+/// File types offered by the attachment picker's text filter.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js",
+    "jsx", "ts", "tsx", "py", "go", "java", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh",
+    "bash", "zsh", "ps1", "bat", "cmd", "sql", "csv", "log", "ini", "cfg", "conf", "lock", "env",
+];
 
 /// A file attached by the user to the next prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +154,26 @@ impl UserAttachment {
         }
     }
 
+    /// Validate one candidate file: text files must exist and be regular files;
+    /// images must decode (`probe` includes the file name in every error).
+    pub fn validated(kind: AttachmentKind, path: &Path) -> Result<Self, String> {
+        let stored = path.to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&stored);
+        if kind == AttachmentKind::Text {
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(format!("{name}: not a file")),
+                Err(error) => return Err(format!("{name}: {error}")),
+            }
+        } else {
+            crate::tools::probe(path, name)?;
+        }
+        Ok(Self::new(kind, stored))
+    }
+
     /// File name for display, falling back to the full path.
     pub fn display_name(&self) -> &str {
         Path::new(&self.path)
@@ -139,6 +185,52 @@ impl UserAttachment {
 
 /// Placeholder body for a prompt that carries only attachments.
 pub const ATTACHMENT_ONLY_PROMPT: &str = "Attached files:";
+
+/// Files one prompt may carry; matches the request image allowance.
+pub const MAX_ATTACHMENTS_PER_PROMPT: usize = 20;
+
+/// Validate attachment candidates synchronously, dropping duplicate paths.
+/// Callers should run this off the UI thread since images are fully decoded.
+pub fn validate_attachments(
+    candidates: Vec<(AttachmentKind, PathBuf)>,
+) -> (Vec<UserAttachment>, Vec<String>) {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen = HashSet::new();
+    for (kind, path) in candidates {
+        if !seen.insert(path.to_string_lossy().into_owned()) {
+            continue;
+        }
+        match UserAttachment::validated(kind, &path) {
+            Ok(item) => accepted.push(item),
+            Err(reason) => rejected.push(reason),
+        }
+    }
+    (accepted, rejected)
+}
+
+/// Merge accepted attachments, skipping duplicates and noting ones over the limit.
+pub fn add_attachments(
+    existing: &mut Vec<UserAttachment>,
+    accepted: Vec<UserAttachment>,
+    lang: Lang,
+) -> Vec<String> {
+    let mut rejected = Vec::new();
+    for item in accepted {
+        if existing.iter().any(|a| a.path == item.path) {
+            continue;
+        }
+        if existing.len() >= MAX_ATTACHMENTS_PER_PROMPT {
+            let note = lang
+                .tr("Attachment limit reached ({} per prompt).")
+                .replacen("{}", &MAX_ATTACHMENTS_PER_PROMPT.to_string(), 1);
+            rejected.push(format!("{}: {note}", item.display_name()));
+            continue;
+        }
+        existing.push(item);
+    }
+    rejected
+}
 
 #[derive(Debug, Clone)]
 pub struct UserPrompt {

@@ -7,7 +7,7 @@ use iced::{
 };
 
 use crate::PromptEvent;
-use crate::{AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE};
+use crate::system::{self, AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE};
 use crabot::i18n::Lang;
 
 use super::styles::{menu_container_style, styled_pick_list};
@@ -15,7 +15,7 @@ use crate::widgets::popup_menu::PopupMenu;
 use crate::widgets::scoped_scrollable::scrollable;
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // ── internal helper ──────────────────────────────────────────────────
 
@@ -153,7 +153,7 @@ pub(crate) fn workspace_field_view<'a>(
             Cow::Borrowed(options)
         } else {
             let mut entries = vec![FilepathEntry {
-                display: workspace_display(&field.1),
+                display: system::workspace_display(&field.1),
                 path: field.1.clone(),
             }];
             entries.extend_from_slice(options);
@@ -195,67 +195,6 @@ pub(crate) fn workspace_field_view<'a>(
     .spacing(4)
     .align_y(Alignment::Center)
     .boxed()
-}
-
-/// Build picker options for a prompt file directory (preamble / skills).
-/// Each entry's display name is the file stem (extension omitted).
-pub fn build_md_file_options(subdir: &str) -> Vec<FilepathEntry> {
-    let dir = crabot::setup::config_dir().join(subdir);
-    let mut entries = Vec::new();
-    if let Ok(read_dir) = std::fs::read_dir(dir) {
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "md") {
-                let display = path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                entries.push(FilepathEntry { display, path });
-            }
-        }
-    }
-    // `read_dir` order is unspecified; sort so rescans keep the menu stable.
-    entries.sort_by(|a, b| a.display.cmp(&b.display));
-    entries
-}
-
-/// Display label for a workspace path: the folder name, or "unknown".
-fn workspace_display(path: &Path) -> String {
-    crabot::workspace::folder_name(path).unwrap_or_else(|| "unknown".to_string())
-}
-
-pub fn build_workspace_options(recent: &[(PathBuf, bool)]) -> Vec<FilepathEntry> {
-    use std::collections::HashMap;
-
-    let mut entries: Vec<FilepathEntry> = recent
-        .iter()
-        .map(|(path, _)| FilepathEntry {
-            display: workspace_display(path),
-            path: path.clone(),
-        })
-        .collect();
-
-    // Disambiguate duplicate folder names by prepending parent
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for e in &entries {
-        *counts.entry(e.display.clone()).or_default() += 1;
-    }
-    for e in &mut entries {
-        if counts[&e.display] > 1
-            && let Some(parent) = e.path.parent()
-            && let Some(parent_name) = parent.file_name().and_then(|n| n.to_str())
-        {
-            e.display = format!("{}/{}", parent_name, e.display);
-        }
-    }
-
-    entries.push(FilepathEntry {
-        display: "📁 Select new...".to_string(),
-        path: PathBuf::new(),
-    });
-
-    entries
 }
 
 pub(crate) fn agents_md_field_view<'a>(field: &'a (bool, String)) -> Element<'a, PromptEvent> {

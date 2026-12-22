@@ -187,7 +187,7 @@ impl App {
         } else if workspace == self.prompt.workspace.1 {
             // No switch: the restored snapshot's AGENTS.md may be stale —
             // re-read it (toggle left alone).
-            crate::app::prompt::scan_workspace_content(workspace, None)
+            crate::system::scan_workspace_content(workspace, None)
         } else {
             Task::none()
         };

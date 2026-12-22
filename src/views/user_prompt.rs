@@ -10,8 +10,8 @@ use super::styles::{
     sel_default,
 };
 use super::system_prompt::expandable_header;
-use crate::WORKSPACE_TREE;
 use crate::app::FileTreePane;
+use crate::system::WORKSPACE_TREE;
 use crate::widgets::popup_menu::PopupMenu;
 use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::textarea::TextArea;

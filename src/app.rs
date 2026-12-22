@@ -13,12 +13,12 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::{Space, column, container, row};
 use iced::{Element, Length, Point, Size, Subscription, Task, Theme, Widget as _};
 
+use crate::system::{self, FilepathEntry};
 use crabot::model::{self, ModelConfig, ModelList};
 use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, ThemePreset};
 use crabot::setup;
 use crabot::tools;
 use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
-use prompt::FilepathEntry;
 
 use crate::views::{
     DividerState, PanePinned, PaneSection, PaneSections, center_pane, divider, left_pane,
@@ -134,8 +134,8 @@ impl PromptWorkspaceState {
 
     pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut (bool, String)> {
         match name {
-            prompt::AGENTS_MD => Some(&mut self.agents_md),
-            prompt::DATE => Some(&mut self.date),
+            system::AGENTS_MD => Some(&mut self.agents_md),
+            system::DATE => Some(&mut self.date),
             _ => None,
         }
     }
@@ -583,7 +583,7 @@ pub(crate) enum ConversationEvent {
     /// Older-month batch finished off-thread; `None` clears loading without changing the list.
     EarlierSessionsLoaded(PathBuf, Option<OlderSessions>),
     /// A finished off-thread AGENTS.md scan, tagged with the workspace it scanned.
-    WorkspaceContentReady(Box<prompt::WorkspaceScan>),
+    WorkspaceContentReady(Box<system::WorkspaceScan>),
     /// A prepared task-tool spawn whose blocking workspace scan finished — the
     /// sub-agent session can now be launched.
     TaskSpawnReady(Box<session_state::SuccessorSpawn>),
@@ -815,11 +815,11 @@ impl App {
             .filter(|name| saved.agent_tools.get(name).copied().unwrap_or(true))
             .collect();
 
-        let preamble_options = crate::views::build_md_file_options("preamble");
-        let skills_options = crate::views::build_md_file_options("skills");
+        let preamble_options = system::build_md_file_options("preamble");
+        let skills_options = system::build_md_file_options("skills");
 
         // Drop skills whose files vanished since the last run.
-        prompt::retain_available_skills(&skills_options, &mut saved.selected_skills);
+        system::retain_available_skills(&skills_options, &mut saved.selected_skills);
 
         let workspace_path = saved.workspace.clone();
         let enabled_mcp_servers: HashSet<_> = saved
@@ -841,14 +841,14 @@ impl App {
         let enabled_tools_count = tools.enabled_tools.len();
         let enabled_mcp_count = tools.enabled_mcp_servers.len();
 
-        let date_str = prompt::current_date();
+        let date_str = system::current_date();
         let update_available = saved
             .last_update_version
             .as_ref()
             .filter(|v| crate::views::update::version_gt(v, crate::views::update::CURRENT_VERSION))
             .cloned();
 
-        let workspace_options = crate::views::build_workspace_options(&saved.recent_workspaces);
+        let workspace_options = system::build_workspace_options(&saved.recent_workspaces);
         let window_size = Size::new(saved.window_size.0, saved.window_size.1);
         let window_pos = Point::new(saved.window_pos.0, saved.window_pos.1);
         let acp_server_enabled = saved.acp_server_enabled;
@@ -953,7 +953,7 @@ impl App {
         // Boot-time session list scan: show the loading placeholder until it lands.
         app.conversation.session_list_loading = !workspace_path.as_os_str().is_empty();
         let session_task = conversation::refresh_session_list(workspace_path.clone());
-        let workspace_task = prompt::scan_workspace_content(workspace_path, None);
+        let workspace_task = system::scan_workspace_content(workspace_path, None);
         let discover_task = mcp_list
             .servers
             .into_iter()
@@ -1075,7 +1075,7 @@ impl App {
                 Task::none()
             }
             Message::DateTick => {
-                prompt::refresh_date(self);
+                system::refresh_date(self);
                 Task::none()
             }
             Message::MathRendered => Task::none(),
