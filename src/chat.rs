@@ -21,9 +21,9 @@ pub struct TextContent {
     pub content: String,
     pub reasoning: Option<String>,
     /// Cached parsed Markdown for the text content.
-    pub content_md: Option<Box<iced::widget::markdown::Content>>,
+    pub content_md: Option<Box<MarkdownContent>>,
     /// Cached parsed Markdown for the reasoning text (if any).
-    pub reasoning_md: Option<Box<iced::widget::markdown::Content>>,
+    pub reasoning_md: Option<Box<MarkdownContent>>,
     /// Whether `content` renders verbatim; see [`is_plain_text`].
     pub content_plain: bool,
     /// Whether `reasoning` renders verbatim.
@@ -42,223 +42,285 @@ impl Clone for TextContent {
     }
 }
 
-/// Escape math pipes, linkify URLs, and parse the result as markdown.
-fn markdown_content(text: &str) -> Box<iced::widget::markdown::Content> {
-    let source = markdown_source(text);
-    Box::new(iced::widget::markdown::Content::parse(&source))
+/// One math formula extracted before iced parses the Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathFormula {
+    /// TeX source without the surrounding `$` delimiters.
+    pub source: String,
+    /// Whether the formula used `$$...$$` display delimiters.
+    pub display: bool,
+    marker: String,
 }
 
-/// Byte ranges of the GFM table blocks in `text`.
-fn table_ranges(text: &str) -> Vec<Range<usize>> {
-    Parser::new_ext(text, markdown_options())
+/// Match of an internal math marker in a styled Markdown text span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkerMatch {
+    /// Byte start of the marker in the searched text.
+    pub start: usize,
+    /// Byte end of the marker in the searched text.
+    pub end: usize,
+    /// Index into [`MarkdownContent::math`].
+    pub formula: usize,
+}
+
+const MATH_MARKER_END: &str = "\u{E002}";
+const MATH_MARKER_START: char = '\u{E000}';
+const MATH_MARKER_VERSION: char = '\u{E010}';
+const MATH_MARKER_SEP: char = '\u{E011}';
+const MATH_MARKER_PREFIX_END: char = '\u{E001}';
+const MATH_MARKER_DIGIT_START: u32 = 0xE100;
+
+fn marker_prefix(number: usize) -> String {
+    let mut prefix = String::from_iter([MATH_MARKER_START, MATH_MARKER_VERSION]);
+    encode_marker_number(number, &mut prefix);
+    prefix.push(MATH_MARKER_SEP);
+    prefix.push(MATH_MARKER_PREFIX_END);
+    prefix
+}
+
+fn marker_for(prefix: &str, index: usize) -> String {
+    let mut marker = prefix.to_owned();
+    encode_marker_number(index, &mut marker);
+    marker.push_str(MATH_MARKER_END);
+    marker
+}
+
+/// Encode digits as private-use characters so search queries cannot match markers.
+fn encode_marker_number(number: usize, out: &mut String) {
+    out.extend(number.to_string().bytes().map(|digit| {
+        char::from_u32(MATH_MARKER_DIGIT_START + u32::from(digit - b'0'))
+            .expect("private-use digit is a valid scalar")
+    }));
+}
+
+fn decode_marker_number(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if !(MATH_MARKER_DIGIT_START..=MATH_MARKER_DIGIT_START + 9).contains(&code) {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add((code - MATH_MARKER_DIGIT_START) as usize)?;
+    }
+    Some(value)
+}
+
+/// Parsed Markdown with math formulas replaced by private markers for iced.
+///
+/// iced's Markdown widget does not preserve pulldown-cmark math events, so the
+/// formulas are swapped for text markers here and rendered by the viewer.
+#[derive(Debug)]
+pub struct MarkdownContent {
+    content: iced::widget::markdown::Content,
+    formulas: Vec<MathFormula>,
+    marker_prefix: String,
+}
+
+impl MarkdownContent {
+    /// Prepare raw Markdown for the viewer and extract its math formulas.
+    pub fn from_markdown(text: &str) -> Self {
+        Self::parse(&markdown_source(text))
+    }
+
+    /// Parse already-prepared viewer Markdown and extract its formulas.
+    ///
+    /// Prefer [`from_markdown`](Self::from_markdown) for raw message text.
+    pub fn parse(source: &str) -> Self {
+        let marker_prefix = (0usize..)
+            .map(marker_prefix)
+            .find(|prefix| !source.contains(prefix.as_str()))
+            .expect("a finite source has an unused marker prefix");
+
+        let mut formulas = Vec::new();
+        let mut marked = String::with_capacity(source.len());
+        let mut cursor = 0usize;
+        for (event, range) in Parser::new_ext(source, markdown_options()).into_offset_iter() {
+            let (formula_source, display) = match event {
+                Event::InlineMath(formula) => (formula, false),
+                Event::DisplayMath(formula) => (formula, true),
+                _ => continue,
+            };
+            if range.start < cursor {
+                continue;
+            }
+            let marker = marker_for(&marker_prefix, formulas.len());
+            marked.push_str(&source[cursor..range.start]);
+            marked.push_str(&marker);
+            formulas.push(MathFormula {
+                source: formula_source.into_string(),
+                display,
+                marker,
+            });
+            cursor = range.end;
+        }
+        marked.push_str(&source[cursor..]);
+        Self {
+            content: iced::widget::markdown::Content::parse(&marked),
+            formulas,
+            marker_prefix,
+        }
+    }
+
+    /// Parsed iced Markdown items.
+    pub fn items(&self) -> &[iced::widget::markdown::Item] {
+        self.content.items()
+    }
+
+    /// Formulas extracted from the Markdown source, in document order.
+    pub fn math(&self) -> &[MathFormula] {
+        &self.formulas
+    }
+
+    /// Locate the next internal math marker in `text` at or after `from`.
+    pub fn find_marker(&self, text: &str, from: usize) -> Option<MarkerMatch> {
+        let mut search = from;
+        while let Some(relative) = text.get(search..)?.find(&self.marker_prefix) {
+            let start = search + relative;
+            let digits_start = start + self.marker_prefix.len();
+            let digits_len = text.get(digits_start..)?.find(MATH_MARKER_END)?;
+            let end = digits_start + digits_len + MATH_MARKER_END.len();
+            if let Some(digits) = text.get(digits_start..digits_start + digits_len)
+                && let Some(index) = decode_marker_number(digits)
+                && let Some(formula) = self.formulas.get(index)
+                && formula.marker == text[start..end]
+            {
+                return Some(MarkerMatch {
+                    start,
+                    end,
+                    formula: index,
+                });
+            }
+            search = start + self.marker_prefix.len();
+        }
+        None
+    }
+}
+
+/// Linkify URLs and parse the result as math-aware Markdown.
+fn markdown_content(text: &str) -> Box<MarkdownContent> {
+    Box::new(MarkdownContent::from_markdown(text))
+}
+
+/// Byte ranges of the GFM table source lines in `text`.
+fn table_lines(text: &str) -> Vec<Range<usize>> {
+    let tables: Vec<Range<usize>> = Parser::new_ext(text, markdown_options())
         .into_offset_iter()
         .filter_map(|(event, range)| matches!(event, Event::Start(Tag::Table(_))).then_some(range))
-        .collect()
-}
-
-/// Escape `|` inside the code and math spans on GFM table lines. A row is split
-/// on *every* unescaped bar before inline parsing, so the bar in `` `a|b` ``
-/// would truncate the row; `\|` renders as a plain bar inside the cell.
-fn escape_table_pipes(text: &str) -> Cow<'_, str> {
-    let mut tables = table_ranges(text).into_iter().peekable();
-    if tables.peek().is_none() {
-        return Cow::Borrowed(text);
+        .collect();
+    if tables.is_empty() {
+        return Vec::new();
     }
-    let mut out = String::with_capacity(text.len());
-    let (mut offset, mut changed) = (0, false);
+    let mut tables = tables.into_iter().peekable();
+    let mut lines = Vec::new();
+    let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        while tables.peek().is_some_and(|table| table.end <= start) {
+        while tables.peek().is_some_and(|range| range.end <= start) {
             let _ = tables.next();
         }
-        // Overlap, not containment: a table in a blockquote/list starts after
-        // its `> ` / `- ` marker, mid-line.
-        let in_table = tables.peek().is_some_and(|table| table.start < offset);
-        if in_table && let Some(escaped) = escape_span_pipes(line) {
-            out.push_str(&escaped);
-            changed = true;
-        } else {
-            out.push_str(line);
+        // Container-prefixed tables start mid-line, so match overlap.
+        if tables.peek().is_some_and(|range| range.start < offset) {
+            lines.push(start..offset);
         }
     }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
+    lines
+}
+
+/// Escape bars inside code/math spans on GFM table lines.
+fn escape_table_pipes(text: &str) -> Cow<'_, str> {
+    let lines = table_lines(text);
+    if lines.is_empty()
+        || !lines.iter().any(|range| {
+            let source = &text[range.clone()];
+            source.contains('`') || source.contains('$')
+        })
+    {
+        return Cow::Borrowed(text);
+    }
+    let spans = inline_pipe_spans(text, &lines);
+    let mut escaped_pipes = Vec::new();
+    for line in &lines {
+        escaped_pipes.extend(row_pipe_escapes(text, line, &spans));
+    }
+    escaped_pipes.sort_unstable();
+    escaped_pipes.dedup();
+    match escape_positions(text, &escaped_pipes) {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(text),
     }
 }
 
-/// Escape unescaped `|` inside the code and math spans of one line; `None` when
-/// the line holds no such bar.
-fn escape_span_pipes(line: &str) -> Option<String> {
-    let mut out = String::new();
-    let (mut written, mut pos) = (0, 0);
-    while pos < line.len() {
-        let span = match line.as_bytes()[pos] {
-            b'`' if !is_escaped(line, pos) => code_span(line, pos),
-            b'$' if !is_escaped(line, pos) => math_span(line, pos).body(),
-            _ => None,
-        };
-        let Some((body, after)) = span else {
-            pos += unmatched_advance(line, pos);
-            continue;
-        };
-        if let Some(escaped) = escape_pipes(&line[body.start..body.end]) {
-            out.push_str(&line[written..body.start]);
-            out.push_str(&escaped);
-            written = body.end;
+/// Parse every table row in isolation so inline spans cannot pair across rows.
+fn inline_pipe_spans(text: &str, lines: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    for line in lines {
+        // A leading non-whitespace character disables block syntax (lists,
+        // quotes, code blocks) while keeping the row's inline constructs.
+        let probe = format!("x{}", &text[line.clone()]);
+        for (event, range) in Parser::new_ext(&probe, markdown_options()).into_offset_iter() {
+            if matches!(
+                event,
+                Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_)
+            ) && range.start >= 1
+            {
+                spans.push(line.start + range.start - 1..line.start + range.end - 1);
+            }
         }
-        pos = after;
     }
-    if out.is_empty() {
+    spans.sort_by_key(|range| range.start);
+    spans
+}
+
+fn row_pipe_escapes(text: &str, line: &Range<usize>, spans: &[Range<usize>]) -> Vec<usize> {
+    let mut candidates = Vec::new();
+    for span in spans {
+        if span.start >= line.start && span.end <= line.end {
+            candidates.extend(unescaped_pipes(text, span.clone()));
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
+fn escape_positions(text: &str, positions: &[usize]) -> Option<String> {
+    if positions.is_empty() {
         return None;
     }
-    out.push_str(&line[written..]);
-    Some(out)
-}
-
-/// Bytes to advance when no span opens at `pos`. An unescaped `` ` `` or `$$` run
-/// that fails to close is kept literal as a whole (CommonMark skips the run);
-/// every other byte advances by one character.
-fn unmatched_advance(line: &str, pos: usize) -> usize {
-    match line.as_bytes()[pos] {
-        b'`' if !is_escaped(line, pos) => line[pos..].bytes().take_while(|&b| b == b'`').count(),
-        b'$' if !is_escaped(line, pos) && line[pos..].starts_with("$$") => 2,
-        _ => line[pos..].chars().next().map_or(1, char::len_utf8),
-    }
-}
-
-/// Content range of the inline code span opened by the backtick run at `open`,
-/// plus the offset just past its matching closing run.
-fn code_span(line: &str, open: usize) -> Option<(Range<usize>, usize)> {
-    let ticks = line[open..].bytes().take_while(|&b| b == b'`').count();
-    let mut pos = open + ticks;
-    loop {
-        let close = pos + line[pos..].find('`')?;
-        let run = line[close..].bytes().take_while(|&b| b == b'`').count();
-        if run == ticks {
-            return Some((open + ticks..close, close + ticks));
-        }
-        pos = close + run;
-    }
-}
-
-/// A math span opened by an unescaped `$`.
-enum MathSpan {
-    /// Body range plus the offset just past the closing delimiter.
-    Body(Range<usize>, usize),
-    /// Literal `$` next to whitespace, e.g. currency `$ 5`.
-    Literal,
-    /// No closing delimiter follows; no later `$` can close either.
-    Unclosed,
-}
-
-impl MathSpan {
-    /// Body range and end offset, if the span is closed.
-    fn body(self) -> Option<(Range<usize>, usize)> {
-        match self {
-            Self::Body(body, after) => Some((body, after)),
-            _ => None,
-        }
-    }
-}
-
-/// Opening delimiter of the math span at `open`: `("$$", true)` for display math.
-fn math_delim(text: &str, open: usize) -> (&'static str, bool) {
-    if text[open..].starts_with("$$") {
-        ("$$", true)
-    } else {
-        ("$", false)
-    }
-}
-
-/// Scan the math span opened at the unescaped `$` at `open`.
-fn math_span(text: &str, open: usize) -> MathSpan {
-    let (delim, display) = math_delim(text, open);
-    let start = open + delim.len();
-    if !display && text[start..].starts_with(char::is_whitespace) {
-        return MathSpan::Literal; // `$ 5` stays literal
-    }
-    match math_close(text, open, display) {
-        Some(close) => MathSpan::Body(start..close, close + delim.len()),
-        None => MathSpan::Unclosed,
-    }
-}
-
-/// Escape `|` inside `$...$` / `$$...$$` math spans, so formula bars are not read
-/// as GFM table column separators. `\$` never opens a span and `$` next to
-/// whitespace stays literal (currency like `$ 5`).
-fn escape_math_pipes(text: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-    let (mut written, mut search) = (0, 0);
-    while let Some(open) = find_unescaped(text, '$', search) {
-        match math_span(text, open) {
-            MathSpan::Body(body, after) => {
-                if let Some(escaped) = escape_pipes(&text[body.start..body.end]) {
-                    out.push_str(&text[written..body.start]);
-                    out.push_str(&escaped);
-                    written = body.end;
-                }
-                search = after;
-            }
-            MathSpan::Literal => search = open + 1, // `$ 5` stays literal
-            MathSpan::Unclosed => break,            // no later `$` can close either
-        }
-    }
-    if written == 0 {
-        return Cow::Borrowed(text); // no bar inside any span
-    }
-    out.push_str(&text[written..]);
-    Cow::Owned(out)
-}
-
-/// Escape unescaped `|` in `content`, or `None` when there is no bar to escape.
-fn escape_pipes(content: &str) -> Option<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len() + positions.len());
     let mut pos = 0;
-    while let Some(bar) = find_unescaped(content, '|', pos) {
-        out.push_str(&content[pos..bar]);
+    for &bar in positions {
+        out.push_str(&text[pos..bar]);
         out.push_str("\\|");
         pos = bar + 1;
     }
-    if pos == 0 {
-        return None;
-    }
-    out.push_str(&content[pos..]);
+    out.push_str(&text[pos..]);
     Some(out)
 }
 
-/// Byte index of the closing delimiter of the math span opened at `open`, if any.
-/// An inline closer must be preceded by a non-space (`$5 and $10` stays literal)
-/// and a span may not cross a block boundary — a table cell is single-line.
-fn math_close(text: &str, open: usize, display: bool) -> Option<usize> {
-    let delim_len = if display { 2 } else { 1 };
-    let mut pos = open + delim_len;
-    loop {
-        let close = find_unescaped(text, '$', pos)?;
-        let closes = if display {
-            text[close..].starts_with("$$")
-        } else {
-            !text[..close].ends_with(char::is_whitespace)
+fn unescaped_pipes(text: &str, range: Range<usize>) -> Vec<usize> {
+    let mut pipes = Vec::new();
+    let mut pos = range.start;
+    while pos < range.end {
+        let Some(bar) = find_unescaped(text, '|', pos) else {
+            break;
         };
-        if !closes {
-            pos = close + 1;
-            continue;
+        if bar >= range.end {
+            break;
         }
-        // A blank line ends a display span, a line break an inline one; every
-        // later closer lies past that boundary too.
-        let span = &text[open..close + delim_len];
-        let split = if display {
-            span.lines().any(|line| line.trim().is_empty())
-        } else {
-            span.contains(['\n', '\r'])
-        };
-        return (!split).then_some(close);
+        pipes.push(bar);
+        pos = bar + 1;
     }
+    pipes
 }
 
-/// Byte index of the next unescaped `ch` at or after `from`.
+/// Byte index of the next unescaped `char` at or after `from`.
 fn find_unescaped(text: &str, ch: char, from: usize) -> Option<usize> {
     let mut pos = from;
     loop {
@@ -695,6 +757,7 @@ pub fn markdown_options() -> Options {
         | Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
 }
 
 /// Apply `f` outside `protected` ranges, which are kept verbatim.
@@ -726,7 +789,7 @@ pub fn replace_emoji(text: &str) -> String {
     })
 }
 
-/// Byte ranges of code, link/image and raw-HTML constructs (merged, sorted).
+/// Byte ranges of code, math, link/image and raw-HTML constructs (merged, sorted).
 fn protected_ranges(text: &str) -> Vec<Range<usize>> {
     let mut protected = Vec::new();
     let mut block_start: Option<usize> = None;
@@ -740,7 +803,9 @@ fn protected_ranges(text: &str) -> Vec<Range<usize>> {
                     protected.push(start..range.end);
                 }
             }
-            Event::Code(_) => protected.push(range),
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+                protected.push(range);
+            }
             Event::Start(Tag::Link { .. }) => link_start.push(range.start),
             Event::End(TagEnd::Link) => {
                 if let Some(start) = link_start.pop() {
@@ -776,14 +841,12 @@ fn protected_ranges(text: &str) -> Vec<Range<usize>> {
     merged
 }
 
-/// Markdown source for `text`: table-cell and math pipes escaped, bare URLs
-/// wrapped. Code, links/images and raw HTML stay verbatim so a link destination
-/// can't be corrupted.
+/// Markdown source for `text`: table-cell math pipes escaped and bare URLs
+/// wrapped. Code, links/images, raw HTML and math stay verbatim so formulas and
+/// link destinations can't be corrupted.
 pub fn markdown_source(text: &str) -> String {
     let text = escape_table_pipes(text);
-    transform_outside(&text, &protected_ranges(&text), |segment| {
-        linkify_segment(&escape_math_pipes(segment))
-    })
+    transform_outside(&text, &protected_ranges(&text), linkify_segment)
 }
 
 /// Whether `text` holds no Markdown syntax, so it can render verbatim.
@@ -826,6 +889,8 @@ pub fn markdown_to_plain(text: &str) -> String {
         match event {
             Event::Start(Tag::MetadataBlock(_)) => metadata = true,
             Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::InlineMath(t) => out.push_str(&crate::math::delimited_source(&t, false)),
+            Event::DisplayMath(t) => out.push_str(&crate::math::delimited_source(&t, true)),
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {

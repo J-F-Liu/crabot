@@ -768,6 +768,8 @@ pub(crate) enum Message {
     ProcessTick,
     /// Emitted at each local midnight to refresh date-dependent state.
     DateTick,
+    /// A background math formula render finished; redraw the view.
+    MathRendered,
     /// ACP HTTP server bridge events.
     Acp(crate::acp::AcpMessage),
     /// Screen-feedback windows for `send_input`.
@@ -1076,6 +1078,7 @@ impl App {
                 prompt::refresh_date(self);
                 Task::none()
             }
+            Message::MathRendered => Task::none(),
             Message::Acp(event) => crate::acp::update(self, event),
             Message::Notice(event) => notice::update(self, event),
         }
@@ -1237,6 +1240,7 @@ impl App {
         if window != self.main_window {
             return notice::view(&self.notice, window, self.settings.language);
         }
+        crate::views::math::begin_frame();
         let body = self.view_body();
         self.view_with_banner(body)
     }

@@ -1,7 +1,9 @@
 pub mod center_pane;
 pub mod export;
 pub mod icons;
+pub mod inline_flow;
 pub mod left_pane;
+pub mod math;
 pub mod modal;
 pub mod model_config;
 pub mod right_pane;

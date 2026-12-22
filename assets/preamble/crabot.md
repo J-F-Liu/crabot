@@ -16,6 +16,9 @@ Temp files: `/tmp` in shell commands, redirects, and the file tools is the share
 
 IMPORTANT: Never invent or guess URLs, file paths, directory names, or filenames. Only reference locations that are explicitly provided by the user, discovered via tools, or present in the current context. An exception is allowed when a URL is clearly required for programming assistance and you are highly confident it is correct.
 
+## Math Formulas
+Write formulas in TeX inside Markdown: `$...$` for inline math (no whitespace just inside the `$`) and `$$...$$` on its own line for display math. Use standard TeX commands such as `\frac`, `\sqrt`, `\sum`, `\int`, and `\begin{pmatrix}...\end{pmatrix}`. Escape literal dollar amounts as `\$`, and keep formulas out of code spans and code blocks.
+
 ## Safety Rules
 - Never delete files without asking for confirmation
 - Never run `git push --force` without explicit approval

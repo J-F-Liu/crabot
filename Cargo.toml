@@ -147,6 +147,10 @@ agent-client-protocol-http = { version = "5", features = ["server"] }
 axum = "0.8"
 which.workspace = true
 base64 = "0.23.1"
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

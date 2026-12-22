@@ -1,13 +1,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crabot::chat::{Dialog, Turn, TurnBody, streaming_tool_ids, tool_items};
+use crabot::chat::{
+    Dialog, MarkdownContent, MathFormula, Turn, TurnBody, streaming_tool_ids, tool_items,
+};
 use crabot::model::ModelConfig;
 use crabot::session::{SearchHit, SearchHitKind, Session};
 use crabot::user::{AttachmentKind, UserPrompt};
 use genai::chat::ChatRole;
 use iced::widget::markdown::Viewer as _;
-use iced::widget::text::Rich as RichText;
+use iced::widget::text::{LineHeight, Rich as RichText, Span, Wrapping};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding, Point, Rectangle, Size, Task,
     Theme, Vector, Widget,
@@ -19,7 +22,7 @@ use iced::{
     widget::scrollable::{AbsoluteOffset, Direction, RelativeOffset, Scrollbar},
     widget::{
         self, Space, button, column, container, hover, image, markdown, mouse_area, rich_text, row,
-        stack, text,
+        span, stack, svg, text,
     },
 };
 
@@ -35,7 +38,9 @@ use crate::{AskRequest, CenterPaneEvent, ConversationEvent};
 use crabot::i18n::Lang;
 
 use super::icons;
-use super::search_highlight::SearchRef;
+use super::inline_flow::{FlowItem, FlowKind, InlineFlow};
+use super::math as math_render;
+use super::search_highlight::{SearchRef, span_slice};
 use super::session_tabs::localize_tab_label;
 use super::styles::{
     assistant_bubble_style, bordered_bar_style, chip_style, content_box_style, icon_button_style,
@@ -46,7 +51,7 @@ use super::styles::{
 use super::theme::{
     CRABOT_DIALOG_RADIUS, color_accent, color_card, color_code_bg, color_code_border,
     color_code_text, color_danger_text, color_muted, color_success, color_surface,
-    color_tool_accent, thin_vertical,
+    color_text_strong, color_tool_accent, thin_vertical,
 };
 use super::tool_message::{
     arg_rows, ask_result_view, bold_font, highlighted_text, result_text, selectable,
@@ -62,6 +67,9 @@ const PAGE_SCROLL_FRACTION: f32 = 0.9;
 
 /// Vertical pixels scrolled per arrow-key press on the message view.
 pub(crate) const SCROLL_STEP: f32 = 40.0;
+
+/// Upward nudge so rasterized formula SVGs align with text ink baselines.
+const INLINE_FORMULA_RAISE: f32 = 1.0;
 
 /// Tallest a header bar's label grows before it scrolls.
 const HEADER_MAX_HEIGHT: f32 = 200.0;
@@ -384,7 +392,7 @@ impl<'a> TurnView<'a> {
     }
 
     /// Whether `md` renders as Markdown for `turn`, not plain text or source.
-    fn shows_markdown(&self, turn: usize, md: Option<&markdown::Content>, plain: bool) -> bool {
+    fn shows_markdown(&self, turn: usize, md: Option<&MarkdownContent>, plain: bool) -> bool {
         md.is_some() && !plain && !self.markdown_source_turns.contains(&turn)
     }
 
@@ -393,7 +401,7 @@ impl<'a> TurnView<'a> {
     fn body(
         &self,
         turn: usize,
-        md: Option<&'a markdown::Content>,
+        md: Option<&'a MarkdownContent>,
         plain: bool,
         text: &'a str,
         size: f32,
@@ -663,9 +671,31 @@ fn image_toggle<'a>(
     )
 }
 
+type StyledSpan = Span<'static, markdown::Uri>;
+
+/// A contiguous styled text run or a formula extracted from one.
+enum TextPart {
+    Run(Arc<[StyledSpan]>),
+    Formula {
+        index: usize,
+        color: Option<Color>,
+        link: Option<markdown::Uri>,
+    },
+}
+
+impl TextPart {
+    fn formula_index(&self) -> Option<usize> {
+        match self {
+            Self::Formula { index, .. } => Some(*index),
+            Self::Run(_) => None,
+        }
+    }
+}
+
 /// Markdown viewer; `markdown_theme` only styles spans, drawing uses the app theme.
 struct CrabotViewer<'a> {
     markdown_theme: &'a Theme,
+    content: &'a MarkdownContent,
     lang: Lang,
     /// Active search, if any.
     search: SearchRef<'a>,
@@ -691,14 +721,320 @@ impl<'a> CrabotViewer<'a> {
         settings: markdown::Settings,
         text: &markdown::Text,
         size: impl Into<iced::Pixels>,
-    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        self.text_run(settings, text)
-            .on_link_click(CenterPaneEvent::LinkClicked)
-            .size(size)
-            .line_height(settings.line_height)
-            .selectable(true)
-            .style(sel_markdown)
+    ) -> Element<'a, CenterPaneEvent> {
+        let size = size.into();
+        let spans = text.spans(settings, self.markdown_theme, self.highlighter());
+        let highlighted = self
+            .search
+            .and_then(|search| search.highlight_markdown(&spans));
+        let spans = highlighted.unwrap_or(spans);
+        let has_math = spans
+            .iter()
+            .any(|span| self.content.find_marker(&span.text, 0).is_some());
+        if !has_math {
+            return styled_run(spans, size, settings.line_height, Wrapping::Word).boxed();
+        }
+
+        let parts = self.math_parts(&spans);
+        let has_display = parts.iter().any(|part| {
+            part.formula_index()
+                .is_some_and(|index| self.content.math()[index].display)
+        });
+        if !has_display {
+            let items = self.inline_items(parts, settings, size);
+            return inline_flow(items, settings, size);
+        }
+
+        let mut blocks: Vec<Element<'static, CenterPaneEvent>> = Vec::new();
+        let mut inline: Vec<TextPart> = Vec::new();
+        for part in parts {
+            if part
+                .formula_index()
+                .is_some_and(|index| self.content.math()[index].display)
+            {
+                self.flush_inline_parts(std::mem::take(&mut inline), settings, size, &mut blocks);
+                let TextPart::Formula { index, color, link } = part else {
+                    unreachable!("display part is a formula");
+                };
+                blocks.push(self.display_formula_widget(
+                    &self.content.math()[index],
+                    settings,
+                    size,
+                    color.unwrap_or_else(color_text_strong),
+                    link,
+                ));
+            } else if !matches!(&part, TextPart::Run(run) if run_is_blank(run)) {
+                inline.push(part);
+            }
+        }
+        self.flush_inline_parts(inline, settings, size, &mut blocks);
+        column(blocks)
+            .spacing(settings.spacing.0)
+            .width(Length::Fill)
+            .boxed()
     }
+
+    fn math_parts(&self, spans: &[StyledSpan]) -> Vec<TextPart> {
+        let mut parts = Vec::new();
+        let mut run: Vec<StyledSpan> = Vec::new();
+        for span in spans {
+            let source = span.text.as_ref();
+            let mut cursor = 0;
+            while let Some(hit) = self.content.find_marker(source, cursor) {
+                if hit.start > cursor {
+                    run.push(span_slice(span, &source[cursor..hit.start]));
+                }
+                if !run.is_empty() {
+                    parts.push(TextPart::Run(std::mem::take(&mut run).into()));
+                }
+                parts.push(TextPart::Formula {
+                    index: hit.formula,
+                    color: span.color,
+                    link: span.link.clone(),
+                });
+                cursor = hit.end;
+            }
+            if cursor < source.len() {
+                run.push(if cursor == 0 {
+                    span.clone()
+                } else {
+                    span_slice(span, &source[cursor..])
+                });
+            }
+        }
+        if !run.is_empty() {
+            parts.push(TextPart::Run(run.into()));
+        }
+        parts
+    }
+
+    fn flush_inline_parts(
+        &self,
+        parts: Vec<TextPart>,
+        settings: markdown::Settings,
+        size: iced::Pixels,
+        blocks: &mut Vec<Element<'static, CenterPaneEvent>>,
+    ) {
+        let items = self.inline_items(parts, settings, size);
+        if !items.is_empty() {
+            blocks.push(inline_flow(items, settings, size));
+        }
+    }
+
+    fn inline_items(
+        &self,
+        parts: Vec<TextPart>,
+        settings: markdown::Settings,
+        size: iced::Pixels,
+    ) -> Vec<FlowItem> {
+        let mut items = Vec::new();
+        for part in parts {
+            match part {
+                TextPart::Run(run) => {
+                    append_text_flow_items(run, settings, size, &mut items);
+                }
+                TextPart::Formula { index, color, link } => {
+                    items.push(self.inline_formula_item(
+                        &self.content.math()[index],
+                        settings,
+                        size,
+                        color.unwrap_or_else(color_text_strong),
+                        link,
+                    ));
+                }
+            }
+        }
+        items
+    }
+
+    fn inline_formula_item(
+        &self,
+        formula: &MathFormula,
+        settings: markdown::Settings,
+        size: iced::Pixels,
+        color: Color,
+        link: Option<markdown::Uri>,
+    ) -> FlowItem {
+        let text = crabot::math::delimited_source(&formula.source, false);
+        if let Some(image) = math_render::formula(&formula.source, false, size.0, color) {
+            FlowItem {
+                content: formula_with_link(
+                    svg(image.handle)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .boxed(),
+                    link,
+                ),
+                kind: FlowKind::Formula {
+                    width: image.width,
+                    height: image.height,
+                    baseline: image.baseline + INLINE_FORMULA_RAISE,
+                },
+                text,
+            }
+        } else {
+            let mut fallback = span(text.clone()).font(Font::MONOSPACE).color(color);
+            if let Some(url) = link {
+                fallback = fallback.link(url);
+            }
+            FlowItem {
+                content: Space::new().width(0).height(0).boxed(),
+                kind: FlowKind::Text {
+                    spans: vec![fallback],
+                    size,
+                    line_height: settings.line_height,
+                },
+                text,
+            }
+        }
+    }
+
+    fn display_formula_widget(
+        &self,
+        formula: &MathFormula,
+        settings: markdown::Settings,
+        size: iced::Pixels,
+        color: Color,
+        link: Option<markdown::Uri>,
+    ) -> Element<'static, CenterPaneEvent> {
+        let body: Element<'static, CenterPaneEvent> =
+            if let Some(image) = math_render::formula(&formula.source, true, size.0, color) {
+                svg(image.handle)
+                    .width(Length::Fixed(image.width))
+                    .height(Length::Fixed(image.height))
+                    .boxed()
+            } else {
+                let raw = crabot::math::delimited_source(&formula.source, true);
+                formula_fallback_text(raw, size, settings.line_height, color).boxed()
+            };
+        let body = formula_with_link(body, link);
+        container(
+            widget::scrollable(container(body).center_x(Length::Fill))
+                .direction(Direction::Horizontal(Scrollbar::default())),
+        )
+        .width(Length::Fill)
+        .boxed()
+    }
+}
+
+fn inline_flow(
+    items: Vec<FlowItem>,
+    settings: markdown::Settings,
+    size: iced::Pixels,
+) -> Element<'static, CenterPaneEvent> {
+    InlineFlow::new(
+        items,
+        settings.line_height.to_absolute(size).0,
+        sel_markdown,
+    )
+    .boxed()
+}
+
+fn styled_run(
+    spans: Arc<[StyledSpan]>,
+    size: iced::Pixels,
+    line_height: LineHeight,
+    wrapping: Wrapping,
+) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
+    rich_text(spans)
+        .on_link_click(CenterPaneEvent::LinkClicked)
+        .size(size)
+        .line_height(line_height)
+        .wrapping(wrapping)
+        .selectable(true)
+        .style(sel_markdown)
+}
+
+fn formula_with_link(
+    content: Element<'static, CenterPaneEvent>,
+    link: Option<markdown::Uri>,
+) -> Element<'static, CenterPaneEvent> {
+    match link {
+        Some(url) => mouse_area(content)
+            .on_press(CenterPaneEvent::LinkClicked(url))
+            .interaction(mouse::Interaction::Pointer)
+            .boxed(),
+        None => content,
+    }
+}
+
+fn formula_fallback_text(
+    raw: String,
+    size: iced::Pixels,
+    line_height: LineHeight,
+    color: Color,
+) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
+    let spans: Arc<[StyledSpan]> = [span(raw).font(Font::MONOSPACE).color(color)].into();
+    styled_run(spans, size, line_height, Wrapping::WordOrGlyph)
+}
+
+/// Splits styled spans on hard line breaks (`\n`, `\r\n`, or `\r`), preserving styles.
+fn split_spans_on_newlines(spans: &[StyledSpan]) -> Vec<Vec<StyledSpan>> {
+    let mut lines: Vec<Vec<StyledSpan>> = vec![Vec::new()];
+    for span in spans {
+        let text = span.text.as_ref();
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let Some(relative) = text[cursor..].find(['\n', '\r']) else {
+                break;
+            };
+            let newline = cursor + relative;
+            if newline > cursor {
+                lines
+                    .last_mut()
+                    .expect("lines is non-empty")
+                    .push(span_slice(span, &text[cursor..newline]));
+            }
+            let mut next = newline + 1;
+            if text.as_bytes()[newline] == b'\r' && text.as_bytes().get(next) == Some(&b'\n') {
+                next += 1;
+            }
+            lines.push(Vec::new());
+            cursor = next;
+        }
+        if cursor < text.len() {
+            lines
+                .last_mut()
+                .expect("lines is non-empty")
+                .push(span_slice(span, &text[cursor..]));
+        }
+    }
+    lines
+}
+
+fn append_text_flow_items(
+    run: Arc<[StyledSpan]>,
+    settings: markdown::Settings,
+    size: iced::Pixels,
+    items: &mut Vec<FlowItem>,
+) {
+    let lines = split_spans_on_newlines(&run);
+    let last = lines.len().saturating_sub(1);
+    for (index, spans) in lines.into_iter().enumerate() {
+        if !spans.is_empty() {
+            let text = spans.iter().map(|span| span.text.as_ref()).collect();
+            items.push(FlowItem {
+                content: Space::new().width(0).height(0).boxed(),
+                kind: FlowKind::Text {
+                    spans,
+                    size,
+                    line_height: settings.line_height,
+                },
+                text,
+            });
+        }
+        if index != last {
+            items.push(FlowItem {
+                content: Space::new().width(0).height(0).boxed(),
+                kind: FlowKind::Break,
+                text: "\n".to_owned(),
+            });
+        }
+    }
+}
+
+fn run_is_blank(run: &[StyledSpan]) -> bool {
+    run.iter().all(|span| span.text.trim().is_empty())
 }
 
 impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for CrabotViewer<'a> {
@@ -712,6 +1048,18 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
 
     fn on_link_click(url: markdown::Uri) -> CenterPaneEvent {
         CenterPaneEvent::LinkClicked(url)
+    }
+
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        _url: &'a markdown::Uri,
+        _title: &'a str,
+        alt: &markdown::Text,
+    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
+        container(self.text_widget(settings, alt, settings.text_size))
+            .padding(settings.spacing.0)
+            .class(<Theme as markdown::Catalog>::code_block())
     }
 
     fn code_block(
@@ -824,7 +1172,7 @@ fn hover_copy<'a>(
 
 /// Render Markdown as selectable rich text.
 fn markdown_element<'a>(
-    md: &'a markdown::Content,
+    md: &'a MarkdownContent,
     text_size: f32,
     ctx: &TurnView<'a>,
 ) -> Element<'a, CenterPaneEvent> {
@@ -834,6 +1182,7 @@ fn markdown_element<'a>(
         settings,
         &CrabotViewer {
             markdown_theme: ctx.markdown_theme,
+            content: md,
             lang: ctx.lang,
             search: ctx.search,
         },

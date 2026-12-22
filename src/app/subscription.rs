@@ -240,6 +240,8 @@ pub(crate) fn subscription(state: &App) -> Subscription<Message> {
         drop_hover_sub,
         // Refresh the Date field when the local date rolls over at midnight.
         Subscription::run(midnight_events),
+        // Redraw Markdown formulas as background renders finish.
+        Subscription::run(crate::views::math::events).map(|()| Message::MathRendered),
         // One tick per process start/exit; each tick refreshes the cached
         // process list in App state (plus one initial snapshot tick).
         Subscription::run(process::events).map(|_| Message::ProcessTick),

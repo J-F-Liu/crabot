@@ -642,16 +642,17 @@ fn render_ask_answer(label: &str, class: &str, answer: &str, out: &mut String) {
 
 // ── markdown / escaping ───────────────────────────────────────────
 
-/// Escape table-cell/math pipes and linkify bare URLs (as the center pane does),
-/// then render markdown to HTML. Raw HTML is escaped and link/image destinations
-/// are restricted to safe schemes, so LLM output can't execute markup or
-/// navigate the exported page to `javascript:`/`file:` URLs.
+/// Escape table-cell math pipes and linkify bare URLs (matching the center
+/// pane), then render Markdown to HTML with raw HTML and unsafe destinations
+/// neutralized.
 fn markdown_to_html(text: &str) -> String {
     let source = crabot::chat::markdown_source(text);
     let parser =
         pulldown_cmark::Parser::new_ext(&source, markdown_options()).map(|event| match event {
             Event::Html(text) => Event::Html(escape_html(&text).into()),
             Event::InlineHtml(text) => Event::InlineHtml(escape_html(&text).into()),
+            Event::InlineMath(formula) => Event::Html(math_html(&formula, false).into()),
+            Event::DisplayMath(formula) => Event::Html(math_html(&formula, true).into()),
             // Neutralize unsafe destinations; CSP can't restrict link navigation.
             Event::Start(Tag::Link {
                 link_type,
@@ -690,6 +691,31 @@ fn markdown_to_html(text: &str) -> String {
     let mut html = String::new();
     html::push_html(&mut html, parser);
     html
+}
+
+/// Render a formula as inline SVG for the exported page, falling back to source.
+fn math_html(source: &str, display: bool) -> String {
+    let rgba = super::math::color_rgba(theme::color_text_strong());
+    match crabot::math::render_formula(source, display, 14.0, rgba) {
+        Ok(rendered) => {
+            if display {
+                format!("<span class=\"math math-display\">{}</span>", rendered.svg)
+            } else {
+                let descent = (rendered.height - rendered.baseline).max(0.0);
+                format!(
+                    "<span class=\"math math-inline\" style=\"vertical-align: -{descent}px\">{}</span>",
+                    rendered.svg
+                )
+            }
+        }
+        Err(_) => {
+            let raw = crabot::math::delimited_source(source, display);
+            format!(
+                "<span class=\"math math-fallback\">{}</span>",
+                escape_html(&raw)
+            )
+        }
+    }
 }
 
 /// Only `http(s)` link destinations are kept; everything else (`javascript:`,
@@ -818,6 +844,11 @@ body {
 .markdown table { border-collapse: collapse; margin: 0 0 8px; }
 .markdown th, .markdown td { border: 1px solid var(--border); padding: 4px 8px; }
 .markdown a { color: var(--primary); }
+.markdown .math svg { max-width: 100%; height: auto; }
+.markdown .math-inline { display: inline-block; line-height: 0; max-width: 100%; overflow-x: auto; }
+.markdown .math-inline svg { display: block; max-width: none; }
+.markdown .math-display { display: block; overflow-x: auto; text-align: center; margin: 8px 0; }
+.markdown .math-fallback { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); }
 .markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 {
   font-size: 1em;
   margin: 8px 0;

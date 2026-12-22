@@ -134,7 +134,10 @@ fn lit<Link>(span: Span<'_, Link>, hit: bool) -> Span<'_, Link> {
 }
 
 /// Clone `span` with `text` as its content, preserving the span's styling.
-fn span_slice(span: &Span<'static, markdown::Uri>, text: &str) -> Span<'static, markdown::Uri> {
+pub(super) fn span_slice(
+    span: &Span<'static, markdown::Uri>,
+    text: &str,
+) -> Span<'static, markdown::Uri> {
     Span {
         text: Cow::Owned(text.to_owned()),
         ..span.clone()
