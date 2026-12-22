@@ -1,12 +1,20 @@
 //! Static HTML export for the currently-viewed session, mirroring the center
 //! pane's layout and collapse state with native `<details>` elements.
+//! Session images are embedded as `data:` URIs; Markdown local paths are
+//! deliberately never resolved so LLM-authored text cannot read local files.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use base64::Engine as _;
 use crabot::chat::{Dialog, Turn, TurnBody, markdown_options, streaming_tool_ids, tool_items};
 use crabot::i18n::Lang;
 use crabot::session::Session;
+use crabot::tools::ImageBudget;
+use crabot::user::AttachmentKind;
 use pulldown_cmark::{Event, Tag, html};
 use serde_json::Value;
 
@@ -43,6 +51,60 @@ struct RenderCtx<'a> {
     expanded_dialogs: &'a HashSet<usize>,
     expanded_turns: &'a HashSet<(usize, usize)>,
     lang: Lang,
+    images: ImageEmbedder<'a>,
+}
+
+/// Export budget: sharp enough to read, small enough to keep pages portable.
+const EXPORT_IMAGE_BUDGET: ImageBudget = ImageBudget {
+    max_pixels: 2_000_000,
+    max_side: 1600,
+    max_bytes: 1_500_000,
+};
+
+/// Resolves session image paths and embeds each file once as a `data:` URI.
+struct ImageEmbedder<'a> {
+    workspace: &'a Path,
+    cache: RefCell<HashMap<PathBuf, Option<Rc<str>>>>,
+}
+
+impl<'a> ImageEmbedder<'a> {
+    fn new(workspace: &'a Path) -> Self {
+        Self {
+            workspace,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// `data:` URI for a session image path; `None` when it cannot be embedded.
+    /// Failures are cached too, so repeats skip disk I/O.
+    fn data_uri(&self, path: &str) -> Option<Rc<str>> {
+        let resolved = crabot::tools::resolve_path(path, self.workspace)
+            .inspect_err(|error| {
+                tracing::warn!(path, %error, "export image path could not be resolved");
+            })
+            .ok()?;
+        let cached = self.cache.borrow().get(&resolved).cloned();
+        if let Some(uri) = cached {
+            return uri;
+        }
+        let uri = encode_data_uri(&resolved);
+        self.cache.borrow_mut().insert(resolved, uri.clone());
+        uri
+    }
+}
+
+/// Encode one image file within [`EXPORT_IMAGE_BUDGET`] as a `data:` URI.
+fn encode_data_uri(path: &Path) -> Option<Rc<str>> {
+    let encoded = crabot::tools::encode_for_request(path, &EXPORT_IMAGE_BUDGET)
+        .inspect_err(|error| {
+            tracing::warn!(path = %path.display(), %error, "failed to encode image for export");
+        })
+        .ok()?;
+    let payload = base64::engine::general_purpose::STANDARD.encode(&encoded.data);
+    Some(Rc::from(format!(
+        "data:{};base64,{payload}",
+        encoded.media_type
+    )))
 }
 
 /// Render the whole session as a standalone HTML document.
@@ -57,6 +119,7 @@ pub(crate) fn render_session_html(
         expanded_dialogs,
         expanded_turns,
         lang,
+        images: ImageEmbedder::new(&session.workspace),
     };
     let mut body = String::new();
 
@@ -320,12 +383,25 @@ fn render_attachment_turn(turn: &Turn, ctx: &RenderCtx<'_>, out: &mut String) {
     w!(out, "</div>");
     w!(out, "<ul class=\"attachment-list\">");
     for item in items {
-        w!(
-            out,
-            "<li><span class=\"attachment-icon\">{}</span>{}</li>",
-            item.kind.icon(),
-            escape_html(item.display_name())
-        );
+        let name = item.display_name();
+        let uri = if item.kind == AttachmentKind::Image {
+            ctx.images.data_uri(&item.path)
+        } else {
+            None
+        };
+        w!(out, "<li>");
+        match uri {
+            Some(uri) => {
+                render_image_details("attachment-preview", item.kind.icon(), name, &uri, out)
+            }
+            None => w!(
+                out,
+                "<span class=\"attachment-icon\">{}</span>{}",
+                item.kind.icon(),
+                escape_html(name)
+            ),
+        }
+        w!(out, "</li>");
     }
     w!(out, "</ul></div>");
 }
@@ -422,6 +498,7 @@ fn render_tool_turn(
             w!(out, "<div class=\"tool-preview\">");
             render_args_rows(&tool_view::preview_rows(name, args), ctx.lang, out);
             w!(out, "</div>");
+            render_tool_image(result, ctx, out);
         } else {
             // Pending call: plain header + compact args, no expand control.
             w!(out, "<div class=\"tool-header\">");
@@ -578,6 +655,37 @@ fn render_result_box(label: &str, class: &str, text: &str, out: &mut String) {
     );
 }
 
+/// Collapsible image block shared by attachments and tool-result images.
+fn render_image_details(class: &str, icon: &str, name: &str, uri: &str, out: &mut String) {
+    let name = escape_html(name);
+    w!(
+        out,
+        "<details class=\"{class}\"><summary><span class=\"attachment-icon\">{icon}</span>{name}</summary><img src=\"{uri}\" alt=\"{name}\" loading=\"lazy\"></details>"
+    );
+}
+
+/// Collapsible picture attached by a successful tool result, mirroring the center pane.
+fn render_tool_image(
+    result: Option<&Result<String, String>>,
+    ctx: &RenderCtx<'_>,
+    out: &mut String,
+) {
+    let Some(Ok(text)) = result else {
+        return;
+    };
+    let Some(path) = crabot::tools::image_result_path(text) else {
+        return;
+    };
+    let Some(uri) = ctx.images.data_uri(path) else {
+        return;
+    };
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    render_image_details("tool-image", "🖼️", name, &uri, out);
+}
+
 fn render_ask_result(args: &Value, result: &Result<String, String>, lang: Lang, out: &mut String) {
     let question = args
         .get("question")
@@ -669,8 +777,9 @@ fn markdown_to_html(text: &str) -> String {
                 title,
                 id,
             }),
-            // Images are never fetched by the app's markdown viewer either;
-            // remote http(s) images are additionally blocked by the page CSP.
+            // Markdown images are never resolved from disk (LLM-authored
+            // paths must not read local files); remote http(s) images are
+            // blocked by the page CSP.
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
@@ -798,6 +907,31 @@ body {
 .attachment-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .attachment-list li { font-size: 13px; }
 .attachment-icon { margin-right: 6px; }
+.attachment-preview > summary, .tool-image > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.attachment-preview > summary::-webkit-details-marker,
+.tool-image > summary::-webkit-details-marker { display: none; }
+.attachment-preview > summary::before,
+.tool-image > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 10px;
+  margin-right: 6px;
+}
+.attachment-preview[open] > summary::before,
+.tool-image[open] > summary::before { content: "▾"; }
+.tool-image > summary { color: var(--tool-accent); font-size: 12px; }
+.attachment-preview img, .tool-image img {
+  display: block;
+  margin-top: 6px;
+  max-width: 100%;
+  max-height: 360px;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
 
 .turn-header { display: flex; align-items: center; gap: 6px; }
 .turn-header .indicator { color: var(--primary); font-size: 10px; }
