@@ -96,6 +96,10 @@ pub static TABLE: &[(&str, &str)] = &[
         "额外请求体必须是 JSON 对象；不会保存额外请求体。",
     ),
     ("Strict Mode", "严格模式"),
+    (
+        "Strict tool parameter schemas; disable if a provider rejects tools.",
+        "严格校验工具参数 Schema；服务商拒绝工具调用时可关闭。",
+    ),
     ("Search models…", "搜索模型…"),
     (
         "Select a provider to edit, or create a new one.",

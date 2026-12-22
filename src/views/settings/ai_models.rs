@@ -2,10 +2,10 @@ use std::sync::LazyLock;
 
 use super::{
     NEW_LABEL_INPUT_ID, NEW_MODEL_ID_INPUT_ID, NEW_PROVIDER_NAME_INPUT_ID, SettingsEvent,
-    SettingsState, SettingsTab, delete_button_style, field_row, form_card_style, label_col,
-    section_header,
+    SettingsState, SettingsTab, card_rule, delete_button_style, field_row, form_card_style, hint,
+    label_col, section_header, section_title, sub_card_style,
 };
-use crate::views::styles::styled_pick_list;
+use crate::views::styles::{primary_button, secondary_button, styled_pick_list};
 use crate::views::theme::{
     color_accent, color_border, color_card, color_danger_text, color_muted, color_selection,
     color_surface, color_text_strong,
@@ -16,11 +16,13 @@ use crabot::model::{Cost, Model, currency_symbol};
 use crabot::model_database::ModelDatabase;
 use genai::adapter::AdapterKind;
 use iced::{
-    Alignment, Border, Element, Length, Widget as _, mouse,
+    Alignment, Border, Color, Element, Length, Widget as _, mouse,
     widget::{
         PickList, Row, button, checkbox, column, container, mouse_area, row,
         scrollable::{Direction, Scrollbar},
-        text, text_input,
+        text,
+        text::Wrapping,
+        text_input, toggler,
     },
 };
 
@@ -210,23 +212,40 @@ fn can_fetch_models(state: &SettingsState) -> bool {
     !state.provider_base_url.trim().is_empty()
 }
 
-/// Small secondary-styled button (Add / Refresh actions in the model list).
-fn small_button(
+/// Compact action button with a single-line label.
+fn action_button(
     label: &'static str,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
     on_press: Option<SettingsEvent>,
 ) -> Element<'static, SettingsEvent> {
-    button(text(label).size(12))
-        .padding([2, 8])
-        .style(crate::views::styles::secondary_button)
+    button(text(label).size(12).wrapping(Wrapping::None))
+        .padding([3, 10])
+        .style(style)
         .on_press_maybe(on_press)
         .boxed()
 }
 
-/// Height of the models row: the ID list on the left, the editor on the right.
-const MODELS_SECTION_HEIGHT: f32 = 240.0;
+/// Stack an optional error message under a body element.
+fn with_error<'a>(
+    body: Element<'a, SettingsEvent>,
+    error: Option<&'a str>,
+) -> Element<'a, SettingsEvent> {
+    let mut items = vec![body];
+    if let Some(err) = error {
+        items.push(text(err).size(11).color(color_danger_text()).boxed());
+    }
+    column(items).spacing(4).width(Length::Fill).boxed()
+}
 
-/// Detail pane width, sharing the row with the model table.
-const MODEL_DETAIL_WIDTH: Length = Length::FillPortion(2);
+/// Height of the empty detail hint card, roughly matching a short model list.
+const MODEL_PLACEHOLDER_HEIGHT: f32 = 130.0;
+
+/// Maximum height of the model list before it scrolls; short lists hug their rows.
+const MODEL_LIST_MAX_HEIGHT: f32 = 220.0;
+
+/// List and detail panes share the row in a 2:3 ratio.
+const MODEL_LIST_WIDTH: Length = Length::FillPortion(2);
+const MODEL_DETAIL_WIDTH: Length = Length::FillPortion(3);
 
 /// Rows visible in the model list; longer lists show the search box.
 const MODEL_LIST_SCROLL_ROWS: usize = 9;
@@ -550,18 +569,18 @@ pub(super) fn provider_tab_view<'a>(state: &'a SettingsState) -> Element<'a, Set
                         SettingsEvent::Models(ModelsEvent::EditProviderApiType(v.to_string()))
                     })
                     .width(Length::Fill),
-                    label_col(lang.tr("Auth Type")),
+                    container(text(lang.tr("Auth Type")).size(14)).padding(iced::padding::left(12)),
                     styled_pick_list(AUTH_TYPES, selected_auth, |v| {
                         SettingsEvent::Models(ModelsEvent::EditProviderAuth(v.to_string()))
                     })
                     .width(Length::Fill),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .align_y(Alignment::Center)
             },
             api_key_row(state),
         ]
-        .spacing(10);
+        .spacing(12);
 
         // Extra Body and Headers stay hidden until "More" is clicked.
         if state.provider_advanced {
@@ -586,35 +605,14 @@ pub(super) fn provider_tab_view<'a>(state: &'a SettingsState) -> Element<'a, Set
                 ));
         }
 
-        form_body = form_body.push({
-            // Search box appears once the model list is long enough to scroll,
-            // and stays visible while a filter is applied.
-            let search = (!state.fetching_models
-                && (!state.model_filter.is_empty()
-                    || display_model_ids(state).len() > MODEL_LIST_SCROLL_ROWS))
-                .then(|| {
-                    text_input(lang.tr("Search models…"), &state.model_search)
-                        .on_input(|v| SettingsEvent::Models(ModelsEvent::EditModelSearch(v)))
-                        .on_submit(SettingsEvent::Models(ModelsEvent::ApplyModelFilter))
-                        .size(12)
-                        .padding([2, 6])
-                        .width(Length::Fixed(160.0))
-                        .boxed()
-                });
-            checkbox_row(
-                lang.tr("Strict Mode"),
-                state.provider_strict_mode,
-                |v| SettingsEvent::Models(ModelsEvent::ToggleProviderStrictMode(v)),
-                search,
-            )
-        });
+        form_body = form_body.push(strict_mode_row(state));
 
         // Invalid JSON keeps the stored value; say so instead of showing "Saved".
         let form_body = match &state.provider_form_error {
             Some(message) => form_body.push(form_error_row(message, lang)),
             None => form_body,
         };
-        let form_body = form_body.push(models_section_view(state));
+        let form_body = form_body.push(card_rule()).push(models_section_view(state));
 
         container(form_body)
             .padding(16)
@@ -772,12 +770,12 @@ pub(super) fn label_tab_view<'a>(state: &'a SettingsState) -> Element<'a, Settin
         .color(color_muted());
     column![
         header,
-        container(column![labels_section, super::section_rule(), hint].spacing(10))
-            .padding(16)
+        container(column![labels_section, hint].spacing(6))
+            .padding([10, 12])
             .style(form_card_style)
             .width(Length::Fill)
     ]
-    .spacing(10)
+    .spacing(8)
     .boxed()
 }
 
@@ -842,8 +840,9 @@ fn api_key_row<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
     } else {
         lang.tr("More")
     };
-    let more = small_button(
+    let more = action_button(
         toggle_label,
+        secondary_button,
         Some(SettingsEvent::Models(ModelsEvent::ToggleProviderAdvanced)),
     );
 
@@ -853,25 +852,20 @@ fn api_key_row<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
         .boxed()
 }
 
-fn checkbox_row<'a>(
-    label: &'static str,
-    checked: bool,
-    on_toggle: impl Fn(bool) -> SettingsEvent + 'a,
-    trailing: Option<Element<'a, SettingsEvent>>,
-) -> Element<'a, SettingsEvent> {
-    let cb = checkbox(checked)
-        .label("")
-        .on_toggle(on_toggle)
-        .style(crate::views::primary_checkbox);
-    let mut r = row![label_col(label), cb]
-        .spacing(10)
-        .align_y(Alignment::Center);
-    if let Some(t) = trailing {
-        r = r
-            .push(iced::widget::Space::new().width(Length::Fill).boxed())
-            .push(t);
-    }
-    r.boxed()
+/// Strict-mode switch with an inline hint instead of a bare checkbox row.
+fn strict_mode_row<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+    let lang = state.language;
+    row![
+        label_col(lang.tr("Strict Mode")),
+        toggler(state.provider_strict_mode)
+            .size(16)
+            .on_toggle(|v| SettingsEvent::Models(ModelsEvent::ToggleProviderStrictMode(v)))
+            .style(crate::views::primary_toggler),
+        hint(lang.tr("Strict tool parameter schemas; disable if a provider rejects tools.")),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .boxed()
 }
 
 /// Inline editor that adds a model by typing its ID; Enter or Add commits.
@@ -890,40 +884,161 @@ fn manual_add_editor<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent>
         .on_submit_maybe(can_commit.then_some(SettingsEvent::Models(ModelsEvent::AddModel)));
 
     let actions = row![
-        button(text(lang.tr("Add Model")).size(12))
-            .style(crate::views::styles::primary_button)
-            .on_press_maybe(can_commit.then_some(SettingsEvent::Models(ModelsEvent::AddModel))),
-        button(text(lang.tr("Cancel")).size(12))
-            .style(crate::views::styles::secondary_button)
-            .on_press(SettingsEvent::Models(ModelsEvent::CancelAddModel)),
+        action_button(
+            lang.tr("Add Model"),
+            primary_button,
+            can_commit.then_some(SettingsEvent::Models(ModelsEvent::AddModel)),
+        ),
+        action_button(
+            lang.tr("Cancel"),
+            secondary_button,
+            Some(SettingsEvent::Models(ModelsEvent::CancelAddModel)),
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut col = column![input, actions].spacing(4).width(Length::Fill);
-    if let Some(err) = &state.model_add_error {
-        col = col.push(text(err).size(11).color(color_danger_text()).boxed());
-    }
-    col.boxed()
+    with_error(
+        column![input, actions]
+            .spacing(4)
+            .width(Length::Fill)
+            .boxed(),
+        state.model_add_error.as_deref(),
+    )
 }
 
-/// Renders the models section with a table of checkboxes and model IDs.
+/// One checkbox + model ID row in the model list.
+fn model_row(state: &SettingsState, id: &str) -> Element<'static, SettingsEvent> {
+    let checked = provider_models(state).is_some_and(|ms| ms.iter().any(|m| m.id == id));
+    let is_selected = state.selected_model_id.as_deref() == Some(id);
+    let id = id.to_string();
+
+    let mut cb = checkbox(checked).style(crate::views::primary_checkbox);
+    if provider_named(state) {
+        let toggle_id = id.clone();
+        cb = cb.on_toggle(move |v| {
+            SettingsEvent::Models(ModelsEvent::ToggleModel(toggle_id.clone(), v))
+        });
+    }
+
+    let id_cell = mouse_area(
+        container(text(id.clone()).size(12).wrapping(Wrapping::None))
+            .padding([3, 6])
+            .width(Length::Fill)
+            .clip(true)
+            .style(move |_: &iced::Theme| {
+                let accent = color_accent();
+                container::Style {
+                    background: is_selected.then(|| accent.scale_alpha(0.12).into()),
+                    border: Border::default().rounded(4).width(1).color(if is_selected {
+                        accent.scale_alpha(0.3)
+                    } else {
+                        Color::TRANSPARENT
+                    }),
+                    ..container::Style::default()
+                }
+            }),
+    )
+    .on_press(SettingsEvent::Models(ModelsEvent::SelectModelDetail(id)));
+
+    container(
+        row![cb, id_cell]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .padding([2, 4])
+    .width(Length::Fill)
+    .boxed()
+}
+
+/// Left-hand card: optional search, scrollable rows, and the add/refresh footer.
+fn model_list_card<'a>(
+    state: &'a SettingsState,
+    total_count: usize,
+    display_ids: &[&str],
+) -> Element<'a, SettingsEvent> {
+    let lang = state.language;
+    let mut items: Vec<Element<'a, SettingsEvent>> = Vec::new();
+
+    // Keep search visible so an empty filter result can be cleared.
+    if !state.model_filter.is_empty() || total_count > MODEL_LIST_SCROLL_ROWS {
+        let search = text_input(lang.tr("Search models…"), &state.model_search)
+            .on_input(|v| SettingsEvent::Models(ModelsEvent::EditModelSearch(v)))
+            .on_submit(SettingsEvent::Models(ModelsEvent::ApplyModelFilter))
+            .size(12)
+            .padding([3, 8])
+            .width(Length::Fill);
+        items.push(container(search).padding([6, 8]).boxed());
+        items.push(card_rule());
+    }
+
+    let rows_view: Element<'_, SettingsEvent> = if display_ids.is_empty() {
+        container(
+            text(lang.tr("No models match the search filter."))
+                .size(11)
+                .color(color_muted()),
+        )
+        .padding([8, 4])
+        .width(Length::Fill)
+        .boxed()
+    } else {
+        let rows: Vec<Element<'_, SettingsEvent>> =
+            display_ids.iter().map(|&id| model_row(state, id)).collect();
+        column(rows).spacing(1).width(Length::Fill).boxed()
+    };
+
+    items.push(
+        container(
+            scrollable(rows_view)
+                .height(Length::Fit.max(MODEL_LIST_MAX_HEIGHT))
+                .width(Length::Fill),
+        )
+        .padding([4, 6])
+        .width(Length::Fill)
+        .boxed(),
+    );
+    items.push(card_rule());
+
+    let footer: Element<'a, SettingsEvent> = if state.adding_model {
+        manual_add_editor(state)
+    } else {
+        row![
+            action_button(
+                lang.tr("+ Add Model"),
+                secondary_button,
+                provider_named(state).then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
+            ),
+            action_button(
+                lang.tr("Refresh List"),
+                secondary_button,
+                can_fetch_models(state)
+                    .then_some(SettingsEvent::Models(ModelsEvent::RefreshModels)),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .boxed()
+    };
+    items.push(
+        container(with_error(footer, state.models_fetch_error.as_deref()))
+            .padding([6, 8])
+            .width(Length::Fill)
+            .boxed(),
+    );
+
+    container(column(items).spacing(0).width(Length::Fill))
+        .width(MODEL_LIST_WIDTH)
+        .style(sub_card_style)
+        .boxed()
+}
+
+/// Renders the models section with the model list card and detail panel.
 fn models_section_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
     let lang = state.language;
-    let header = label_col(lang.tr("Models"));
-
     // All IDs, narrowed by the applied filter when set.
     let all_ids = display_model_ids(state);
-    let display_ids: Vec<&str> = all_ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            state.model_filter.is_empty()
-                || model_matches_filter(id, &state.model_filter, &state.model_db)
-        })
-        .collect();
 
-    // Body: status or table + details
     let body: Element<'_, SettingsEvent> = if state.fetching_models {
         text(lang.tr("Loading models…"))
             .size(12)
@@ -934,123 +1049,46 @@ fn models_section_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEven
             manual_add_editor(state)
         } else {
             let actions = row![
-                button(text(lang.tr("Fetch Models")).size(12))
-                    .style(crate::views::styles::primary_button)
-                    .on_press_maybe(
-                        can_fetch_models(state)
-                            .then_some(SettingsEvent::Models(ModelsEvent::RefreshModels)),
-                    ),
-                button(text(lang.tr("Add Model")).size(12))
-                    .style(crate::views::styles::secondary_button)
-                    .on_press_maybe(
-                        provider_named(state)
-                            .then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
-                    ),
-            ]
-            .spacing(8);
-            let mut content = column![actions].spacing(4);
-            if let Some(err) = &state.models_fetch_error {
-                content = content.push(text(err).size(11).color(color_danger_text()).boxed());
-            }
-            content.boxed()
-        }
-    } else if display_ids.is_empty() {
-        container(
-            text(lang.tr("No models match the search filter."))
-                .size(11)
-                .color(color_muted()),
-        )
-        .padding(8)
-        .style(form_card_style)
-        .boxed()
-    } else {
-        // ── Table column ──────────────────────────────────────────
-        let model_rows: Vec<Element<'_, SettingsEvent>> = display_ids
-            .iter()
-            .map(|&id| {
-                let checked =
-                    provider_models(state).is_some_and(|ms| ms.iter().any(|m| m.id == id));
-                let is_selected = state.selected_model_id.as_deref() == Some(id);
-
-                // Disable checkbox until a new provider is named.
-                let can_toggle = provider_named(state);
-                let mut cb = checkbox(checked).style(crate::views::primary_checkbox);
-                if can_toggle {
-                    cb = cb.on_toggle(move |v| {
-                        SettingsEvent::Models(ModelsEvent::ToggleModel(id.to_string(), v))
-                    });
-                }
-
-                let id_cell = mouse_area(
-                    container(container(text(id.to_string()).size(12)).padding([2, 4])).style(
-                        move |_: &iced::Theme| {
-                            if is_selected {
-                                container::Style {
-                                    background: Some(color_accent().scale_alpha(0.12).into()),
-                                    border: Border::default()
-                                        .rounded(4)
-                                        .width(1)
-                                        .color(color_accent().scale_alpha(0.3)),
-                                    ..container::Style::default()
-                                }
-                            } else {
-                                container::Style::default()
-                            }
-                        },
-                    ),
-                )
-                .on_press(SettingsEvent::Models(ModelsEvent::SelectModelDetail(
-                    id.to_string(),
-                )));
-
-                container(row![cb, id_cell].spacing(8).align_y(Alignment::Center))
-                    .padding(1)
-                    .boxed()
-            })
-            .collect();
-
-        // Footer: manual-ID editor while adding, else Add + Refresh buttons.
-        let add_footer = container(if state.adding_model {
-            manual_add_editor(state)
-        } else {
-            row![
-                small_button(
-                    lang.tr("+ Add Model"),
-                    provider_named(state)
-                        .then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
-                ),
-                small_button(
-                    lang.tr("Refresh List"),
+                action_button(
+                    lang.tr("Fetch Models"),
+                    primary_button,
                     can_fetch_models(state)
                         .then_some(SettingsEvent::Models(ModelsEvent::RefreshModels)),
                 ),
+                action_button(
+                    lang.tr("Add Model"),
+                    secondary_button,
+                    provider_named(state)
+                        .then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
+                ),
             ]
             .spacing(8)
-            .boxed()
-        })
-        .padding(1);
-
-        let table = container(
-            column![
-                scrollable(column(model_rows).spacing(1))
-                    .height(Length::Fill)
-                    .width(Length::Fill),
-                add_footer
-            ]
-            .spacing(2),
-        )
-        .padding(2)
-        .width(Length::Fill)
-        .style(|_: &iced::Theme| container::Style {
-            border: Border::default().rounded(4).width(1).color(color_border()),
-            ..container::Style::default()
-        });
-
-        row![table, model_details_view(state)].spacing(10).boxed()
-    };
-    row![header, body]
+            .align_y(Alignment::Center)
+            .boxed();
+            with_error(actions, state.models_fetch_error.as_deref())
+        }
+    } else {
+        let display_ids: Vec<&str> = all_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                state.model_filter.is_empty()
+                    || model_matches_filter(id, &state.model_filter, &state.model_db)
+            })
+            .collect();
+        row![
+            model_list_card(state, all_ids.len(), &display_ids),
+            model_details_view(state)
+        ]
         .spacing(10)
-        .height(Length::Fixed(MODELS_SECTION_HEIGHT))
+        .align_y(Alignment::Start)
+        .width(Length::Fill)
+        .boxed()
+    };
+
+    column![section_title(lang.tr("Models")), body]
+        .spacing(8)
+        .width(Length::Fill)
         .boxed()
 }
 
@@ -1158,17 +1196,20 @@ fn model_detail_panel<'a>(
 
     container(column(rows).spacing(2))
         .padding(8)
-        .style(form_card_style)
+        .style(sub_card_style)
         .width(MODEL_DETAIL_WIDTH)
         .boxed()
 }
 
 /// Muted placeholder shown when no model detail is available.
 fn detail_placeholder(message: &'static str) -> Element<'static, SettingsEvent> {
-    container(text(message).size(11).color(color_muted()))
-        .padding(8)
-        .style(form_card_style)
+    container(text(message).size(12).color(color_muted()))
+        .padding(12)
+        .style(sub_card_style)
         .width(MODEL_DETAIL_WIDTH)
+        .height(Length::Fixed(MODEL_PLACEHOLDER_HEIGHT))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
         .boxed()
 }
 
@@ -1356,11 +1397,10 @@ fn model_edit_panel<'a>(
         ),
     ]);
 
-    let form = column(rows).spacing(6);
-
-    container(scrollable(form).width(Length::Fill).height(Length::Fill))
-        .padding(8)
-        .style(form_card_style)
+    // Fixed-size controls keep the natural height stable while typing.
+    container(column(rows).spacing(4))
+        .padding([6, 10])
+        .style(sub_card_style)
         .width(MODEL_DETAIL_WIDTH)
         .boxed()
 }
@@ -1390,7 +1430,7 @@ pub(super) fn ai_models_page<'a>(state: &'a SettingsState) -> Element<'a, Settin
     );
 
     column![providers_section, labels_section, action_row]
-        .spacing(16)
+        .spacing(12)
         .boxed()
 }
 
