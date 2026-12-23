@@ -1062,6 +1062,7 @@ pub(crate) fn execute(
     let forwarder = Arc::new(Mutex::new(
         ChunkForwarder::new(sink, UTF_8).watch_stderr_repeats(),
     ));
+    let stderr_notices = Arc::new(Mutex::new(StderrNoticeFilter::default()));
 
     // One mount table for the rewrite, the VFS, and the host-command bridge.
     let home_mount = real_home_mount();
@@ -1106,11 +1107,22 @@ pub(crate) fn execute(
                 }
             }
         };
+        let forward_stderr = Arc::clone(&forwarder);
+        let stderr_filter = Arc::clone(&stderr_notices);
         let mut execution = bash
             .execute(&script)
             .capture(MAX_STREAM_BYTES)
             .stdout_fn(push(OutStream::Stdout, Arc::clone(&forwarder)))
-            .stderr_fn(push(OutStream::Stderr, Arc::clone(&forwarder)))
+            .stderr_fn(move |bytes: Vec<u8>| {
+                let forwarder = Arc::clone(&forward_stderr);
+                let filtered = lock(&stderr_filter).push(&bytes);
+                async move {
+                    if !filtered.is_empty() {
+                        lock(&forwarder).push(OutStream::Stderr, &filtered);
+                    }
+                    Ok::<(), bashkit::Error>(())
+                }
+            })
             .into_future();
         let map_exec = |result: bashkit::Result<ExecResult>| {
             result.map_err(|error| script_error(error, &forwarder, timeout, &large_files))
@@ -1146,7 +1158,11 @@ pub(crate) fn execute(
     let result = result.map(|result| format_exec_result(&result));
 
     // Flush carried/coalesced bytes; the aborted ticker may still hold the lock.
+    let trailing = lock(&stderr_notices).finish();
     if let Some(mut guard) = super::try_lock_for(&forwarder, Duration::from_millis(200)) {
+        if !trailing.is_empty() {
+            guard.push(OutStream::Stderr, &trailing);
+        }
         guard.finish();
     }
     let files = FileAccess {
@@ -2959,10 +2975,66 @@ fn home_host_path() -> Option<PathBuf> {
     None
 }
 
+/// bashkit 0.25's banner when `sed`/`awk` lossily decode non-UTF-8 input;
+/// dropped so legacy-encoded files don't turn clean exits into a `STDERR:` block.
+const LOSSY_INPUT_NOTICE: &str =
+    "warning: input is not valid UTF-8; invalid bytes were replaced with U+FFFD";
+
+fn is_lossy_input_notice(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.strip_prefix(b"sed: ")
+        .or_else(|| line.strip_prefix(b"awk: "))
+        .is_some_and(|rest| rest == LOSSY_INPUT_NOTICE.as_bytes())
+}
+
+/// Drop lossy-input notice lines from complete stderr text.
+fn strip_lossy_input_notices(text: &str) -> Cow<'_, str> {
+    if !text.contains(LOSSY_INPUT_NOTICE) {
+        return Cow::Borrowed(text);
+    }
+    let mut filter = StderrNoticeFilter::default();
+    let mut bytes = filter.push(text.as_bytes());
+    bytes.extend(filter.finish());
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Line-buffers streamed stderr to drop the notice across arbitrary chunk splits.
+#[derive(Default)]
+struct StderrNoticeFilter {
+    partial: Vec<u8>,
+}
+
+impl StderrNoticeFilter {
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.partial.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(pos) = self.partial[start..].iter().position(|&b| b == b'\n') {
+            let end = start + pos + 1;
+            if !is_lossy_input_notice(&self.partial[start..end]) {
+                out.extend_from_slice(&self.partial[start..end]);
+            }
+            start = end;
+        }
+        self.partial.drain(..start);
+        out
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if is_lossy_input_notice(&self.partial) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.partial)
+        }
+    }
+}
+
 /// Format an `ExecResult` as UTF-8 text, surfacing bashkit's head truncation.
 fn format_exec_result(result: &ExecResult) -> String {
     let stdout = super::decode_plain(result.stdout.as_bytes(), UTF_8);
     let stderr = super::decode_plain(result.stderr.as_bytes(), UTF_8);
+    let stderr = strip_lossy_input_notices(&stderr);
     let mut output = super::combine_output(&stdout, &stderr, result.exit_code);
     if result.stdout_truncated || result.stderr_truncated {
         if !output.is_empty() {

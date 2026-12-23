@@ -304,6 +304,36 @@ fn bashkit_real_file_writes() {
     assert_eq!(copied, "hello\n");
 }
 
+/// bashkit's lossy non-UTF-8 notice is dropped without hiding real stderr.
+#[test]
+fn bashkit_non_utf8_lossy_notice_omitted_from_stderr() {
+    let tmp = TempDir::new("bash_non_utf8_notice").unwrap();
+    fs::write(tmp.join("gbk.txt"), b"abc \xd6\xd0\xce\xc4\n").unwrap();
+
+    for cmd in ["sed 's/abc/xyz/' gbk.txt", "awk '{print}' gbk.txt"] {
+        let (result, chunks) = stream_and_collect(cmd, &tmp.path, None);
+        let result = result.unwrap();
+        assert!(
+            !result.contains("STDERR:") && !result.contains("not valid UTF-8"),
+            "{cmd}: {result}"
+        );
+        assert!(!chunks.concat().contains("not valid UTF-8"), "{cmd}");
+    }
+
+    let result = run_bash(
+        "sed 's/abc/xyz/' gbk.txt; printf 'real error\\n' >&2",
+        &tmp.path,
+        None,
+    )
+    .unwrap();
+    assert!(result.contains("xyz "), "unexpected: {result}");
+    assert!(
+        result.contains("STDERR:\nreal error"),
+        "unexpected: {result}"
+    );
+    assert!(!result.contains("not valid UTF-8"), "unexpected: {result}");
+}
+
 // ── read-only root enforcement ──────────────────────────────
 
 /// Writes outside the workspace, home, and `/tmp` mounts must FAIL with a
