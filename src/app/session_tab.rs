@@ -6,6 +6,7 @@ use crate::app::prompt_options::PromptOptions;
 use crate::app::session_state::SessionState;
 use crate::llm::DialogPhase;
 use crate::tools::todo::{self, TodoList};
+use crate::views::model_config::MultiModelState;
 use crate::views::search_bar::SearchState;
 use crabot::chat::{TextContent, TurnBody};
 use crabot::session::Session;
@@ -102,6 +103,8 @@ pub(crate) struct SessionTab {
     pub(crate) scroll_offset: Option<f32>,
     /// Left-pane options owned by this tab (restored when switching back to it).
     pub(crate) pane: PromptOptions,
+    /// Virtual Multi tab state on this tab's model-config bar (UI-only).
+    pub(crate) multi_model: MultiModelState,
     /// End status indicator — set when a stream finishes, cleared when a new dialog starts.
     pub(crate) end_status: Option<SessionEndStatus>,
     /// Hierarchical label path, e.g. `Some([1, 2])` → "Session 1-2" (task
@@ -140,6 +143,7 @@ impl SessionTab {
             todo_items,
             scroll_offset: None,
             pane,
+            multi_model: MultiModelState::default(),
             end_status: None,
             task_path: None,
             task_call_id: None,

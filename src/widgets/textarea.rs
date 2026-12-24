@@ -1,11 +1,17 @@
 //! Multi-line text input with bounded, coalescing undo/redo history.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use iced::advanced::text::parser::PlainText;
+use iced::advanced::text::editor::Editor as _;
 use iced::widget::text_editor;
-use iced::widget::text_editor::TextEditor;
+
+use super::editor_view::EditorView;
+
+/// The concrete laid-out editor owned by the renderer (`cosmic_text` backed).
+pub(crate) type RawEditor = iced::advanced::graphics::text::Editor;
 
 /// Messages that the `TextArea` component can process.
 #[derive(Debug, Clone)]
@@ -34,6 +40,65 @@ impl Message {
 struct EditSnapshot {
     text: String,
     cursor: text_editor::Cursor,
+}
+
+/// Process-wide source of unique editor buffer identities.
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_buffer_id() -> u64 {
+    NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The editor buffer plus a text revision counter and unique identity for
+/// cached measurements.
+#[derive(Debug)]
+pub(crate) struct EditorBuffer {
+    pub(crate) editor: RawEditor,
+    pub(crate) revision: u64,
+    /// Distinguishes buffers that happen to share the same revision counter.
+    pub(crate) id: u64,
+}
+
+impl EditorBuffer {
+    pub(crate) fn with_text(text: &str) -> Self {
+        Self {
+            editor: RawEditor::with_text(text),
+            revision: 0,
+            id: next_buffer_id(),
+        }
+    }
+
+    fn replace(&mut self, text: &str) {
+        self.editor = RawEditor::with_text(text);
+        self.bump_revision();
+    }
+
+    fn perform(&mut self, action: text_editor::Action) {
+        let is_edit = action.is_edit();
+        self.editor.perform(action);
+        if is_edit {
+            self.bump_revision();
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+impl Clone for EditorBuffer {
+    /// Clones the text, cursor, and selection. The layout and scroll offset are
+    /// intentionally reset until the next layout pass, and the clone gets its
+    /// own identity and revision so cached measurements cannot be shared.
+    fn clone(&self) -> Self {
+        let mut editor = RawEditor::with_text(&self.editor.text());
+        editor.move_to(self.editor.cursor());
+        Self {
+            editor,
+            revision: 0,
+            id: next_buffer_id(),
+        }
+    }
 }
 
 /// Maximum number of undo units retained per stack. When exceeded, the oldest
@@ -81,13 +146,24 @@ struct LastEdit {
 }
 
 /// A multi-line text input with undo/redo history.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TextArea {
-    content: text_editor::Content,
+    content: RefCell<EditorBuffer>,
     undo_stack: VecDeque<EditSnapshot>,
     redo_stack: VecDeque<EditSnapshot>,
     /// The most recent edit; `None` after navigation, undo/redo, or reset.
     last_edit: Option<LastEdit>,
+}
+
+impl Clone for TextArea {
+    fn clone(&self) -> Self {
+        Self {
+            content: RefCell::new(self.content.borrow().clone()),
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
+            last_edit: self.last_edit,
+        }
+    }
 }
 
 impl TextArea {
@@ -99,7 +175,7 @@ impl TextArea {
     /// Creates a new `TextArea` seeded with the given text.
     pub fn with_text(text: &str) -> Self {
         Self {
-            content: text_editor::Content::with_text(text),
+            content: RefCell::new(EditorBuffer::with_text(text)),
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             last_edit: None,
@@ -129,7 +205,7 @@ impl TextArea {
             let anchor = self.cursor().position;
             self.perform(action);
             let cursor = self.cursor();
-            self.content.move_to(text_editor::Cursor {
+            self.content.get_mut().editor.move_to(text_editor::Cursor {
                 position: cursor.position,
                 selection: Some(anchor),
             });
@@ -142,7 +218,7 @@ impl TextArea {
     pub fn view<'a, AppMessage: Clone + 'a>(
         &'a self,
         on_action: impl Fn(Message) -> AppMessage + 'a,
-    ) -> TextEditor<'a, PlainText, AppMessage> {
+    ) -> EditorView<'a, AppMessage> {
         self.view_impl(on_action, None)
     }
 
@@ -151,7 +227,7 @@ impl TextArea {
         &'a self,
         on_action: impl Fn(Message) -> AppMessage + 'a,
         on_paste: AppMessage,
-    ) -> TextEditor<'a, PlainText, AppMessage> {
+    ) -> EditorView<'a, AppMessage> {
         self.view_impl(on_action, Some(on_paste))
     }
 
@@ -159,9 +235,11 @@ impl TextArea {
         &'a self,
         on_action: impl Fn(Message) -> AppMessage + 'a,
         on_paste: Option<AppMessage>,
-    ) -> TextEditor<'a, PlainText, AppMessage> {
-        let editor = text_editor(&self.content);
-        let editor = match on_paste {
+    ) -> EditorView<'a, AppMessage> {
+        let editor = EditorView::new(&self.content, move |action| {
+            on_action(Message::Edit(action))
+        });
+        match on_paste {
             Some(message) => editor.key_binding(move |press| {
                 if paste_key(&press) {
                     Some(text_editor::Binding::Custom(message.clone()))
@@ -170,23 +248,22 @@ impl TextArea {
                 }
             }),
             None => editor,
-        };
-        editor.on_action(move |action| on_action(Message::Edit(action)))
+        }
     }
 
     /// Returns the text content.
     pub fn text(&self) -> String {
-        self.content.text()
+        self.content.borrow().editor.text()
     }
 
     /// Returns `true` when the content holds no non-whitespace text.
     pub fn is_blank(&self) -> bool {
-        self.content.text().trim().is_empty()
+        self.text().trim().is_empty()
     }
 
     /// Returns the current cursor position.
     pub fn cursor(&self) -> text_editor::Cursor {
-        self.content.cursor()
+        self.content.borrow().editor.cursor()
     }
 
     /// Empties the content but keeps it on the undo stack, so `undo` recalls it.
@@ -196,7 +273,7 @@ impl TextArea {
 
     /// Replaces all text content and resets the undo/redo history.
     pub fn set_text(&mut self, text: &str) {
-        self.content = text_editor::Content::with_text(text);
+        self.content.get_mut().replace(text);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit = None;
@@ -207,7 +284,7 @@ impl TextArea {
         self.push_undo();
         self.redo_stack.clear();
         self.last_edit = None;
-        self.content = text_editor::Content::with_text(text);
+        self.content.get_mut().replace(text);
     }
 
     /// Applies an edit action, snapshotting the state before each undo unit.
@@ -235,7 +312,7 @@ impl TextArea {
             // Navigation, selection, and scrolling break the coalescing run.
             self.last_edit = None;
         }
-        self.content.perform(action);
+        self.content.get_mut().perform(action);
     }
 
     fn undo(&mut self) {
@@ -270,14 +347,15 @@ impl TextArea {
 
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
-            text: self.content.text(),
-            cursor: self.content.cursor(),
+            text: self.text(),
+            cursor: self.cursor(),
         }
     }
 
     fn restore_snapshot(&mut self, snapshot: &EditSnapshot) {
-        self.content = text_editor::Content::with_text(&snapshot.text);
-        self.content.move_to(snapshot.cursor);
+        let inner = self.content.get_mut();
+        inner.replace(&snapshot.text);
+        inner.editor.move_to(snapshot.cursor);
     }
 }
 

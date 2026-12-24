@@ -595,6 +595,8 @@ pub(crate) enum ConversationEvent {
     /// A validated prompt whose fresh workspace-tree scan finished — it can now
     /// be injected or launched.
     SendWithFreshTree(Box<conversation::PendingSend>),
+    /// A validated multi-model prompt whose fresh workspace-tree scan finished.
+    SendMultiWithFreshTree(Box<conversation::PendingMultiSend>),
     ToggleTurnExpand(usize, usize),
     /// Pin the viewport, then set a (turn, body)'s raw source view to `show`.
     SetMarkdownSource(usize, SourceBody, bool),
@@ -1223,17 +1225,6 @@ impl App {
         self.models
             .get_config(&self.conversation.viewing().pane.selected_model)
             .cloned()
-    }
-
-    /// The label whose config matches `model_config`, when the model list has one.
-    pub(crate) fn find_model_label(&self, model_config: &ModelConfig) -> Option<String> {
-        self.models
-            .models
-            .iter()
-            .find(|(_, cfg)| {
-                cfg.provider_id == model_config.provider_id && cfg.model_id == model_config.model_id
-            })
-            .map(|(label, _)| label.clone())
     }
 
     // ── View composition ──────────────────────────────────────────

@@ -27,7 +27,7 @@ Every step stays visible instead of disappearing into a black box: each tool cal
 - [x] Native, high-performance built-in tools.
 - [x] Built in pure Rust — single native binary, no runtime dependency, zero GC pauses.
 - [x] Each session is saved as a JSONL file in the workspace `.agent/sessions` folder, appended message by message so nothing is lost if the app closes mid-turn.
-- [x] Multi-tab sessions view — switch between concurrent sessions, or let the agent delegate subtasks to new tabs.
+- [x] Multi-tab sessions view — switch between concurrent sessions, let the agent delegate subtasks to new tabs, or use the `Multi` model-config tab to fan one prompt out to several model/thinking configurations in parallel sessions.
 - [x] Prompt attachments — attach text and image files to a prompt, with clickable inline previews in the conversation.
 - [x] Configure through dialogs — a settings dialog with 8 tab pages (User Interface, AI Models, Prompt Recipes, Builtin Tools, Custom Tools, MCP Servers, Tool Playground, About), no need to write config files by hand.
 

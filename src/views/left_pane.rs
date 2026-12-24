@@ -33,8 +33,10 @@ pub(crate) fn left_pane<'a>(
 ) -> Element<'a, LeftPaneEvent> {
     let lang = settings.language;
     let left_w: f32 = settings.left_pane_width;
-    let selected_model: &String = &conversation.viewing().pane.selected_model;
-    let selected_preamble: &str = &conversation.viewing().pane.selected_preamble;
+    let viewing_tab = conversation.viewing();
+    let has_model_target = !viewing_tab.multi_model.is_active(models)
+        || viewing_tab.multi_model.selected_count(models) > 0;
+    let selected_preamble: &str = &viewing_tab.pane.selected_preamble;
     let agents_md_exists: bool = prompt.agents_md_exists;
     let tool_list_state: &ToolListState = &tools.tool_list_state;
     let preamble_options: &[FilepathEntry] = &prompt.preamble_options;
@@ -60,12 +62,18 @@ pub(crate) fn left_pane<'a>(
     let attachment_menu_expanded: bool = prompt.attachment_menu_expanded;
     let attachments: &[crabot::user::UserAttachment] = &prompt.attachments;
     let session_options: &[SessionEntry] = &conversation.session_list;
-    let current_session_id: &str = &conversation.viewing().session.id;
+    let current_session_id: &str = &viewing_tab.session.id;
     let enabled_mcp_servers: &HashSet<String> = &tools.enabled_mcp_servers;
     container(
         column![
             container(
-                model_config_view(models, selected_model, lang).map(LeftPaneEvent::ModelConfig),
+                model_config_view(
+                    models,
+                    &viewing_tab.pane.selected_model,
+                    &viewing_tab.multi_model,
+                    lang,
+                )
+                .map(LeftPaneEvent::ModelConfig),
             )
             .padding([2, 10]),
             scrollable(
@@ -121,6 +129,7 @@ pub(crate) fn left_pane<'a>(
                         prompt.drop_hover_at.is_some(),
                         files,
                         workspace_set,
+                        has_model_target,
                         lang,
                     )
                     .map(LeftPaneEvent::Prompt),

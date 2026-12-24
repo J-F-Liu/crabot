@@ -49,6 +49,18 @@ pub static TABLE: &[(&str, &str)] = &[
     // ── model config (model_config.rs) ──
     ("Open Settings", "打开设置"),
     ("Thinking Level", "思考级别"),
+    ("Multi", "多选"),
+    ("{} selected", "已选 {} 项"),
+    ("Model unavailable", "模型不可用"),
+    ("Unavailable model configs: {}", "以下模型配置不可用：{}"),
+    (
+        "Some selected models do not accept image input: {}",
+        "以下所选模型不支持图片输入：{}",
+    ),
+    (
+        "⚠️ Multi-model prompt was **not executed** because a selected model became unavailable:",
+        "⚠️ 多模型提示**未执行**，因为所选模型已不可用：",
+    ),
     // ── tool sections (tool_list.rs) ──
     ("MCP Tools", "MCP 工具"),
     ("Select All", "全选"),

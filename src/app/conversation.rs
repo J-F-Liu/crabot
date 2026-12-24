@@ -4,7 +4,7 @@ use crabot::HashSetExt;
 use crabot::chat::{Turn, TurnBody, markdown_to_plain};
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
-use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserPrompt, WorkMode};
+use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 use futures::{SinkExt, future::FutureExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ use crate::system;
 use crate::tools::process;
 use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
 use crate::views::export;
+use crate::views::model_config::MultiModelState;
 use crate::views::session_list::{
     SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
     mark_loading, relabel_actions, restore_load_earlier,
@@ -228,6 +229,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
         ConversationEvent::RenewSpawnReady(spawn) => return continue_renew_spawn(app, *spawn),
         ConversationEvent::SendWithFreshTree(pending) => {
             return continue_send_with_fresh_tree(app, *pending);
+        }
+        ConversationEvent::SendMultiWithFreshTree(pending) => {
+            return launch_multi_sessions(app, *pending);
         }
         ConversationEvent::ToggleTurnExpand(index, sub_index) => {
             let key = (index, sub_index);
@@ -567,7 +571,7 @@ fn session_options(app: &App, mut options: PromptOptions, session: &Session) -> 
     if let Some(label) = session
         .model
         .as_ref()
-        .and_then(|model| app.find_model_label(model))
+        .and_then(|model| app.models.find_label(model))
     {
         options.selected_model = label;
     }
@@ -937,7 +941,7 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
     // Spawn in the background — the parent keeps the view; the new tab shows
     // a running indicator and can be clicked to inspect.
     let tab_pos = spawn_tab(app, options, parent_id);
-    let tab_model_label = app.find_model_label(&spawn.model);
+    let tab_model_label = app.models.find_label(&spawn.model);
     {
         let tab = &mut app.conversation.session_tabs[tab_pos];
         let mut task_path = parent_path.unwrap_or_else(|| vec![spawn.number]);
@@ -977,35 +981,70 @@ fn search_event(app: &mut App, event: crate::views::SearchEvent) -> Task<Message
 
 // ── send / resend ──────────────────────────────────────────────────
 
-/// Refuse files that disappeared after selection, and images the selected
-/// model cannot consume, without clearing the prompt.
-fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>> {
-    let lang = app.settings.language;
-    if let Some(missing) = app
-        .prompt
+fn has_image_attachments(app: &App) -> bool {
+    app.prompt
         .attachments
         .iter()
-        .find(|item| !Path::new(&item.path).is_file())
-    {
-        let body = lang
-            .tr("{} is no longer available. Remove it and try again.")
-            .replacen("{}", missing.display_name(), 1);
-        return Some(show_message_dialog(
-            app.main_window,
-            rfd::MessageLevel::Warning,
-            lang.tr("Attachment not sent"),
-            &body,
-        ));
+        .any(|item| item.kind == AttachmentKind::Image)
+}
+
+/// Normalized prompt text (or the attachment-only placeholder), if non-empty.
+fn normalized_prompt_content(app: &App) -> Option<String> {
+    let raw = app.prompt.user_prompt.text();
+    let content = crabot::tools::normalize_newlines(&raw);
+    if content.trim().is_empty() {
+        return if app.prompt.attachments.is_empty() {
+            None
+        } else {
+            Some(ATTACHMENT_ONLY_PROMPT.to_string())
+        };
     }
-    let has_image = app
+    Some(content.into_owned())
+}
+
+/// Consume the editor draft and return `(mode, with_tree, attachments)`.
+fn take_prompt_draft(app: &mut App) -> (Option<WorkMode>, bool, Vec<UserAttachment>) {
+    let mode = app.prompt.workmode_enabled.then_some(app.prompt.workmode);
+    let with_tree = app.prompt.files.enabled;
+    let attachments = std::mem::take(&mut app.prompt.attachments);
+    app.prompt.files.enabled = false;
+    app.prompt.attachment_menu_expanded = false;
+    app.prompt.recipe_dropdown_expanded = false;
+    app.prompt.user_prompt.clear();
+    (mode, with_tree, attachments)
+}
+
+/// Refuse attachments that disappeared after selection without clearing the prompt.
+fn missing_attachment_guard(app: &App) -> Option<Task<Message>> {
+    let lang = app.settings.language;
+    let missing = app
         .prompt
         .attachments
         .iter()
-        .any(|item| item.kind == AttachmentKind::Image);
-    if has_image
-        && let Some(info) = app.models.get_model_info(model)
-        && !info.vision
+        .find(|item| !Path::new(&item.path).is_file())?;
+    let body = lang
+        .tr("{} is no longer available. Remove it and try again.")
+        .replacen("{}", missing.display_name(), 1);
+    Some(show_message_dialog(
+        app.main_window,
+        rfd::MessageLevel::Warning,
+        lang.tr("Attachment not sent"),
+        &body,
+    ))
+}
+
+/// Refuse missing attachments or images unsupported by `model`.
+fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>> {
+    if let Some(task) = missing_attachment_guard(app) {
+        return Some(task);
+    }
+    if has_image_attachments(app)
+        && app
+            .models
+            .get_model(model)
+            .is_some_and(|m| !m.supports_vision())
     {
+        let lang = app.settings.language;
         return Some(show_message_dialog(
             app.main_window,
             rfd::MessageLevel::Warning,
@@ -1019,11 +1058,17 @@ fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>
 }
 
 pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
-    let raw = app.prompt.user_prompt.text();
-    let content = crabot::tools::normalize_newlines(&raw).into_owned();
-    if content.trim().is_empty() && app.prompt.attachments.is_empty() {
-        return Task::none();
+    if app
+        .conversation
+        .viewing()
+        .multi_model
+        .is_active(&app.models)
+    {
+        return send_multi_prompt(app);
     }
+    let Some(content) = normalized_prompt_content(app) else {
+        return Task::none();
+    };
     let Some(model) = app.selected_model_config() else {
         return Task::none();
     };
@@ -1035,27 +1080,12 @@ pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
         return task;
     }
 
-    // Attachments alone still need a text part for providers and the dialog title.
-    let content = if content.trim().is_empty() {
-        ATTACHMENT_ONLY_PROMPT.to_string()
-    } else {
-        content
-    };
-
     // Idle send starts a new dialog: reset the snapshot scope so write/edit re-captures.
     if !app.conversation.viewing_is_streaming() {
         snapshot::clear_snapshots(app.conversation.viewing_mut());
     }
 
-    // Capture everything needed before touching the input state.
-    let mode = app.prompt.workmode_enabled.then_some(app.prompt.workmode);
-    let with_tree = app.prompt.files.enabled;
-    let attachments = std::mem::take(&mut app.prompt.attachments);
-    app.prompt.files.enabled = false;
-    app.prompt.attachment_menu_expanded = false;
-    app.prompt.recipe_dropdown_expanded = false;
-    app.prompt.user_prompt.clear();
-
+    let (mode, with_tree, attachments) = take_prompt_draft(app);
     let tab_number = app.conversation.viewing_tab_number();
 
     // Unchecked path: launch directly with no workspace tree.
@@ -1068,8 +1098,7 @@ pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
         );
     }
 
-    // Checked path: rebuild the tree at send time so the model sees the
-    // current workspace layout; the prompt launches once the scan lands.
+    // Rebuild the tree at send time so the model sees the current workspace layout.
     let workspace = app.prompt.workspace.1.clone();
     Task::perform(
         async move {
@@ -1110,7 +1139,7 @@ pub(crate) struct PendingSend {
     mode: Option<WorkMode>,
     model: ModelConfig,
     files_tree: String,
-    attachments: Vec<crabot::user::UserAttachment>,
+    attachments: Vec<UserAttachment>,
 }
 
 /// Complete a checked-path send once the off-thread tree scan lands.
@@ -1135,6 +1164,210 @@ fn continue_send_with_fresh_tree(app: &mut App, pending: PendingSend) -> Task<Me
     )
 }
 
+/// Whether `tab` is an idle, ordinary session with no dialogs yet.
+fn can_reuse_empty_tab(tab: &SessionTab) -> bool {
+    tab.task_path.is_none()
+        && tab.session.is_empty()
+        && !tab.running()
+        && tab.session_state.pending_prompt.is_none()
+}
+
+/// Fan the editor's prompt out to the checked model configs in separate sessions.
+fn send_multi_prompt(app: &mut App) -> Task<Message> {
+    let targets: Vec<(String, ModelConfig)> = app
+        .conversation
+        .viewing()
+        .multi_model
+        .selected_sources(&app.models)
+        .map(|(label, cfg)| (label.to_string(), cfg.clone()))
+        .collect();
+    if targets.is_empty() {
+        return Task::none();
+    }
+    let Some(content) = normalized_prompt_content(app) else {
+        return Task::none();
+    };
+
+    // Validate the whole batch before consuming the draft so failures are atomic.
+    if app.prompt.workspace.1.as_os_str().is_empty() {
+        app.overlay.show_workspace_dialog = true;
+        return Task::none();
+    }
+    if let Some(task) = missing_attachment_guard(app) {
+        return task;
+    }
+    if has_image_attachments(app) {
+        let non_vision: Vec<String> = targets
+            .iter()
+            .filter(|(_, model)| {
+                app.models
+                    .get_model(model)
+                    .is_some_and(|m| !m.supports_vision())
+            })
+            .map(|(label, model)| format!("{label} ({})", model.model_id))
+            .collect();
+        if !non_vision.is_empty() {
+            let lang = app.settings.language;
+            let body = lang
+                .tr("Some selected models do not accept image input: {}")
+                .replacen("{}", &non_vision.join(", "), 1);
+            return show_message_dialog(
+                app.main_window,
+                rfd::MessageLevel::Warning,
+                lang.tr("Images not supported"),
+                &body,
+            );
+        }
+    }
+
+    let source_tab_number = app.conversation.viewing_tab_number();
+    let reuse_empty_source = can_reuse_empty_tab(app.conversation.viewing());
+    let multi_model = app.conversation.viewing().multi_model.clone();
+    let (mode, with_tree, attachments) = take_prompt_draft(app);
+    let options = app.capture_options();
+
+    let mut pending = PendingMultiSend {
+        source_tab_number,
+        reuse_empty_source,
+        multi_model,
+        with_tree,
+        prompt: UserPrompt::new(mode, content, None).with_attachments(attachments),
+        targets,
+        options,
+    };
+    if !with_tree {
+        return launch_multi_sessions(app, pending);
+    }
+
+    // Scan once so every target session receives the same workspace tree.
+    let workspace = app.prompt.workspace.1.clone();
+    Task::perform(
+        async move {
+            let files_tree = super::prompt::scan_files_tree(workspace).await;
+            pending.prompt.workspace_tree = (!files_tree.is_empty()).then_some(files_tree);
+            pending
+        },
+        |pending| {
+            Message::Conversation(ConversationEvent::SendMultiWithFreshTree(Box::new(pending)))
+        },
+    )
+}
+
+/// A validated multi-model prompt awaiting or ready for launch.
+#[derive(Clone)]
+pub(crate) struct PendingMultiSend {
+    source_tab_number: usize,
+    reuse_empty_source: bool,
+    multi_model: MultiModelState,
+    with_tree: bool,
+    prompt: UserPrompt,
+    targets: Vec<(String, ModelConfig)>,
+    options: PromptOptions,
+}
+
+/// Restore a failed batch's draft, or report it on the source session if the editor has newer text.
+fn restore_multi_draft(app: &mut App, pending: &PendingMultiSend) -> Task<Message> {
+    if super::prompt::restore_draft(app, &pending.prompt) {
+        app.prompt.files.enabled |= pending.with_tree;
+        return Task::none();
+    }
+    if app
+        .conversation
+        .tab_pos(pending.source_tab_number)
+        .is_none()
+    {
+        return Task::none();
+    }
+    let lang = app.settings.language;
+    let reason = lang.tr(
+        "⚠️ Multi-model prompt was **not executed** because a selected model became unavailable:",
+    );
+    let notice = session_state::unexecuted_prompt_notice(reason, &pending.prompt);
+    session_state::session_event(app, pending.source_tab_number, SessionEvent::Notice(notice))
+}
+
+/// Create (or reuse for the first target) the target sessions and launch all streams.
+fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Message> {
+    if pending.targets.is_empty() {
+        return Task::none();
+    }
+
+    // Models may have been edited in Settings while the tree scan ran.
+    let unavailable: Vec<String> = pending
+        .targets
+        .iter()
+        .filter(|(_, model)| app.models.get_model(model).is_none())
+        .map(|(label, _)| label.clone())
+        .collect();
+    if !unavailable.is_empty() {
+        let lang = app.settings.language;
+        let body =
+            lang.tr("Unavailable model configs: {}")
+                .replacen("{}", &unavailable.join(", "), 1);
+        let dialog = show_message_dialog(
+            app.main_window,
+            rfd::MessageLevel::Warning,
+            lang.tr("Model unavailable"),
+            &body,
+        );
+        return Task::batch([restore_multi_draft(app, &pending), dialog]);
+    }
+
+    let mut first_pos = app.conversation.viewing;
+    let mut tasks = Vec::with_capacity(pending.targets.len() + 2);
+    for (index, (label, model_cfg)) in pending.targets.iter().enumerate() {
+        let reusable_pos = if index == 0 && pending.reuse_empty_source {
+            app.conversation.tab_pos(pending.source_tab_number)
+        } else {
+            None
+        };
+        let reused =
+            reusable_pos.filter(|&pos| can_reuse_empty_tab(&app.conversation.session_tabs[pos]));
+        let pos = match reused {
+            Some(pos) => {
+                let tab = &mut app.conversation.session_tabs[pos];
+                tab.pane.selected_model.clone_from(label);
+                tab.pane.files_enabled = false;
+                pos
+            }
+            None => {
+                let options = PromptOptions {
+                    selected_model: label.clone(),
+                    files_enabled: false,
+                    ..pending.options.clone()
+                };
+                spawn_tab(app, options, String::new())
+            }
+        };
+        // Sending leaves the Multi tab's checked items unchanged on every target.
+        app.conversation.session_tabs[pos].multi_model = pending.multi_model.clone();
+
+        if index == 0 {
+            first_pos = pos;
+        }
+        // Clear pre-image scope left by dialogs deleted on a reused tab.
+        snapshot::clear_snapshots(&mut app.conversation.session_tabs[pos]);
+        tasks.push(launch_dialog_with_options(
+            app,
+            pos,
+            model_cfg,
+            pending.prompt.clone(),
+            None,
+            &pending.options,
+        ));
+    }
+
+    // Switch to the first target only if the user is still on the source tab.
+    if app.conversation.viewing != first_pos
+        && app.conversation.viewing_tab_number() == pending.source_tab_number
+    {
+        tasks.push(views::scroll_to_end().discard());
+        tasks.push(app.set_viewing(first_pos));
+    }
+
+    Task::batch(tasks)
+}
+
 /// Set up a new dialog from `content` on the given tab and start streaming.
 /// `system_prompt_override` replaces the configured system prompt (used by the
 /// task tool to inject a mode-specific sub-agent preamble).
@@ -1144,6 +1377,26 @@ fn launch_dialog(
     model: &ModelConfig,
     user_prompt: UserPrompt,
     system_prompt_override: Option<String>,
+) -> Task<Message> {
+    // Background tabs use saved options; the viewing tab uses the live pane.
+    let options = app.tab_options(tab_pos);
+    launch_dialog_with_options(
+        app,
+        tab_pos,
+        model,
+        user_prompt,
+        system_prompt_override,
+        &options,
+    )
+}
+
+fn launch_dialog_with_options(
+    app: &mut App,
+    tab_pos: usize,
+    model: &ModelConfig,
+    user_prompt: UserPrompt,
+    system_prompt_override: Option<String>,
+    options: &PromptOptions,
 ) -> Task<Message> {
     let tab = &mut app.conversation.session_tabs[tab_pos];
     let dialog_index = tab.session.dialogs.len();
@@ -1162,6 +1415,7 @@ fn launch_dialog(
         model,
         Some(user_prompt),
         system_prompt_override,
+        options,
     )
 }
 
@@ -1248,13 +1502,14 @@ fn resend_session(app: &mut App) -> Task<Message> {
         return Task::none();
     };
     let tab_pos = app.conversation.viewing;
+    let options = app.tab_options(tab_pos);
     let tab = app.conversation.viewing_mut();
     tab.expanded_dialogs.clear();
     if let Some(index) = tab.session.dialogs.len().checked_sub(1) {
         tab.expanded_dialogs.insert(index);
     }
     // `tab` borrow ends here (NLL); start_dialog takes a fresh &mut App.
-    start_dialog(app, tab_pos, &model, None, None)
+    start_dialog(app, tab_pos, &model, None, None, &options)
 }
 
 /// Clone the viewing session into a new tab; needs a completed reply.
@@ -1362,23 +1617,19 @@ fn surface_session_in_list(app: &mut App, tab_pos: usize) {
     });
 }
 
-/// Prepare and launch an LLM dialog stream for the given tab.
-/// `system_prompt_override` replaces the configured system prompt when set
-/// (used by the task tool to inject a mode-specific sub-agent preamble).
-pub(crate) fn start_dialog(
+/// Launch a dialog stream with `options`; `system_prompt_override` replaces the configured prompt.
+fn start_dialog(
     app: &mut App,
     tab_pos: usize,
     model_config: &ModelConfig,
     user_prompt: Option<UserPrompt>,
     system_prompt_override: Option<String>,
+    options: &PromptOptions,
 ) -> Task<Message> {
     let Some(model) = app.models.get_model_info(model_config) else {
         return Task::none();
     };
 
-    // A background sub-agent is not the viewing tab: build its request from
-    // the tab's own options, not the live pane.
-    let options = app.tab_options(tab_pos);
     let workspace = options.workspace_or(&app.prompt.workspace.1);
 
     prepare_session_tab(app, tab_pos, model_config, workspace.clone());
@@ -1388,7 +1639,7 @@ pub(crate) fn start_dialog(
     // Needs `&app`, so build it before re-borrowing the tab below.
     let system_prompt = match system_prompt_override {
         Some(override_prompt) => override_prompt,
-        None => system::build(&app.prompt, &options, &app.tools.tool_registry),
+        None => system::build(&app.prompt, options, &app.tools.tool_registry),
     };
 
     // Re-borrow for the remaining setup.

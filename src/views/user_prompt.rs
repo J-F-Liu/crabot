@@ -19,7 +19,6 @@ use crate::{FocusedTarget, PromptEvent};
 use crabot::i18n::Lang;
 use crabot::user::{AttachmentKind, UserAttachment, WorkMode};
 
-// The prompt editor's state, work mode, recipes, attachments, files, and UI language.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn user_prompt_view<'a>(
     user_prompt: &'a TextArea,
@@ -32,10 +31,10 @@ pub(crate) fn user_prompt_view<'a>(
     drop_hover: bool,
     files: &'a FileTreePane,
     workspace_set: bool,
+    has_model_target: bool,
     lang: Lang,
 ) -> Element<'a, PromptEvent> {
-    // Blank input sends nothing, so the button shows that instead of failing silently.
-    let can_send = !user_prompt.is_blank() || !attachments.is_empty();
+    let can_send = has_model_target && (!user_prompt.is_blank() || !attachments.is_empty());
 
     let workmode_bar = crate::views::segmented_tab_bar(WorkMode::all().iter().map(|mode| {
         (
@@ -107,6 +106,7 @@ pub(crate) fn user_prompt_view<'a>(
             |msg| PromptEvent::EditTextArea(FocusedTarget::UserPrompt, msg),
             PromptEvent::PasteClipboard,
         )
+        .scrollbar(true)
         .height(120);
     let editor = if drop_hover {
         editor.style(drop_target_editor_style)

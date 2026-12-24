@@ -56,7 +56,12 @@ pub(crate) fn open_settings(app: &mut App) -> Task<Message> {
 /// Handle model-config events that don't open settings (selection changes).
 pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> Task<Message> {
     let tab = app.conversation.viewing_mut();
-    if model_config::update(event, &mut app.models, &mut tab.pane.selected_model) {
+    if model_config::update(
+        event,
+        &mut app.models,
+        &mut tab.pane.selected_model,
+        &mut tab.multi_model,
+    ) {
         app.models.save();
     }
     Task::none()
@@ -97,6 +102,7 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             // Validate every tab's selected_model against the updated model list.
             for tab in &mut app.conversation.session_tabs {
                 tab.pane.selected_model = app.models.ensure_valid_label(&tab.pane.selected_model);
+                tab.multi_model.prune(&app.models);
             }
         }
         SettingsEvent::Recipes(RecipesEvent::SavePromptRecipes) => {

@@ -1012,6 +1012,7 @@ pub(super) fn textarea_field_row<'a>(
     let mut editor = area
         .view(on_action)
         .placeholder(placeholder)
+        .scrollbar(true)
         .height(Length::Fixed(height));
     if mono {
         editor = editor.font(iced::Font::MONOSPACE);

@@ -29,6 +29,19 @@ impl ModelList {
         }
     }
 
+    /// Label matching `config` exactly (including thinking), else by provider and model id.
+    pub fn find_label(&self, config: &ModelConfig) -> Option<String> {
+        self.models
+            .iter()
+            .find(|(_, cfg)| *cfg == config)
+            .or_else(|| {
+                self.models.iter().find(|(_, cfg)| {
+                    cfg.provider_id == config.provider_id && cfg.model_id == config.model_id
+                })
+            })
+            .map(|(label, _)| label.clone())
+    }
+
     pub fn get_config(&self, label: &str) -> Option<&ModelConfig> {
         self.models
             .get(label)
@@ -71,7 +84,7 @@ impl ModelList {
             max_tokens: model.max_tokens,
             thinking: config.thinking,
             thinking_level: config.thinking_level.clone(),
-            vision: model.input.iter().any(|m| m.eq_ignore_ascii_case("image")),
+            vision: model.supports_vision(),
         })
     }
 
@@ -124,6 +137,14 @@ pub struct Model {
     /// All pricing offers (different currencies / providers).
     #[serde(default, skip)]
     pub offers: Vec<Cost>,
+}
+
+impl Model {
+    pub fn supports_vision(&self) -> bool {
+        self.input
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case("image"))
+    }
 }
 
 impl std::fmt::Display for Model {

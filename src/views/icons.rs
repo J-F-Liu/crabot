@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use iced::{
     Element, Widget as _,
-    widget::{button, container, svg, text, tooltip},
+    widget::{button, container, svg, text, text::IntoFragment, tooltip},
 };
 
 use super::styles::{icon_button_style, tooltip_style};
@@ -123,7 +123,7 @@ pub(crate) fn icon_action_with<'a, M: Clone + 'static>(
 #[must_use]
 pub(crate) fn with_tooltip<'a, M: 'static>(
     content: Element<'a, M>,
-    tip: &'a str,
+    tip: impl IntoFragment<'a>,
 ) -> Element<'a, M> {
     tooltip(
         content,

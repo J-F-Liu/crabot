@@ -1168,7 +1168,8 @@ fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<
         }
     } else {
         let label = app
-            .find_model_label(configured)
+            .models
+            .find_label(configured)
             .unwrap_or_else(|| parent_selected.clone());
         (label, configured.clone())
     };
