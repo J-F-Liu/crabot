@@ -106,13 +106,14 @@ To keep context lean, a few habits help:
 
 ### Mouse
 
-| Gesture                 | Action                                                                                     |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| Drag across a message   | Select rendered Markdown or plain text (`Ctrl+C` copies it)                                |
-| Hover a message block   | Click its top-right copy icon to copy visible text (raw source in source view)             |
-| Double-click Markdown   | Show its raw source as selectable text (`Esc` returns to rendered Markdown)                |
-| Drag files onto the app | Attach them to the next prompt                                                             |
-| `Ctrl+Click` a link     | Open the link in your default browser                                                      |
+| Gesture                             | Action                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------ |
+| Drag across a message               | Select rendered Markdown or plain text (`Ctrl+C` copies it)                                |
+| Hover body or reasoning block       | Reveal its `</>` source-toggle and copy icons                                               |
+| Click `</>` icon                    | Toggle that block's raw Markdown source as selectable text (`Esc` exits all source views)  |
+| Click copy icon                     | Copy visible text (raw source when in source view)                                         |
+| Drag files onto the app             | Attach them to the next prompt                                                             |
+| `Ctrl+Click` a link                 | Open the link in your default browser                                                      |
 
 ### Prompt & inputs
 

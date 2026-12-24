@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::attention::{self, Attention, Owner};
 use crate::app::conversation::{dispatch_pending, switch_tab};
+use crate::app::session_tab::{SourceBody, prune_stale_markdown_sources};
 use crate::app::{
     App, ConversationEvent, Message, SessionEndStatus, SessionTab, StopSubtaskConfirm,
 };
@@ -584,6 +585,7 @@ pub(crate) fn update(
             // Only non-empty assistant messages are emitted, so record as-is.
             backfill_assistant_turn(state, session, &msg);
             session.push_message(msg);
+            prune_stale_markdown_sources(session, markdown_source_turns);
             let _ = session.save();
         }
         SessionEvent::TokenUsage(usage) => {
@@ -595,11 +597,7 @@ pub(crate) fn update(
             }
             session.accumulate_tokens(&tokens, model_cost);
             // Refresh the markdown cache after all chunks are collected.
-            if let Some(last) = session.last_turn_mut()
-                && let TurnBody::Text(tc) = &mut last.body
-            {
-                tc.refresh_md_cache();
-            }
+            refresh_last_turn_markdown(session, markdown_source_turns);
         }
         SessionEvent::Notice(text) => {
             session.push_notice(text);
@@ -624,6 +622,7 @@ pub(crate) fn update(
             record_error_turn(session, &message);
             // Stamp after the error turn so the Tally's updated_at covers it.
             clear_pending_with_notice(state, session);
+            prune_stale_markdown_sources(session, markdown_source_turns);
             session.stamp_response();
             end_stream(state, session, end_status, search, SessionEndStatus::Error);
             return if viewing {
@@ -634,11 +633,7 @@ pub(crate) fn update(
         }
         SessionEvent::Cancelled => {
             clear_pending_with_notice(state, session);
-            if let Some(last) = session.last_turn_mut()
-                && let TurnBody::Text(tc) = &mut last.body
-            {
-                tc.refresh_md_cache();
-            }
+            refresh_last_turn_markdown(session, markdown_source_turns);
             end_stream(
                 state,
                 session,
@@ -813,6 +808,19 @@ fn maybe_scroll_to_end_throttled(auto_scroll: &Cell<bool>, last: &Cell<Instant>)
     scroll_to_end()
 }
 
+/// Refresh the last text turn's Markdown cache and prune stale source keys.
+fn refresh_last_turn_markdown(
+    session: &mut Session,
+    markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
+) {
+    if let Some(last) = session.last_turn_mut()
+        && let TurnBody::Text(tc) = &mut last.body
+    {
+        tc.refresh_md_cache();
+    }
+    prune_stale_markdown_sources(session, markdown_source_turns);
+}
+
 /// Put the error into the stream's empty assistant placeholder, or push it fresh.
 fn record_error_turn(session: &mut Session, err: &str) {
     let msg = format!("Error: {err}");
@@ -870,7 +878,7 @@ fn replace_stale_placeholder(
     session: &mut Session,
     backfill_from: usize,
     expanded_turns: &mut HashSet<(usize, usize)>,
-    markdown_source_turns: &mut HashSet<usize>,
+    markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
 ) {
     if session.total_turns() > backfill_from
         && let Some(last) = session.last_turn()
@@ -881,7 +889,7 @@ fn replace_stale_placeholder(
         if session.pop_last_turn().is_some() {
             // Text turns track collapsed reasoning at sub-index 0.
             expanded_turns.remove(&(stale_index, 0));
-            markdown_source_turns.remove(&stale_index);
+            prune_stale_markdown_sources(session, markdown_source_turns);
         }
     }
 }

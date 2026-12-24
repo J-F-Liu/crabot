@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::app::session_state::{
     self, AskAction, SessionEvent, SpawnKind, SuccessorSpawn, TASK_DROPPED, fail_task_spawn,
 };
-use crate::app::session_tab::SessionTab;
+use crate::app::session_tab::{SessionTab, SourceBody, prune_stale_markdown_sources};
 use crate::app::snapshot;
 use crate::app::{
     App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, FocusedTarget, Message,
@@ -90,10 +90,13 @@ fn pin_scroll_then(
         .map(Message::Conversation)
 }
 
-/// Show raw Markdown source for `turn`, or clear all source views when `None`.
-pub(crate) fn set_markdown_source(app: &App, turn: Option<usize>) -> Task<Message> {
+/// Set raw source for a `(turn, body)` to `show`, or clear all when `None`.
+pub(crate) fn set_markdown_source(
+    app: &App,
+    change: Option<(usize, SourceBody, bool)>,
+) -> Task<Message> {
     pin_scroll_then(app, move |tab_number| {
-        ConversationEvent::ApplyMarkdownSource(tab_number, turn)
+        ConversationEvent::ApplyMarkdownSource(tab_number, change)
     })
 }
 
@@ -234,16 +237,17 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             tab.search.invalidate_offsets();
             app.layout.focused = None;
         }
-        ConversationEvent::ShowMarkdownSource(turn) => {
-            return set_markdown_source(app, Some(turn));
+        ConversationEvent::SetMarkdownSource(turn, body, show) => {
+            return set_markdown_source(app, Some((turn, body, show)));
         }
-        ConversationEvent::ApplyMarkdownSource(tab_number, turn) => {
+        ConversationEvent::ApplyMarkdownSource(tab_number, change) => {
             if app.conversation.viewing_tab_number() != tab_number {
                 return Task::none();
             }
             let tab = app.conversation.viewing_mut();
-            if let Some(turn) = turn {
-                tab.markdown_source_turns.insert(turn);
+            if let Some((turn, body, show)) = change {
+                tab.markdown_source_turns.set((turn, body), show);
+                prune_stale_markdown_sources(&tab.session, &mut tab.markdown_source_turns);
             } else {
                 tab.markdown_source_turns.clear();
             }

@@ -1,4 +1,3 @@
-pub mod double_click;
 pub mod dropdown;
 pub mod popup_menu;
 pub mod scoped_scrollable;

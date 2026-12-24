@@ -21,6 +21,8 @@ pub static TABLE: &[(&str, &str)] = &[
     ("Hide image", "收起图片"),
     ("Copy code", "复制代码"),
     ("Copy content", "复制内容"),
+    ("View Markdown source", "查看 Markdown 源码"),
+    ("Show rendered Markdown", "显示渲染视图"),
     // ── session header menu & info (center_pane.rs) ──
     ("Copy title", "复制标题"),
     ("Resend session", "重新发送"),

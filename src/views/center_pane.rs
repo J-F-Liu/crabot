@@ -27,10 +27,9 @@ use iced::{
 };
 
 use crate::app::session_state::SessionEvent;
-use crate::app::{AttachmentPreview, ConversationState, PreviewContent, SessionTab};
+use crate::app::{AttachmentPreview, ConversationState, PreviewContent, SessionTab, SourceBody};
 use crate::llm::DialogPhase;
 use crate::views::search_bar::SearchState;
-use crate::widgets::double_click::double_click;
 use crate::widgets::popup_menu::PopupMenu;
 use crate::widgets::scoped_scrollable::scrollable;
 use crate::widgets::selection_scope::selection_scope;
@@ -80,6 +79,9 @@ pub(crate) const PREVIEW_MAX_HEIGHT: f32 = 360.0;
 
 /// Height a long text preview scrolls within.
 const TEXT_PREVIEW_MAX_HEIGHT: f32 = 260.0;
+
+/// Top clearance for a leading code block so hover actions clear its copy chip.
+const HOVER_ACTION_PAD: f32 = 32.0;
 
 /// Snap the message scroll to the end; a relative offset keeps it pinned as content grows.
 pub(crate) fn scroll_to_end() -> Task<()> {
@@ -370,7 +372,7 @@ fn turn_count_badge(
 /// Shared context for building turn blocks.
 struct TurnView<'a> {
     expanded_turns: &'a HashSet<(usize, usize)>,
-    markdown_source_turns: &'a HashSet<usize>,
+    markdown_source_turns: &'a HashSet<(usize, SourceBody)>,
     attachment_previews: &'a HashMap<String, AttachmentPreview>,
     markdown_theme: &'a Theme,
     font_scale: f32,
@@ -391,30 +393,53 @@ impl<'a> TurnView<'a> {
         }
     }
 
-    /// Whether `md` renders as Markdown for `turn`, not plain text or source.
-    fn shows_markdown(&self, turn: usize, md: Option<&MarkdownContent>, plain: bool) -> bool {
-        md.is_some() && !plain && !self.markdown_source_turns.contains(&turn)
+    /// Whether `md` renders as Markdown for `key`, not plain text or raw source.
+    fn renders_markdown(&self, key: (usize, SourceBody), md: Option<&MarkdownContent>) -> bool {
+        md.is_some() && !self.markdown_source_turns.contains(&key)
     }
 
-    /// Markdown for `md`, or `text` verbatim when it holds no Markdown syntax
-    /// (which would fold its line breaks). Double-click reveals raw source.
+    /// Render `md` as Markdown unless `key` is shown as raw source.
     fn body(
         &self,
-        turn: usize,
+        key: (usize, SourceBody),
         md: Option<&'a MarkdownContent>,
-        plain: bool,
         text: &'a str,
         size: f32,
         style: fn(&Theme) -> text::Style,
     ) -> Element<'a, CenterPaneEvent> {
-        let show_markdown = self.shows_markdown(turn, md, plain);
+        let show_markdown = self.renders_markdown(key, md);
         let Some(md) = md.filter(|_| show_markdown) else {
             return self.plain_body(text, size, style);
         };
-        double_click(
-            markdown_element(md, size, self),
-            CenterPaneEvent::Conversation(ConversationEvent::ShowMarkdownSource(turn)),
-        )
+        let body = markdown_element(md, size, self);
+        if matches!(md.items().first(), Some(markdown::Item::CodeBlock { .. })) {
+            container(body)
+                .width(Length::Fill)
+                .padding(Padding::new(0.0).top(HOVER_ACTION_PAD))
+                .boxed()
+        } else {
+            body
+        }
+    }
+
+    /// Source-toggle button for a Markdown body `key`; `None` for plain text.
+    fn source_button(
+        &self,
+        key: (usize, SourceBody),
+        md: Option<&MarkdownContent>,
+    ) -> Option<Element<'a, CenterPaneEvent>> {
+        md.is_some().then(|| {
+            let source_shown = self.markdown_source_turns.contains(&key);
+            let tip = if source_shown {
+                self.lang.tr("Show rendered Markdown")
+            } else {
+                self.lang.tr("View Markdown source")
+            };
+            let event = ConversationEvent::SetMarkdownSource(key.0, key.1, !source_shown);
+            icons::icon_action(icons::CODE, tip, event)
+                .map(CenterPaneEvent::Conversation)
+                .boxed()
+        })
     }
 
     /// Selectable plain text styled for a turn body.
@@ -1150,24 +1175,39 @@ impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for Crabot
     }
 }
 
+/// Overlay `content` with top-right action chips shown while hovered.
+fn hover_actions<'a>(
+    content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
+    actions: impl IntoIterator<Item = Element<'a, CenterPaneEvent>>,
+) -> Element<'a, CenterPaneEvent> {
+    let mut actions = actions.into_iter().peekable();
+    if actions.peek().is_none() {
+        return content.boxed();
+    }
+    let chip = container(row(actions).spacing(2))
+        .padding(1)
+        .style(chip_style);
+    let overlay = container(chip)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Start)
+        .padding(4);
+    hover(container(content).width(Length::Fill), overlay).boxed()
+}
+
 /// Overlay `content` with a top-right copy chip shown while hovered.
 fn hover_copy<'a>(
     content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
     tip: &'a str,
     on_copy: impl Fn() -> ConversationEvent + 'a,
 ) -> Element<'a, CenterPaneEvent> {
-    let copy = container(icons::icon_action_with(icons::COPY, tip, move || {
-        CenterPaneEvent::Conversation(on_copy())
-    }))
-    .padding(1)
-    .style(chip_style);
-    let overlay = container(copy)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::Start)
-        .padding(4);
-    hover(content, overlay).boxed()
+    hover_actions(
+        content,
+        [icons::icon_action_with(icons::COPY, tip, move || {
+            CenterPaneEvent::Conversation(on_copy())
+        })],
+    )
 }
 
 /// Render Markdown as selectable rich text.
@@ -1247,14 +1287,10 @@ fn text_turn_block<'a>(
     if let Some(reasoning) = &tc.reasoning {
         // Default expanded; badge-row click toggles collapse.
         if !ctx.expanded_turns.contains(&(i, 0)) {
-            let reasoning_body = ctx.body(
-                i,
-                tc.reasoning_md.as_deref(),
-                tc.reasoning_plain,
-                reasoning,
-                13.0,
-                sel_muted,
-            );
+            let key = (i, SourceBody::Reasoning);
+            let md = tc.reasoning_markdown();
+            let reasoning_body = ctx.body(key, md, reasoning, 13.0, sel_muted);
+            let reasoning_body = hover_actions(reasoning_body, ctx.source_button(key, md));
             content_col = content_col.push(
                 container(reasoning_body)
                     .style(reasoning_box_style)
@@ -1270,13 +1306,24 @@ fn text_turn_block<'a>(
         }
     }
     // Rendered Markdown, with search matches highlighted inline.
-    let content_body = ctx.body(
-        i,
-        tc.content_md.as_deref(),
-        tc.content_plain,
-        &tc.content,
-        14.0,
-        sel_default,
+    let key = (i, SourceBody::Content);
+    let content_md = tc.content_markdown();
+    let content_body = ctx.body(key, content_md, &tc.content, 14.0, sel_default);
+    let copy = (!tc.content.is_empty()).then(|| {
+        // Strip Markdown unless the raw source view is shown.
+        let markdown = ctx.renders_markdown(key, content_md);
+        icons::icon_action_with(icons::COPY, ctx.lang.tr("Copy content"), move || {
+            ConversationEvent::Copy {
+                text: tc.content.clone(),
+                markdown,
+            }
+        })
+        .map(CenterPaneEvent::Conversation)
+        .boxed()
+    });
+    let content_body = hover_actions(
+        content_body,
+        ctx.source_button(key, content_md).into_iter().chain(copy),
     );
     let content_body = if distinguish_content {
         container(content_body)
@@ -1291,18 +1338,6 @@ fn text_turn_block<'a>(
             .boxed()
     } else {
         container(content_body).width(Length::Fill).boxed()
-    };
-    let content_body = if tc.content.is_empty() {
-        content_body
-    } else {
-        // Copy visible text: strip Markdown unless the raw source view is shown.
-        let markdown = ctx.shows_markdown(i, tc.content_md.as_deref(), tc.content_plain);
-        hover_copy(content_body, ctx.lang.tr("Copy content"), move || {
-            ConversationEvent::Copy {
-                text: tc.content.clone(),
-                markdown,
-            }
-        })
     };
     content_col = content_col.push(content_body);
 

@@ -359,6 +359,18 @@ impl TextContent {
         self.reasoning_plain = self.reasoning.as_deref().is_some_and(is_plain_text);
         self.reasoning_md = self.reasoning.as_deref().map(markdown_content);
     }
+
+    /// Parsed Markdown for the content when it renders as Markdown, not plain text.
+    pub fn content_markdown(&self) -> Option<&MarkdownContent> {
+        self.content_md.as_deref().filter(|_| !self.content_plain)
+    }
+
+    /// Parsed Markdown for the reasoning when it renders as Markdown, not plain text.
+    pub fn reasoning_markdown(&self) -> Option<&MarkdownContent> {
+        self.reasoning_md
+            .as_deref()
+            .filter(|_| !self.reasoning_plain)
+    }
 }
 
 // ── ToolResult ───────────────────────────────────────────────────────

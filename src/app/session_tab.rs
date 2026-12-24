@@ -7,7 +7,43 @@ use crate::app::session_state::SessionState;
 use crate::llm::DialogPhase;
 use crate::tools::todo::{self, TodoList};
 use crate::views::search_bar::SearchState;
+use crabot::chat::{TextContent, TurnBody};
 use crabot::session::Session;
+
+/// Which Markdown body of a text turn is shown as raw source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SourceBody {
+    Reasoning,
+    Content,
+}
+
+impl SourceBody {
+    /// Whether `tc` still has Markdown for this body to toggle.
+    fn has_markdown(self, tc: &TextContent) -> bool {
+        match self {
+            Self::Reasoning => tc.reasoning_markdown().is_some(),
+            Self::Content => tc.content_markdown().is_some(),
+        }
+    }
+}
+
+/// Drop source-view keys whose turn or body cannot currently toggle Markdown source.
+pub(crate) fn prune_stale_markdown_sources(
+    session: &Session,
+    markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
+) {
+    markdown_source_turns.retain(|&(index, body)| {
+        session
+            .dialogs
+            .iter()
+            .flat_map(|dialog| dialog.turns.iter())
+            .nth(index)
+            .is_some_and(|turn| match &turn.body {
+                TurnBody::Text(tc) => body.has_markdown(tc),
+                _ => false,
+            })
+    });
+}
 
 /// Decoded inline preview content.
 #[derive(Debug, Clone)]
@@ -52,8 +88,8 @@ pub(crate) struct SessionTab {
     pub(crate) expanded_turns: HashSet<(usize, usize)>,
     /// Expanded dialog indices.
     pub(crate) expanded_dialogs: HashSet<usize>,
-    /// Turns whose Markdown is shown as raw selectable source.
-    pub(crate) markdown_source_turns: HashSet<usize>,
+    /// `(turn, body)` pairs shown as raw Markdown source.
+    pub(crate) markdown_source_turns: HashSet<(usize, SourceBody)>,
     /// Inline previews, keyed by path.
     pub(crate) attachment_previews: HashMap<String, AttachmentPreview>,
     /// Latest preview load request id.

@@ -48,7 +48,9 @@ mod tool_state;
 
 pub(crate) use prompt_options::PromptOptions;
 pub(crate) use session_state::QueuedTask;
-pub(crate) use session_tab::{AttachmentPreview, PreviewContent, SessionEndStatus, SessionTab};
+pub(crate) use session_tab::{
+    AttachmentPreview, PreviewContent, SessionEndStatus, SessionTab, SourceBody,
+};
 
 // ── App ───────────────────────────────────────────────────────────
 
@@ -594,10 +596,10 @@ pub(crate) enum ConversationEvent {
     /// be injected or launched.
     SendWithFreshTree(Box<conversation::PendingSend>),
     ToggleTurnExpand(usize, usize),
-    /// Pin the viewport, then show a turn as raw selectable Markdown source.
-    ShowMarkdownSource(usize),
-    /// (tab number, turn index) — apply the source view change; `None` clears all.
-    ApplyMarkdownSource(usize, Option<usize>),
+    /// Pin the viewport, then set a (turn, body)'s raw source view to `show`.
+    SetMarkdownSource(usize, SourceBody, bool),
+    /// (tab number, change) — apply a source-view change; `None` clears all.
+    ApplyMarkdownSource(usize, Option<(usize, SourceBody, bool)>),
     /// Toggle the inline preview for a file attachment.
     ToggleAttachmentPreview(String, AttachmentKind),
     /// A decoded preview for (tab number, attachment path, request id).
