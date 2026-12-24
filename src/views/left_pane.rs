@@ -34,9 +34,10 @@ pub(crate) fn left_pane<'a>(
     let lang = settings.language;
     let left_w: f32 = settings.left_pane_width;
     let viewing_tab = conversation.viewing();
-    let has_model_target = !viewing_tab.multi_model.is_active(models)
-        || viewing_tab.multi_model.selected_count(models) > 0;
-    let selected_preamble: &str = &viewing_tab.pane.selected_preamble;
+    let has_model_target =
+        !prompt.multi_model.is_active(models) || prompt.multi_model.selected_count(models) > 0;
+    let selected_model: &str = &prompt.selected_model;
+    let selected_preamble: &str = &prompt.selected_preamble;
     let agents_md_exists: bool = prompt.agents_md_exists;
     let tool_list_state: &ToolListState = &tools.tool_list_state;
     let preamble_options: &[FilepathEntry] = &prompt.preamble_options;
@@ -67,13 +68,8 @@ pub(crate) fn left_pane<'a>(
     container(
         column![
             container(
-                model_config_view(
-                    models,
-                    &viewing_tab.pane.selected_model,
-                    &viewing_tab.multi_model,
-                    lang,
-                )
-                .map(LeftPaneEvent::ModelConfig),
+                model_config_view(models, selected_model, &prompt.multi_model, lang)
+                    .map(LeftPaneEvent::ModelConfig),
             )
             .padding([2, 10]),
             scrollable(

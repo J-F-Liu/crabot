@@ -2,14 +2,15 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use common::TempDir;
 use crabot::chat::{ToolResult, TurnBody};
 use crabot::model::ModelConfig;
 use crabot::session::{
-    RENEW_HINT_PROMPT, Session, SessionRecord, list_session_months, list_session_paths,
-    recent_months,
+    RENEW_HINT_PROMPT, Session, SessionOptions, SessionRecord, list_session_months,
+    list_session_paths, recent_months,
 };
 use crabot::tools::FileAccess;
 use genai::chat::{
@@ -805,6 +806,84 @@ fn tool_record_survives_dialog_rewrite() {
     let mut loaded = reload(&session);
     assert!(loaded.tool_names().unwrap().contains("read"));
     assert!(!loaded.record_tools(&read));
+}
+
+/// Count the `type: meta` lines in a session file.
+fn meta_records(session: &Session) -> usize {
+    std::fs::read_to_string(session.save_path().expect("save path"))
+        .expect("read session file")
+        .lines()
+        .filter(|line| line.contains(r#""type":"meta""#))
+        .count()
+}
+
+#[test]
+fn prompt_options_round_trip_in_meta() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    let options = SessionOptions {
+        model: "Kimi".into(),
+        selected_preamble: "crabot".into(),
+        preamble_enabled: true,
+        skills_enabled: true,
+        selected_skills: vec!["rust".into(), "web".into()],
+        workspace_enabled: true,
+        agents_md_enabled: false,
+        date_enabled: true,
+        files_enabled: false,
+        workmode: "Review".into(),
+        workmode_enabled: true,
+        enabled_tools: BTreeSet::from(["read".to_string(), "search".to_string()]),
+    };
+    session.options = Some(options.clone());
+    session.save().expect("save");
+    let loaded = reload(&session);
+    assert_eq!(loaded.options.as_ref(), Some(&options));
+
+    // A changed option appends a new Meta; the last one wins on reload.
+    let changed = SessionOptions {
+        model: "Flash".into(),
+        files_enabled: true,
+        ..options
+    };
+    session.options = Some(changed.clone());
+    session.save().expect("resave");
+    let loaded = reload(&session);
+    assert_eq!(loaded.options, Some(changed));
+    assert_eq!(meta_records(&session), 2, "option change appends one Meta");
+
+    // Saving again with unchanged options keeps the file as-is.
+    session.save().expect("no-op save");
+    assert_eq!(meta_records(&session), 2);
+}
+
+#[test]
+fn prompt_options_survive_fork_and_legacy_meta() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    session.options = Some(SessionOptions {
+        model: "Kimi".into(),
+        enabled_tools: BTreeSet::from(["read".to_string()]),
+        ..Default::default()
+    });
+    session.push_message(ChatMessage::user("hi"));
+    session.push_message(ChatMessage::assistant("hello"));
+    session.rebuild_dialogs();
+    session.save().expect("save");
+
+    let forked = session.fork();
+    assert_eq!(forked.options, session.options);
+    let loaded = Session::load(&forked.save_path().unwrap()).expect("load fork");
+    assert_eq!(loaded.options, session.options);
+
+    // Older files without an `options` field still parse.
+    let legacy: SessionRecord = serde_json::from_str(
+        r#"{"type":"meta","id":"legacy","parent":"","model":null,"title":"t","workspace":"/tmp","created_at":"2026-01-01 00:00:00"}"#,
+    )
+    .expect("legacy meta parses");
+    assert!(matches!(legacy, SessionRecord::Meta { options: None, .. }));
 }
 
 #[test]

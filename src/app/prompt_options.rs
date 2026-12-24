@@ -1,8 +1,7 @@
-//! Per-tab left-pane prompt options.
+//! Per-session left-pane prompt options.
 //!
-//! The live left-pane state mirrors the viewing tab; each tab keeps its own
-//! [`PromptOptions`] snapshot. Prompt draft, attachments, and MCP connections
-//! stay shared.
+//! Sessions record last-sent [`SessionOptions`], restored into the live pane on tab switch.
+//! Prompt drafts, attachments, and MCP connections stay shared.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,12 +9,13 @@ use std::path::{Path, PathBuf};
 use iced::Task;
 
 use crabot::HashSetExt;
-use crabot::session::Session;
+use crabot::model::ModelList;
+use crabot::session::{Session, SessionOptions};
 use crabot::user::WorkMode;
 
 use crate::app::{App, Message, PromptWorkspaceState, ToolState};
 
-/// Left-pane options owned by a single session tab.
+/// Left-pane options for one session request.
 #[derive(Debug, Clone)]
 pub(crate) struct PromptOptions {
     /// Model label picked in the model-config tab bar.
@@ -26,13 +26,13 @@ pub(crate) struct PromptOptions {
     pub(crate) preamble_enabled: bool,
     /// Whether the selected skills join the system prompt.
     pub(crate) skills_enabled: bool,
-    /// Skill files picked for this tab, in selection order.
+    /// Skill files picked for this session, in selection order.
     pub(crate) selected_skills: Vec<String>,
     /// Whether the workspace line joins the system prompt.
     pub(crate) workspace_enabled: bool,
-    /// Workspace picked for this tab.
+    /// Workspace picked for this session.
     pub(crate) workspace: PathBuf,
-    /// AGENTS.md content of `workspace` when the tab was captured.
+    /// AGENTS.md content of `workspace` when the options were built.
     pub(crate) agents_md: String,
     /// Whether the workspace's AGENTS.md joins the system prompt.
     pub(crate) agents_md_enabled: bool,
@@ -43,16 +43,14 @@ pub(crate) struct PromptOptions {
     /// Selected work mode and whether it is active.
     pub(crate) workmode: WorkMode,
     pub(crate) workmode_enabled: bool,
-    /// Enabled built-in, custom, and MCP tools for this tab.
+    /// Enabled built-in, custom, and MCP tools.
     pub(crate) enabled_tools: HashSet<String>,
-    /// Enabled MCP servers for this tab (connections themselves are shared).
+    /// Enabled MCP servers (connections themselves are shared).
     pub(crate) enabled_mcp_servers: HashSet<String>,
-    /// Latest `tools`-record revision this pane was synced to; unsent edits leave it old.
-    pub(crate) tools_revision: Option<u64>,
 }
 
 impl PromptOptions {
-    /// This tab's workspace when it still exists, else `fallback`.
+    /// This session's workspace when it still exists, else `fallback`.
     pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
         if self.workspace.is_dir() {
             self.workspace.clone()
@@ -61,16 +59,11 @@ impl PromptOptions {
         }
     }
 
-    /// Snapshot the live left-pane state, keeping the given model/preamble picks.
-    pub(crate) fn from_live(
-        prompt: &PromptWorkspaceState,
-        tools: &ToolState,
-        selected_model: String,
-        selected_preamble: String,
-    ) -> Self {
+    /// Snapshot the live left-pane state.
+    pub(crate) fn from_live(prompt: &PromptWorkspaceState, tools: &ToolState) -> Self {
         Self {
-            selected_model,
-            selected_preamble,
+            selected_model: prompt.selected_model.clone(),
+            selected_preamble: prompt.selected_preamble.clone(),
             preamble_enabled: prompt.preamble_enabled,
             skills_enabled: prompt.skills_enabled,
             selected_skills: prompt.selected_skills.clone(),
@@ -84,16 +77,76 @@ impl PromptOptions {
             workmode_enabled: prompt.workmode_enabled,
             enabled_tools: tools.enabled_tools.clone(),
             enabled_mcp_servers: tools.enabled_mcp_servers.clone(),
-            tools_revision: None,
         }
     }
 
-    /// Take the tool selection from the session's latest `tools` record.
-    pub(crate) fn seed_tools_from_session(&mut self, session: &Session) {
-        if let Some(names) = session.tool_names() {
-            self.enabled_tools.clone_from(names);
+    /// Build options from recorded session state and cached `agents_md`.
+    pub(crate) fn from_session(
+        session: &Session,
+        models: &ModelList,
+        tools: &ToolState,
+        agents_md: &str,
+    ) -> Self {
+        let recorded = session.options.clone().unwrap_or_default();
+        let enabled_tools: HashSet<String> = if session.options.is_some() {
+            recorded.enabled_tools.into_iter().collect()
+        } else {
+            // Legacy sessions without recorded options fall back to their tools record.
+            session.tool_names().cloned().unwrap_or_default()
+        };
+        let selected_model = if models.models.contains_key(&recorded.model) {
+            recorded.model.clone()
+        } else if let Some(label) = session
+            .model
+            .as_ref()
+            .and_then(|model| models.find_label(model))
+        {
+            label
+        } else {
+            models.ensure_valid_label(&recorded.model)
+        };
+        let workspace = session.workspace.clone();
+        let mut options = Self {
+            selected_model,
+            selected_preamble: recorded.selected_preamble,
+            preamble_enabled: recorded.preamble_enabled,
+            skills_enabled: recorded.skills_enabled,
+            selected_skills: recorded.selected_skills,
+            workspace_enabled: recorded.workspace_enabled,
+            agents_md: if recorded.agents_md_enabled {
+                agents_md.to_string()
+            } else {
+                String::new()
+            },
+            agents_md_enabled: recorded.agents_md_enabled,
+            date_enabled: recorded.date_enabled,
+            files_enabled: recorded.files_enabled,
+            workmode: WorkMode::from(recorded.workmode.as_str()),
+            workmode_enabled: recorded.workmode_enabled,
+            workspace,
+            enabled_tools,
+            enabled_mcp_servers: HashSet::new(),
+        };
+        options.sync_mcp_servers(tools);
+        options
+    }
+
+    /// Serializable session record of these options.
+    pub(crate) fn to_session_options(&self) -> SessionOptions {
+        SessionOptions {
+            model: self.selected_model.clone(),
+            selected_preamble: self.selected_preamble.clone(),
+            preamble_enabled: self.preamble_enabled,
+            skills_enabled: self.skills_enabled,
+            selected_skills: self.selected_skills.clone(),
+            workspace_enabled: self.workspace_enabled,
+            agents_md_enabled: self.agents_md_enabled,
+            date_enabled: self.date_enabled,
+            files_enabled: self.files_enabled,
+            workmode: self.workmode.name.to_string(),
+            workmode_enabled: self.workmode_enabled,
+            enabled_tools: self.enabled_tools.iter().cloned().collect(),
         }
-        self.tools_revision = session.tools_revision();
     }
 
     /// Drop tools that task sub-agents must not call.
@@ -101,21 +154,10 @@ impl PromptOptions {
         self.enabled_tools.remove("renew");
     }
 
-    /// Follow the session's latest `tools` record unless the pane has unsent edits.
-    pub(crate) fn sync_tools_from_session(&mut self, session: &Session) {
-        if self.tools_revision != session.tools_revision() {
-            self.seed_tools_from_session(session);
-        }
-    }
-
-    /// A listed server is on iff one of its tools is checked; servers still
-    /// connecting or failed keep this tab's recorded state.
+    /// A listed server is on iff one of its tools is checked.
     pub(crate) fn sync_mcp_servers(&mut self, tools: &ToolState) {
         let registry = &tools.tool_registry;
         for (server, _) in &registry.mcp {
-            if tools.mcp_pending.contains(server) || tools.mcp_errors.contains_key(server) {
-                continue;
-            }
             let on = registry.mcp_server_has_enabled_tools(server, &self.enabled_tools);
             self.enabled_mcp_servers.set(server.clone(), on);
         }
@@ -123,30 +165,69 @@ impl PromptOptions {
 }
 
 impl App {
-    /// Snapshot of the live left-pane options (viewing tab's model/preamble picks).
+    /// Snapshot of the live left-pane options.
     pub(crate) fn capture_options(&self) -> PromptOptions {
-        let tab = self.conversation.viewing();
-        let mut options = PromptOptions::from_live(
-            &self.prompt,
-            &self.tools,
-            tab.pane.selected_model.clone(),
-            tab.pane.selected_preamble.clone(),
+        PromptOptions::from_live(&self.prompt, &self.tools)
+    }
+
+    /// Seed legacy session options (absent from Meta) from live defaults and session state.
+    pub(crate) fn seed_session_options(&self, session: &mut Session) {
+        if session.options.is_some() {
+            return;
+        }
+        let mut options = self.capture_options();
+        if let Some(label) = session
+            .model
+            .as_ref()
+            .and_then(|model| self.models.find_label(model))
+        {
+            options.selected_model = label;
+        }
+        if let Some(names) = session.tool_names() {
+            options.enabled_tools.clone_from(names);
+        }
+        session.options = Some(options.to_session_options());
+    }
+
+    /// Cached AGENTS.md content for `workspace` (live pane or last workspace scan).
+    pub(crate) fn agents_md_content(&self, workspace: &Path) -> &str {
+        if workspace == self.prompt.workspace.1 {
+            &self.prompt.agents_md.1
+        } else {
+            self.prompt
+                .agents_md_cache
+                .get(workspace)
+                .map_or("", String::as_str)
+        }
+    }
+
+    /// Options recorded for the tab at `pos` (its session's last-sent state).
+    pub(crate) fn committed_options(&self, pos: usize) -> PromptOptions {
+        let tab = &self.conversation.session_tabs[pos];
+        let agents_md = self.agents_md_content(&tab.session.workspace);
+        let mut options =
+            PromptOptions::from_session(&tab.session, &self.models, &self.tools, agents_md);
+        // Drop skill files that vanished since the session was recorded.
+        crate::system::retain_available_skills(
+            &self.prompt.skills_options,
+            &mut options.selected_skills,
         );
-        options.tools_revision = tab.pane.tools_revision;
+        if tab.task_path.is_some() {
+            options.drop_task_filtered_tools();
+        }
         options
     }
 
-    /// Options of the tab at `pos`: live state when it is viewing, else its snapshot.
+    /// Options of the tab at `pos`: live state when it is viewing, else its session record.
     pub(crate) fn tab_options(&self, pos: usize) -> PromptOptions {
         if pos == self.conversation.viewing {
             self.capture_options()
         } else {
-            self.conversation.session_tabs[pos].pane.clone()
+            self.committed_options(pos)
         }
     }
 
-    /// Options for a freshly opened tab: the viewing tab's, with the tree
-    /// toggle back on (a new session has not sent a tree yet).
+    /// Options for a new tab: the live pane with the workspace tree toggle on.
     pub(crate) fn new_tab_options(&self) -> PromptOptions {
         PromptOptions {
             files_enabled: true,
@@ -154,39 +235,25 @@ impl App {
         }
     }
 
-    /// Make `pos` the viewing tab: save the outgoing options, restore the target's.
+    /// Make `pos` the viewing tab and restore its session's options.
     pub(crate) fn set_viewing(&mut self, pos: usize) -> Task<Message> {
-        let current = self.conversation.viewing;
-        if current != pos {
-            let live = self.capture_options();
-            self.conversation.session_tabs[current].pane = live;
+        if self.conversation.viewing != pos {
             self.conversation.hovered_dialog = None;
         }
         self.conversation.viewing = pos;
         self.apply_prompt_options()
     }
 
-    /// Load the viewing tab's options into the live left-pane state.
+    /// Load the viewing tab's recorded options into the live left-pane state.
     fn apply_prompt_options(&mut self) -> Task<Message> {
-        let tab = self.conversation.viewing_mut();
-        // Follow the session's latest tools record, keeping unsent edits.
-        tab.pane.sync_tools_from_session(&tab.session);
-        if tab.task_path.is_some() {
-            tab.pane.drop_task_filtered_tools();
-        }
-        // Sessions record tools, not servers: derive each server from its tools.
-        tab.pane.sync_mcp_servers(&self.tools);
-        let options = tab.pane.clone();
-        // The pane workspace falls back to where the session actually ran.
-        let session_ws = tab.session.workspace.clone();
-        let workspace = options.workspace_or(&session_ws);
+        let options = self.committed_options(self.conversation.viewing);
+        let workspace = options.workspace.clone();
         // Switch first, then apply the toggles so the scans cannot win.
         let switch = workspace.is_dir() && workspace != self.prompt.workspace.1;
         let workspace_task = if switch {
             crate::app::prompt::restore_workspace(self, workspace)
         } else if workspace == self.prompt.workspace.1 {
-            // No switch: the restored snapshot's AGENTS.md may be stale —
-            // re-read it (toggle left alone).
+            // Refresh AGENTS.md without changing its toggle.
             crate::system::scan_workspace_content(workspace, None)
         } else {
             Task::none()
@@ -209,18 +276,23 @@ impl App {
 }
 
 impl PromptWorkspaceState {
-    /// Load the per-tab components and toggles from `options`.
+    /// Load the per-session components and toggles from `options`.
     fn restore(&mut self, options: &PromptOptions) {
+        self.selected_model.clone_from(&options.selected_model);
+        self.selected_preamble
+            .clone_from(&options.selected_preamble);
         self.preamble_enabled = options.preamble_enabled;
         self.skills_enabled = options.skills_enabled;
         self.selected_skills.clone_from(&options.selected_skills);
         self.workspace.0 = options.workspace_enabled;
-        // Keep the cached AGENTS.md; a workspace switch rescans it off-thread.
+        // A workspace switch rescans AGENTS.md content off-thread.
         self.agents_md = (options.agents_md_enabled, options.agents_md.clone());
         self.date.0 = options.date_enabled;
         self.files.enabled = options.files_enabled;
         self.workmode = options.workmode;
         self.workmode_enabled = options.workmode_enabled;
+        // Multi is a view mode, not session state; the checked set stays global.
+        self.multi_model.active = false;
         // Dropdowns never stay open across tabs.
         self.skills_menu_expanded = false;
         self.recipe_dropdown_expanded = false;

@@ -11,13 +11,6 @@ pub(crate) fn apply_names(enabled: &mut HashSet<String>, removed: &[String], add
     enabled.extend(added.iter().cloned());
 }
 
-/// Apply a tool-name change to every tab's option snapshot.
-pub(crate) fn sync_tab_tool_names(app: &mut App, removed: &[String], added: &[String]) {
-    for tab in &mut app.conversation.session_tabs {
-        apply_names(&mut tab.pane.enabled_tools, removed, added);
-    }
-}
-
 /// The new name of `name`, or itself when it is not renamed.
 fn renamed(name: &str, renames: &HashMap<String, String>) -> String {
     renames
@@ -29,13 +22,6 @@ fn renamed(name: &str, renames: &HashMap<String, String>) -> String {
 /// Move `enabled` entries onto their renamed names.
 fn rename_tools(enabled: &mut HashSet<String>, renames: &HashMap<String, String>) {
     *enabled = enabled.iter().map(|name| renamed(name, renames)).collect();
-}
-
-/// Apply a tool-name mapping to every tab's option snapshot.
-fn sync_tab_tool_renames(app: &mut App, renames: &HashMap<String, String>) {
-    for tab in &mut app.conversation.session_tabs {
-        rename_tools(&mut tab.pane.enabled_tools, renames);
-    }
 }
 
 /// Whether the saved config needs a fresh connection and tool listing.
@@ -65,7 +51,6 @@ fn reload_mcp_server(
         })
         .collect();
     rename_tools(&mut app.tools.enabled_tools, &renames);
-    sync_tab_tool_renames(app, &renames);
     tools::mcp::drop_connection(&old.name);
     app.tools.mcp_errors.remove(&old.name);
     app.tools.mcp_known_tools.insert(old.name.clone(), known);
@@ -80,7 +65,13 @@ fn used_by_other_tab(app: &App, server: &str) -> bool {
         .iter()
         .enumerate()
         .any(|(pos, tab)| {
-            pos != app.conversation.viewing && tab.pane.enabled_mcp_servers.contains(server)
+            pos != app.conversation.viewing
+                && tab.session.options.as_ref().is_some_and(|options| {
+                    let enabled: HashSet<String> = options.enabled_tools.iter().cloned().collect();
+                    app.tools
+                        .tool_registry
+                        .mcp_server_has_enabled_tools(server, &enabled)
+                })
         })
 }
 
@@ -130,8 +121,7 @@ pub(crate) fn apply_saved_mcp_servers(
             }
             Some(_) => {}
             None => {
-                let removed = app.tools.drop_mcp_server(&old.name);
-                sync_tab_tool_names(app, &removed, &[]);
+                app.tools.drop_mcp_server(&old.name);
             }
         }
     }
@@ -226,8 +216,8 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
                     app.tools
                         .tool_registry
                         .register_mcp_group(server.clone(), discovered);
+                    // Live pane only; session records update on next send.
                     app.tools.enabled_tools.extend(added.iter().cloned());
-                    sync_tab_tool_names(app, &[], &added);
                     // Checked tools keep the server on; free a connection no tab uses.
                     if app
                         .tools

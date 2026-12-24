@@ -12,7 +12,7 @@ A pure-Rust native GUI coding agent using [iced](https://iced.rs) and [genai](ht
 
 Crabot's distinguishing feature is that you define the agent yourself: the system prompt is assembled from sections you enable and pick (preamble, skills, work mode, workspace, `AGENTS.md`, date, and MCP guidance), and the tool set is a per-session combination of built-in, custom (CLI or HTTP API), and MCP tools.
 
-Each session tab keeps its own prompt-and-tool snapshot, so the same workspace can run several agents side by side with different instructions and capabilities, while every switch stays one click away — model, work mode, tool toggles, the right pane, and the dropdowns for preamble, skills, workspace, `AGENTS.md`, sessions, and prompt recipes.
+Each session records the prompt-and-tool options it last sent, so the same workspace can run several agents side by side with different instructions and capabilities, while every switch stays one click away — model, work mode, tool toggles, the right pane, and the dropdowns for preamble, skills, workspace, `AGENTS.md`, sessions, and prompt recipes. Edits made to the left pane apply to the current tab only until sent; switching tabs restores the session's recorded options.
 
 Every step stays visible instead of disappearing into a black box: each tool call is a card showing its arguments, live output, and result, the right pane lists the files the agent accessed and modified, and `Ctrl+F` searches the whole session — messages, reasoning, timestamps, tool names, arguments, and results — and jumps to the match.
 
@@ -76,7 +76,7 @@ The prompt editor's **Attachment ▾** menu adds text or image files to the next
 
 ## Context Window & Sessions
 
-Crabot's context window is fully explicit: every component — preamble, work mode, skills, MCP guidance, workspace, `AGENTS.md`, date — is visible and independently toggleable; with every section off, a one-line default prompt is sent instead of an empty one. The tool declarations follow the same rule: a request carries exactly the tools enabled for that tab, mixed from built-in, custom, and MCP sources. Both the prompt options and the enabled tools belong to the session tab, so switching tabs restores its own model, preamble, skills, work mode, workspace, and tool switches, and reopening a saved session restores the tools it last sent. Requests are append-only, keeping the request prefix stable across turns so the provider's server-side prompt cache is reused. The center-pane conversation view also lets you follow the model's chain of thought, which is handy for important tasks.
+Crabot's context window is fully explicit: every component — preamble, work mode, skills, MCP guidance, workspace, `AGENTS.md`, date — is visible and independently toggleable; with every section off, a one-line default prompt is sent instead of an empty one. The tool declarations follow the same rule: a request carries exactly the tools enabled for that tab, mixed from built-in, custom, and MCP sources. Both the prompt options and the enabled tools are recorded in the session, so switching tabs or reopening a saved session restores its model, preamble, skills, work mode, workspace, and tool switches; the `Multi` tab's checked models are instead a single global set. Requests are append-only, keeping the request prefix stable across turns so the provider's server-side prompt cache is reused. The center-pane conversation view also lets you follow the model's chain of thought, which is handy for important tasks.
 
 To keep context lean, a few habits help:
 

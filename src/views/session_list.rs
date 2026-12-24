@@ -133,13 +133,11 @@ impl SessionEntry {
         }
     }
 
-    /// Build an entry from a session; `None` when it has no save path yet.
+    /// Build an entry from a saved session; `None` when its file is not on disk yet.
     pub(crate) fn from_session(session: &crabot::session::Session) -> Option<Self> {
-        Some(Self::session(
-            session.id.clone(),
-            session.title.clone(),
-            session.save_path()?,
-        ))
+        let path = session.save_path()?;
+        path.is_file()
+            .then(|| Self::session(session.id.clone(), session.title.clone(), path))
     }
 }
 

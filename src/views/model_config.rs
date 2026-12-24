@@ -24,7 +24,7 @@ const MULTI_TAB_TITLE: &str = "Multi";
 /// Maximum checkbox-list height (about 4 rows); taller lists scroll and show a scrollbar.
 const MULTI_LIST_MAX_HEIGHT: f32 = 100.0;
 
-/// UI-only state for the virtual Multi tab on one session tab.
+/// Multi tab state: `active` is view-only, `checked` is global.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MultiModelState {
     pub(crate) active: bool,

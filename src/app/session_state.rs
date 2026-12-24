@@ -414,7 +414,6 @@ pub(crate) fn update(
     let SessionTab {
         session_state,
         session,
-        pane,
         dialog_title,
         search,
         expanded_dialogs,
@@ -553,8 +552,6 @@ pub(crate) fn update(
             if session.record_tools(&tools) {
                 let _ = session.save();
             }
-            // Mark this selection as sent; later edits stay local.
-            pane.tools_revision = session.tools_revision();
             return Task::none();
         }
         SessionEvent::MessageReady(msg) => {
@@ -896,12 +893,12 @@ fn replace_stale_placeholder(
 
 // ── App-level stream-event routing ─────────────────────────────────
 
-/// The tab's effective model config: the session's model, or tab's selected model label.
+/// The tab's effective model config: the session's model, or the recorded model label.
 pub(crate) fn tab_model_config(app: &App, tab: &SessionTab) -> Option<ModelConfig> {
-    tab.session
-        .model
-        .clone()
-        .or_else(|| app.models.get_config(&tab.pane.selected_model).cloned())
+    tab.session.model.clone().or_else(|| {
+        let label = &tab.session.options.as_ref()?.model;
+        app.models.get_config(label).cloned()
+    })
 }
 
 /// Whether the session started with a workspace layout — a successor session
@@ -1027,13 +1024,14 @@ fn handle_renew(app: &mut App, number: usize, prompt: String) -> Task<Message> {
         let Some(model) = tab_model_config(app, tab) else {
             return Task::none();
         };
+        let options = app.committed_options(pos);
         (
             model,
             tab.session.dialogs.last().and_then(|d| d.mode),
-            tab.workspace_or(&app.prompt.workspace.1),
+            options.workspace_or(&app.prompt.workspace.1),
             session_started_with_tree(tab),
-            tab.pane.selected_model.clone(),
-            tab.pane.selected_preamble.clone(),
+            options.selected_model,
+            options.selected_preamble,
         )
     };
     tracing::info!(parent_tab = number, model = %model.model_id, "renew tool: spawning successor session");
@@ -1141,11 +1139,13 @@ fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<
     // Resolve the parent tab's context (cheap — no filesystem access).
     let (parent_selected, parent_selected_preamble, parent_model, workspace, need_tree) = {
         let parent = &app.conversation.session_tabs[pos];
+        let options = app.committed_options(pos);
+        let workspace = options.workspace_or(&app.prompt.workspace.1);
         (
-            parent.pane.selected_model.clone(),
-            parent.pane.selected_preamble.clone(),
+            options.selected_model,
+            options.selected_preamble,
             tab_model_config(app, parent),
-            parent.workspace_or(&app.prompt.workspace.1),
+            workspace,
             session_started_with_tree(parent),
         )
     };

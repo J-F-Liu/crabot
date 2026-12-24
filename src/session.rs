@@ -2,7 +2,7 @@ use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, Tool as Ge
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -69,6 +69,26 @@ pub struct HistoryEntry {
     pub timestamp: DateTime<Local>,
 }
 
+/// Left-pane prompt options recorded with a session's last request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionOptions {
+    /// Selected model-config label.
+    pub model: String,
+    pub selected_preamble: String,
+    pub preamble_enabled: bool,
+    pub skills_enabled: bool,
+    pub selected_skills: Vec<String>,
+    pub workspace_enabled: bool,
+    pub agents_md_enabled: bool,
+    pub date_enabled: bool,
+    pub files_enabled: bool,
+    /// Work-mode name; empty falls back to the default mode.
+    pub workmode: String,
+    pub workmode_enabled: bool,
+    pub enabled_tools: BTreeSet<String>,
+}
+
 /// One self-contained line in a `{id}.jsonl` session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -80,6 +100,9 @@ pub enum SessionRecord {
         model: Option<ModelConfig>,
         title: String,
         workspace: PathBuf,
+        /// Prompt options from the last dialog sent to the LLM; `None` before the first send.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<Box<SessionOptions>>,
         #[serde(default, with = "local_datetime")]
         created_at: DateTime<Local>,
     },
@@ -196,6 +219,9 @@ pub struct Session {
     pub title: String,
     pub model: Option<ModelConfig>,
     pub workspace: PathBuf,
+    /// Left-pane options (last sent, or initial options before the first send).
+    #[serde(skip)]
+    pub options: Option<SessionOptions>,
     /// Timestamped messages in the order sent to and received from the LLM.
     history: Vec<HistoryEntry>,
     /// Notice turns (warnings) shown between messages but never sent to the LLM.
@@ -657,6 +683,7 @@ impl Session {
             title: String::new(),
             model: None,
             workspace: PathBuf::new(),
+            options: None,
             history: Vec::new(),
             notices: Vec::new(),
             persisted_notices: 0,
@@ -1427,6 +1454,7 @@ impl Session {
                     model,
                     workspace,
                     created_at,
+                    options,
                 }) => {
                     saw_meta = true;
                     session.id = id;
@@ -1435,6 +1463,7 @@ impl Session {
                     session.model = model;
                     session.workspace = workspace;
                     session.created_at = created_at;
+                    session.options = options.map(|options| *options);
                 }
                 Ok(SessionRecord::Message { message, timestamp }) => {
                     session.history.push(HistoryEntry { message, timestamp });
@@ -1658,6 +1687,7 @@ impl Session {
             title: self.title.clone(),
             workspace: self.workspace.clone(),
             created_at: self.created_at,
+            options: self.options.clone().map(Box::new),
         }
     }
 }

@@ -68,7 +68,7 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
         }
         PromptEvent::WorkspaceDialogResult(None) => {}
         PromptEvent::SelectPreamble(entry) => {
-            app.conversation.viewing_mut().pane.selected_preamble = entry.display;
+            app.prompt.selected_preamble = entry.display;
         }
         PromptEvent::RefreshPreambleOptions => {
             app.prompt.preamble_options = system::build_md_file_options("preamble");
@@ -278,14 +278,11 @@ fn validate_candidates(
     )
 }
 
-/// Rescan the skill picker options on open; drop vanished selections (all tabs).
+/// Rescan skill picker options on open and drop vanished live selections.
 fn refresh_skills_options(app: &mut App) {
-    let options = system::build_md_file_options("skills");
-    system::retain_available_skills(&options, &mut app.prompt.selected_skills);
-    for tab in &mut app.conversation.session_tabs {
-        system::retain_available_skills(&options, &mut tab.pane.selected_skills);
-    }
-    app.prompt.skills_options = options;
+    let available = system::build_md_file_options("skills");
+    system::retain_available_skills(&available, &mut app.prompt.selected_skills);
+    app.prompt.skills_options = available;
 }
 
 // ── Workspace & prompt-file helpers ───────────────────────────────

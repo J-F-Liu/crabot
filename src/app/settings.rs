@@ -55,12 +55,11 @@ pub(crate) fn open_settings(app: &mut App) -> Task<Message> {
 
 /// Handle model-config events that don't open settings (selection changes).
 pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> Task<Message> {
-    let tab = app.conversation.viewing_mut();
     if model_config::update(
         event,
         &mut app.models,
-        &mut tab.pane.selected_model,
-        &mut tab.multi_model,
+        &mut app.prompt.selected_model,
+        &mut app.prompt.multi_model,
     ) {
         app.models.save();
     }
@@ -99,11 +98,9 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             app.settings_dialog.update(event);
             app.models = app.settings_dialog.working_models.clone();
             app.models.save();
-            // Validate every tab's selected_model against the updated model list.
-            for tab in &mut app.conversation.session_tabs {
-                tab.pane.selected_model = app.models.ensure_valid_label(&tab.pane.selected_model);
-                tab.multi_model.prune(&app.models);
-            }
+            // Validate the live selection; recorded labels fall back via session.model on restore.
+            app.prompt.selected_model = app.models.ensure_valid_label(&app.prompt.selected_model);
+            app.prompt.multi_model.prune(&app.models);
         }
         SettingsEvent::Recipes(RecipesEvent::SavePromptRecipes) => {
             app.settings_dialog.update(event);
@@ -139,8 +136,8 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             // Deleted tools lose their enabled state; new tools default to enabled.
             let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
             let added: Vec<String> = new_names.difference(&old_names).cloned().collect();
+            // Apply to the live pane only; session records update when next sent.
             tool_state::apply_names(&mut app.tools.enabled_tools, &removed, &added);
-            tool_state::sync_tab_tool_names(app, &removed, &added);
         }
         SettingsEvent::Mcp(McpEvent::SaveMcp) => {
             app.settings_dialog.update(event);

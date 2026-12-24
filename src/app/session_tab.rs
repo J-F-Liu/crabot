@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::app::prompt_options::PromptOptions;
 use crate::app::session_state::SessionState;
 use crate::llm::DialogPhase;
 use crate::tools::todo::{self, TodoList};
-use crate::views::model_config::MultiModelState;
 use crate::views::search_bar::SearchState;
 use crabot::chat::{TextContent, TurnBody};
 use crabot::session::Session;
@@ -101,10 +100,6 @@ pub(crate) struct SessionTab {
     pub(crate) todo_items: TodoList,
     /// Saved scroll position (absolute y-offset) to restore when switching back to this tab.
     pub(crate) scroll_offset: Option<f32>,
-    /// Left-pane options owned by this tab (restored when switching back to it).
-    pub(crate) pane: PromptOptions,
-    /// Virtual Multi tab state on this tab's model-config bar (UI-only).
-    pub(crate) multi_model: MultiModelState,
     /// End status indicator — set when a stream finishes, cleared when a new dialog starts.
     pub(crate) end_status: Option<SessionEndStatus>,
     /// Hierarchical label path, e.g. `Some([1, 2])` → "Session 1-2" (task
@@ -123,12 +118,7 @@ pub(crate) struct SessionTab {
 
 impl SessionTab {
     /// Shared body of [`Self::new`] and [`Self::from_session`].
-    fn from_parts(
-        number: usize,
-        session: Session,
-        pane: PromptOptions,
-        todo_items: TodoList,
-    ) -> Self {
+    fn from_parts(number: usize, session: Session, todo_items: TodoList) -> Self {
         Self {
             number,
             session,
@@ -142,8 +132,6 @@ impl SessionTab {
             search: SearchState::default(),
             todo_items,
             scroll_offset: None,
-            pane,
-            multi_model: MultiModelState::default(),
             end_status: None,
             task_path: None,
             task_call_id: None,
@@ -153,15 +141,18 @@ impl SessionTab {
         }
     }
 
-    /// Create a fresh (unsaved, empty) tab with the given number.
-    pub(crate) fn new(number: usize, pane: PromptOptions) -> Self {
-        Self::from_parts(number, Session::new(), pane, TodoList::default())
+    /// Create a fresh (unsaved, empty) tab initialized with `options`.
+    pub(crate) fn new(number: usize, options: &PromptOptions) -> Self {
+        let mut session = Session::new();
+        session.workspace = options.workspace.clone();
+        session.options = Some(options.to_session_options());
+        Self::from_parts(number, session, TodoList::default())
     }
 
     /// Build a tab from a previously-saved session loaded from disk.
-    pub(crate) fn from_session(number: usize, session: Session, pane: PromptOptions) -> Self {
+    pub(crate) fn from_session(number: usize, session: Session) -> Self {
         let todo_items = todo::create_todo_list(session.last_todo_items());
-        Self::from_parts(number, session, pane, todo_items)
+        Self::from_parts(number, session, todo_items)
     }
 
     /// Whether this tab has an active LLM stream.
@@ -215,19 +206,12 @@ impl SessionTab {
         }
     }
 
-    /// Stored session workspace when it exists, else the tab's own pick.
+    /// Stored session workspace when it exists.
     fn existing_workspace(&self) -> Option<&Path> {
-        let stored = &self.session.workspace;
-        if stored.is_dir() {
-            Some(stored)
-        } else {
-            self.pane.workspace.is_dir().then_some(&self.pane.workspace)
-        }
-    }
-
-    /// The tab's existing workspace, else `fallback`.
-    pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
-        self.existing_workspace().unwrap_or(fallback).to_path_buf()
+        self.session
+            .workspace
+            .is_dir()
+            .then_some(&self.session.workspace)
     }
 
     /// Tab-bar title `N-workspace` (folder name ≤ 20 chars), else `Session N`.

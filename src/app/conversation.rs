@@ -23,7 +23,6 @@ use crate::system;
 use crate::tools::process;
 use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
 use crate::views::export;
-use crate::views::model_config::MultiModelState;
 use crate::views::session_list::{
     SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
     mark_loading, relabel_actions, restore_load_earlier,
@@ -215,6 +214,10 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             }
         }
         ConversationEvent::WorkspaceContentReady(scan) => {
+            // Cache every scan so background tabs and successors see fresh content.
+            app.prompt
+                .agents_md_cache
+                .insert(scan.workspace.clone(), scan.agents_md_content.clone());
             // Only apply if the workspace hasn't changed while the scan was in flight.
             if scan.workspace == app.prompt.workspace.1 {
                 app.prompt.agents_md_exists = scan.agents_md_exists;
@@ -532,7 +535,7 @@ fn push_tab(app: &mut App, tab: SessionTab) -> usize {
 /// New session tab that becomes the viewing one (user/renew/ACP tabs);
 /// `parent` is the spawning session's id, empty for user tabs.
 pub(crate) fn new_session(app: &mut App, options: PromptOptions, parent: String) -> Task<Message> {
-    let pos = spawn_tab(app, options, parent);
+    let pos = spawn_tab(app, &options, parent);
     let options_task = app.set_viewing(pos);
 
     // Fresh tab has no saved scroll offset — scroll to top.
@@ -540,7 +543,7 @@ pub(crate) fn new_session(app: &mut App, options: PromptOptions, parent: String)
 }
 
 /// Create a tab with the next number and `parent`'s session id, then push it.
-fn spawn_tab(app: &mut App, options: PromptOptions, parent: String) -> usize {
+fn spawn_tab(app: &mut App, options: &PromptOptions, parent: String) -> usize {
     let number = app.conversation.next_tab_number();
     let mut tab = SessionTab::new(number, options);
     tracing::debug!(tab = number, parent = %parent, "new session tab opened");
@@ -558,24 +561,12 @@ fn restore_viewing_tab(app: &mut App, pos: usize) -> Task<Message> {
 }
 
 /// Show `session` in a new tab, surface it in the picker, and switch to it.
-fn open_session_tab(app: &mut App, session: Session, options: PromptOptions) -> Task<Message> {
+fn open_session_tab(app: &mut App, session: Session) -> Task<Message> {
     let number = app.conversation.next_tab_number();
-    let pos = push_tab(app, SessionTab::from_session(number, session, options));
+    let pos = push_tab(app, SessionTab::from_session(number, session));
     tracing::debug!(tab = number, "session opened in a new tab");
     surface_session_in_list(app, pos);
     restore_viewing_tab(app, pos)
-}
-
-/// `options` pointed at `session`'s stored model when it has one.
-fn session_options(app: &App, mut options: PromptOptions, session: &Session) -> PromptOptions {
-    if let Some(label) = session
-        .model
-        .as_ref()
-        .and_then(|model| app.models.find_label(model))
-    {
-        options.selected_model = label;
-    }
-    options
 }
 
 /// Switch the viewing tab to the one with the given number.
@@ -655,7 +646,7 @@ fn close_tab(app: &mut App, number: usize) -> Task<Message> {
     app.conversation.pending_ask_queue.retain(|&n| n != number);
 
     if let Some(options) = replacement {
-        app.conversation.viewing = spawn_tab(app, options, String::new());
+        app.conversation.viewing = spawn_tab(app, &options, String::new());
     } else if pos < app.conversation.viewing {
         app.conversation.viewing -= 1;
     } else if app.conversation.viewing >= app.conversation.session_tabs.len() {
@@ -719,25 +710,23 @@ fn load_session(app: &mut App, entry: SessionEntry) -> Task<Message> {
         return Task::none();
     }
 
-    let session = match Session::load(&entry.path) {
+    let mut session = match Session::load(&entry.path) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!("Failed to load session: {error}");
             return Task::none();
         }
     };
-    let mut options = session_options(app, app.capture_options(), &session);
-    // A loaded session restores the tools it last sent.
-    options.seed_tools_from_session(&session);
+    app.seed_session_options(&mut session);
     // A running tab keeps its stream, so the session opens in a new tab.
     if app.conversation.viewing_is_streaming() {
-        return open_session_tab(app, session, options);
+        return open_session_tab(app, session);
     }
     // An idle tab takes the session over, keeping its number.
     let number = app.conversation.viewing_tab_number();
     // The replaced tab may owe its parent a task result.
     session_state::cancel_pending_task(app, number);
-    *app.conversation.viewing_mut() = SessionTab::from_session(number, session, options);
+    *app.conversation.viewing_mut() = SessionTab::from_session(number, session);
     // Refresh the live pane and scroll to the loaded session's start.
     restore_viewing_tab(app, app.conversation.viewing)
 }
@@ -880,18 +869,21 @@ fn ask_action(app: &mut App, action: AskAction) -> Task<Message> {
 
 // ── successor spawns (renew / task tools) ─────────────────────────
 
-/// Options for a successor spawned from `parent_pos`: the parent's pane state
-/// with the spawn's own model, preamble, and workspace applied.
+/// Parent's recorded options with the spawn's model, preamble, and workspace.
 fn successor_options(
     app: &App,
     parent_pos: Option<usize>,
     spawn: &SuccessorSpawn,
 ) -> PromptOptions {
-    let mut options = parent_pos.map_or_else(|| app.new_tab_options(), |pos| app.tab_options(pos));
+    let mut options =
+        parent_pos.map_or_else(|| app.new_tab_options(), |pos| app.committed_options(pos));
     options.files_enabled = true;
     options.selected_model = spawn.selected_model.clone();
     options.selected_preamble = spawn.selected_preamble.clone();
     options.workspace = spawn.workspace.clone();
+    if options.agents_md_enabled {
+        options.agents_md = app.agents_md_content(&options.workspace).to_string();
+    }
     options
 }
 
@@ -934,36 +926,34 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
         fail_task_spawn(app, spawn.number, call_id, TASK_DROPPED.into());
         return session_state::process_task_queue(app);
     };
-    let options = successor_options(app, Some(parent_pos), &spawn);
+    let mut options = successor_options(app, Some(parent_pos), &spawn);
+    options.drop_task_filtered_tools();
+    // The tab already carries `spawn.selected_model`; prefer its resolved label.
+    if let Some(label) = app.models.find_label(&spawn.model) {
+        options.selected_model = label;
+    }
     let parent = &app.conversation.session_tabs[parent_pos];
     let parent_path = parent.task_path.clone();
     let parent_id = parent.session.id.clone();
     // Spawn in the background — the parent keeps the view; the new tab shows
     // a running indicator and can be clicked to inspect.
-    let tab_pos = spawn_tab(app, options, parent_id);
-    let tab_model_label = app.models.find_label(&spawn.model);
+    let tab_pos = spawn_tab(app, &options, parent_id);
     {
         let tab = &mut app.conversation.session_tabs[tab_pos];
         let mut task_path = parent_path.unwrap_or_else(|| vec![spawn.number]);
         task_path.push(tab.number);
         tab.task_path = Some(task_path);
         tab.task_call_id = Some(call_id.clone());
-        tab.pane.drop_task_filtered_tools();
-        // The tab already carries `spawn.selected_model`; prefer its resolved label.
-        if let Some(label) = tab_model_label {
-            tab.pane.selected_model = label;
-        }
         // Set the tool-provided title before the first save so the Meta line carries it.
         if let Some(title) = title.clone().filter(|t| !t.trim().is_empty()) {
             tab.session.title = title;
         }
     }
-    // Compose from the tab's own options, not the live pane's.
-    let tab_options = &app.conversation.session_tabs[tab_pos].pane;
+    // Compose from the spawned session's options, not the live pane's.
     let system_prompt = preamble.as_deref().map(|preamble| {
         system::compose(
             &app.prompt,
-            tab_options,
+            &options,
             Some(preamble),
             &app.tools.tool_registry,
         )
@@ -1058,12 +1048,7 @@ fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>
 }
 
 pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
-    if app
-        .conversation
-        .viewing()
-        .multi_model
-        .is_active(&app.models)
-    {
+    if app.prompt.multi_model.is_active(&app.models) {
         return send_multi_prompt(app);
     }
     let Some(content) = normalized_prompt_content(app) else {
@@ -1086,15 +1071,17 @@ pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
     }
 
     let (mode, with_tree, attachments) = take_prompt_draft(app);
+    let options = app.capture_options();
     let tab_number = app.conversation.viewing_tab_number();
 
     // Unchecked path: launch directly with no workspace tree.
     if !with_tree {
-        return dispatch_prompt(
+        return dispatch_prompt_with_options(
             app,
             app.conversation.viewing,
             &model,
             UserPrompt::new(mode, content, None).with_attachments(attachments),
+            &options,
         );
     }
 
@@ -1110,6 +1097,7 @@ pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
                 model,
                 files_tree,
                 attachments,
+                options,
             }
         },
         |pending| Message::Conversation(ConversationEvent::SendWithFreshTree(Box::new(pending))),
@@ -1123,12 +1111,24 @@ pub(crate) fn dispatch_prompt(
     model: &ModelConfig,
     user_prompt: UserPrompt,
 ) -> Task<Message> {
+    let options = app.tab_options(tab_pos);
+    dispatch_prompt_with_options(app, tab_pos, model, user_prompt, &options)
+}
+
+/// Like [`dispatch_prompt`], using `options` for a new dialog.
+fn dispatch_prompt_with_options(
+    app: &mut App,
+    tab_pos: usize,
+    model: &ModelConfig,
+    user_prompt: UserPrompt,
+    options: &PromptOptions,
+) -> Task<Message> {
     let tab = &mut app.conversation.session_tabs[tab_pos];
     if tab.running() {
         tab.session_state.inject_prompt(user_prompt);
         return Task::none();
     }
-    launch_dialog(app, tab_pos, model, user_prompt, None)
+    launch_dialog_with_options(app, tab_pos, model, user_prompt, None, options)
 }
 
 /// A validated prompt waiting for its fresh workspace-tree scan to finish.
@@ -1140,6 +1140,7 @@ pub(crate) struct PendingSend {
     model: ModelConfig,
     files_tree: String,
     attachments: Vec<UserAttachment>,
+    options: PromptOptions,
 }
 
 /// Complete a checked-path send once the off-thread tree scan lands.
@@ -1151,16 +1152,18 @@ fn continue_send_with_fresh_tree(app: &mut App, pending: PendingSend) -> Task<Me
         model,
         files_tree,
         attachments,
+        options,
     } = pending;
     let Some(tab_pos) = app.conversation.tab_pos(tab_number) else {
         return Task::none();
     };
     let tree = (!files_tree.is_empty()).then_some(files_tree);
-    dispatch_prompt(
+    dispatch_prompt_with_options(
         app,
         tab_pos,
         &model,
         UserPrompt::new(mode, content, tree).with_attachments(attachments),
+        &options,
     )
 }
 
@@ -1175,8 +1178,7 @@ fn can_reuse_empty_tab(tab: &SessionTab) -> bool {
 /// Fan the editor's prompt out to the checked model configs in separate sessions.
 fn send_multi_prompt(app: &mut App) -> Task<Message> {
     let targets: Vec<(String, ModelConfig)> = app
-        .conversation
-        .viewing()
+        .prompt
         .multi_model
         .selected_sources(&app.models)
         .map(|(label, cfg)| (label.to_string(), cfg.clone()))
@@ -1222,14 +1224,12 @@ fn send_multi_prompt(app: &mut App) -> Task<Message> {
 
     let source_tab_number = app.conversation.viewing_tab_number();
     let reuse_empty_source = can_reuse_empty_tab(app.conversation.viewing());
-    let multi_model = app.conversation.viewing().multi_model.clone();
     let (mode, with_tree, attachments) = take_prompt_draft(app);
     let options = app.capture_options();
 
     let mut pending = PendingMultiSend {
         source_tab_number,
         reuse_empty_source,
-        multi_model,
         with_tree,
         prompt: UserPrompt::new(mode, content, None).with_attachments(attachments),
         targets,
@@ -1258,7 +1258,6 @@ fn send_multi_prompt(app: &mut App) -> Task<Message> {
 pub(crate) struct PendingMultiSend {
     source_tab_number: usize,
     reuse_empty_source: bool,
-    multi_model: MultiModelState,
     with_tree: bool,
     prompt: UserPrompt,
     targets: Vec<(String, ModelConfig)>,
@@ -1323,24 +1322,12 @@ fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Messa
         };
         let reused =
             reusable_pos.filter(|&pos| can_reuse_empty_tab(&app.conversation.session_tabs[pos]));
-        let pos = match reused {
-            Some(pos) => {
-                let tab = &mut app.conversation.session_tabs[pos];
-                tab.pane.selected_model.clone_from(label);
-                tab.pane.files_enabled = false;
-                pos
-            }
-            None => {
-                let options = PromptOptions {
-                    selected_model: label.clone(),
-                    files_enabled: false,
-                    ..pending.options.clone()
-                };
-                spawn_tab(app, options, String::new())
-            }
+        let options = PromptOptions {
+            selected_model: label.clone(),
+            files_enabled: false,
+            ..pending.options.clone()
         };
-        // Sending leaves the Multi tab's checked items unchanged on every target.
-        app.conversation.session_tabs[pos].multi_model = pending.multi_model.clone();
+        let pos = reused.unwrap_or_else(|| spawn_tab(app, &options, String::new()));
 
         if index == 0 {
             first_pos = pos;
@@ -1353,15 +1340,15 @@ fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Messa
             model_cfg,
             pending.prompt.clone(),
             None,
-            &pending.options,
+            &options,
         ));
     }
 
-    // Switch to the first target only if the user is still on the source tab.
-    if app.conversation.viewing != first_pos
-        && app.conversation.viewing_tab_number() == pending.source_tab_number
-    {
-        tasks.push(views::scroll_to_end().discard());
+    // Select the first target and sync the pane if still on the source tab.
+    if app.conversation.viewing_tab_number() == pending.source_tab_number {
+        if app.conversation.viewing != first_pos {
+            tasks.push(views::scroll_to_end().discard());
+        }
         tasks.push(app.set_viewing(first_pos));
     }
 
@@ -1535,9 +1522,7 @@ fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) ->
         (view.session.id.clone(), derive(&view.session))
     };
     tracing::debug!(source = %source_id, "session {verb}");
-    // A derived tab keeps the live tool selection, including unsent edits.
-    let options = session_options(app, app.new_tab_options(), &session);
-    open_session_tab(app, session, options)
+    open_session_tab(app, session)
 }
 
 /// Delete a dialog and the history turns it owns, then repair tab UI state.
@@ -1585,18 +1570,20 @@ pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> T
 
 // ── Stream orchestration ──────────────────────────────────────────
 
-/// Apply the selected model to the tab's session, finalize its identity, and persist it.
+/// Record model/options on the session, finalize its identity, and persist.
 fn prepare_session_tab(
     app: &mut App,
     tab_pos: usize,
     model_config: &ModelConfig,
     workspace: PathBuf,
+    options: &PromptOptions,
 ) {
     let tab = &mut app.conversation.session_tabs[tab_pos];
     // Workspace first: the identity collision check needs the save path.
     tab.session.workspace = workspace;
     tab.session.finalize_identity();
     tab.session.model = Some(model_config.clone());
+    tab.session.options = Some(options.to_session_options());
     tab.session.save().ok();
 }
 
@@ -1632,7 +1619,7 @@ fn start_dialog(
 
     let workspace = options.workspace_or(&app.prompt.workspace.1);
 
-    prepare_session_tab(app, tab_pos, model_config, workspace.clone());
+    prepare_session_tab(app, tab_pos, model_config, workspace.clone(), options);
     let tab_number = app.conversation.session_tabs[tab_pos].number;
     surface_session_in_list(app, tab_pos);
 

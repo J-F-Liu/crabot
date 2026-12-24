@@ -22,6 +22,7 @@ use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 
 use crate::views::{
     DividerState, PanePinned, PaneSection, PaneSections, center_pane, divider, left_pane,
+    model_config::MultiModelState,
     right_pane,
     session_list::{OlderSessions, SessionEntry},
     theme,
@@ -100,12 +101,20 @@ pub(crate) struct FileTreePane {
 
 /// System prompt, workspace, prompt-file options, and user-prompt editor.
 pub(crate) struct PromptWorkspaceState {
+    /// Model label picked in the model-config tab bar.
+    pub(crate) selected_model: String,
+    /// Preamble file picked next to the Preamble checkbox.
+    pub(crate) selected_preamble: String,
+    /// Model-config Multi tab state (`checked` set is global).
+    pub(crate) multi_model: MultiModelState,
     pub(crate) preamble_enabled: bool,
     pub(crate) skills_enabled: bool,
     /// Skill files picked for the viewing tab, in selection order.
     pub(crate) selected_skills: Vec<String>,
     pub(crate) workspace: (bool, PathBuf),
     pub(crate) agents_md: (bool, String),
+    /// Last scanned AGENTS.md content per workspace, keyed by path.
+    pub(crate) agents_md_cache: HashMap<PathBuf, String>,
     pub(crate) date: (bool, String),
     pub(crate) preamble_options: Vec<FilepathEntry>,
     pub(crate) skills_options: Vec<FilepathEntry>,
@@ -297,7 +306,7 @@ pub(crate) struct ConversationState {
 impl ConversationState {
     pub(crate) fn new(options: PromptOptions) -> Self {
         Self {
-            session_tabs: vec![SessionTab::new(1, options)],
+            session_tabs: vec![SessionTab::new(1, &options)],
             viewing: 0,
             next_tab_number: 2,
             session_list: Vec::new(),
@@ -866,11 +875,15 @@ impl App {
         };
 
         let prompt = PromptWorkspaceState {
+            selected_model: initial_selected_model.clone(),
+            selected_preamble: initial_selected_preamble.clone(),
+            multi_model: MultiModelState::default(),
             preamble_enabled: saved.preamble_enabled,
             skills_enabled: saved.skills_enabled,
             selected_skills: saved.selected_skills.clone(),
             workspace: (saved.workspace_enabled, workspace_path.clone()),
             agents_md: (saved.agents_md_enabled, String::new()),
+            agents_md_cache: HashMap::new(),
             date: (saved.date_enabled, date_str),
             preamble_options,
             skills_options,
@@ -894,12 +907,7 @@ impl App {
         };
 
         // The first tab starts from the persisted left-pane state.
-        let initial_options = PromptOptions::from_live(
-            &prompt,
-            &tools,
-            initial_selected_model,
-            initial_selected_preamble,
-        );
+        let initial_options = PromptOptions::from_live(&prompt, &tools);
 
         let models_count = models.models.len();
         let right_pane_restore_width = saved.right_pane_width.max(theme::MIN_W);
@@ -1130,8 +1138,8 @@ impl App {
     /// toggles, …) written back; these always win over the on-disk copy.
     fn synced_settings(&self) -> crabot::settings::Settings {
         let mut settings = self.settings.clone();
-        settings.selected_model = self.conversation.viewing().pane.selected_model.clone();
-        settings.selected_preamble = self.conversation.viewing().pane.selected_preamble.clone();
+        settings.selected_model = self.prompt.selected_model.clone();
+        settings.selected_preamble = self.prompt.selected_preamble.clone();
         settings.selected_skills = self.prompt.selected_skills.clone();
         settings.window_size = (
             self.layout.window_size.width,
@@ -1214,17 +1222,12 @@ impl App {
             .session
             .model
             .as_ref()
-            .or_else(|| {
-                self.models
-                    .get_config(&self.conversation.viewing().pane.selected_model)
-            })
+            .or_else(|| self.models.get_config(&self.prompt.selected_model))
     }
 
     /// Look up the currently selected model's config, cloned for ownership.
     pub(crate) fn selected_model_config(&self) -> Option<ModelConfig> {
-        self.models
-            .get_config(&self.conversation.viewing().pane.selected_model)
-            .cloned()
+        self.models.get_config(&self.prompt.selected_model).cloned()
     }
 
     // ── View composition ──────────────────────────────────────────
