@@ -1,3 +1,16 @@
+# Crabot v1.6.0
+
+- **Multi-model prompt fan-out** — when two or more model-config tabs have a model selected, a `Multi` / `多选` tab lets you check targets and run the same prompt in parallel sessions.
+- **Per-session prompt options** — sessions remember the model, prompt sections, skills, work mode, workspace, and tools they last sent; switching tabs or reopening a session restores them and discards unsent left-pane edits.
+- **TeX math rendering** — `$…$` and `$$…$$` formulas in Markdown messages and reasoning render as theme-colored SVGs in chat and HTML export, falling back to TeX source while rendering or on error.
+- **Markdown source toggle & copy** — hovering a Markdown message or reasoning block reveals `</>` source-toggle and copy icons, replacing double-click to view source so double-click selects words again; `Esc` exits source views.
+- **Self-contained HTML export** — image attachments and tool-result images embed as downscaled `data:` URIs so exported pages keep their pictures.
+- **Session picker pagination** — the session dropdown loads the last 3 months first, with `Load earlier…` fetching 3 older months at a time without closing it.
+- **AI Models settings polish** — a more compact, scroll-free provider layout, model search kept visible with a no-match hint, and a Strict Mode toggle with an inline hint.
+- **bashkit 0.25.0** — lifts the 4MB cap on shell redirects and command substitutions (the 64MB live-memory budget still applies), with faster `while read` loops and compatibility fixes.
+
+**Full Changelog**: [`v1.5.0...v1.6.0`](https://github.com/J-F-Liu/crabot/compare/v1.5.0...v1.6.0)
+
 # Crabot v1.5.0
 
 - **Background desktop automation (`computer_use`)** — a new built-in tool reads another window's accessibility tree and acts on its controls without moving the pointer or stealing focus: selector-based element lookup, `find`/`wait_for`, verified actions (`click`, `toggle`, `set_value`, `expand`, `collapse`), text selection, background typing and key chords, and scrolling; hung backends are retired and restarted.
