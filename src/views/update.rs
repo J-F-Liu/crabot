@@ -4,13 +4,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use iced::{
-    Alignment, Border, Element, Length, Theme, Widget as _,
-    widget::{Space, button, container, row, text},
+use gpui_kit::base::h_flex;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
+use gpui_kit::{
+    AnyElement, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div, px,
 };
 use semver::Version;
 
-use crate::OverlayEvent;
+use crate::app::{Message, OverlayEvent};
+use crate::widgets::on_message;
 use crabot::i18n::Lang;
 
 /// Version of the running binary.
@@ -320,106 +325,98 @@ pub(crate) fn update_banner(
     latest: &str,
     download_state: &UpdateDownloadState,
     lang: Lang,
-) -> Element<'static, OverlayEvent> {
-    let action = match download_state {
-        UpdateDownloadState::Idle => banner_button(
-            lang.tr("Install New Version"),
-            13.0,
-            Some(OverlayEvent::InstallUpdate),
-        ),
-        UpdateDownloadState::Failed => banner_button(
-            lang.tr("Update Failed"),
-            13.0,
-            Some(OverlayEvent::InstallUpdate),
-        ),
+    root: &WeakEntity<crate::app_view::AppView>,
+) -> AnyElement {
+    let message = lang
+        .tr("🆕  Crabot v{latest} is available! (current: v{CURRENT_VERSION})")
+        .replace("{latest}", latest)
+        .replace("{CURRENT_VERSION}", CURRENT_VERSION);
+    let notes_btn = Button::new("update-release-notes")
+        .ghost()
+        .small()
+        .label(lang.tr("View Release Notes"))
+        .on_click(on_message(
+            root,
+            Message::Overlay(OverlayEvent::OpenReleaseNotes),
+        ));
+
+    let action: AnyElement = match download_state {
+        UpdateDownloadState::Idle => Button::new("update-install")
+            .primary()
+            .small()
+            .label(lang.tr("Install New Version"))
+            .on_click(on_message(
+                root,
+                Message::Overlay(OverlayEvent::InstallUpdate),
+            ))
+            .into_any_element(),
+        UpdateDownloadState::Failed => Button::new("update-retry")
+            .small()
+            .label(lang.tr("Update Failed"))
+            .on_click(on_message(
+                root,
+                Message::Overlay(OverlayEvent::InstallUpdate),
+            ))
+            .into_any_element(),
         UpdateDownloadState::InProgress { downloaded, total } => {
             let prefix = lang.tr("⏳ Downloading…");
-            let label = match progress_percent(*downloaded, *total) {
+            let percent = progress_percent(*downloaded, *total);
+            let label = match percent {
                 Some(pct) => format!("{prefix} {pct}%"),
                 None => format!("{prefix} {:.1} MB", *downloaded as f64 / 1_048_576.0),
             };
-            banner_button(label, 13.0, None)
+            let bar = match percent {
+                Some(pct) => Progress::new("update-progress")
+                    .w(px(100.0))
+                    .value(pct as f32),
+                None => Progress::new("update-progress").w(px(100.0)).loading(true),
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("update-downloading")
+                        .small()
+                        .label(label)
+                        .disabled(true),
+                )
+                .child(bar)
+                .into_any_element()
         }
-        UpdateDownloadState::ReadyToRestart(_) => banner_button(
-            lang.tr("Restart to Update"),
-            13.0,
-            Some(OverlayEvent::RestartFromUpdate),
-        ),
+        UpdateDownloadState::ReadyToRestart(_) => Button::new("update-restart")
+            .primary()
+            .small()
+            .label(lang.tr("Restart to Update"))
+            .on_click(on_message(
+                root,
+                Message::Overlay(OverlayEvent::RestartFromUpdate),
+            ))
+            .into_any_element(),
     };
-    container(
-        row![
-            text(
-                lang.tr("🆕  Crabot v{latest} is available! (current: v{CURRENT_VERSION})")
-                    .replace("{latest}", latest)
-                    .replace("{CURRENT_VERSION}", CURRENT_VERSION),
-            )
-            .size(13)
-            .color(super::theme::color_on_accent()),
-            Space::new().width(Length::Fill),
-            banner_button(
-                lang.tr("View Release Notes"),
-                13.0,
-                Some(OverlayEvent::OpenReleaseNotes),
-            ),
-            Space::new().width(8),
-            action,
-            Space::new().width(8),
-            banner_button("✕", 14.0, Some(OverlayEvent::DismissUpdateBanner)),
-        ]
-        .align_y(Alignment::Center)
-        .padding([4, 12]),
-    )
-    .width(Length::Fill)
-    .style(update_banner_style)
-    .boxed()
-}
 
-fn banner_button(
-    label: impl Into<String>,
-    size: f32,
-    on_press: Option<OverlayEvent>,
-) -> Element<'static, OverlayEvent> {
-    let color = if on_press.is_some() {
-        super::theme::color_on_accent()
-    } else {
-        super::theme::color_on_accent().scale_alpha(0.4)
-    };
-    let button = button(text(label.into()).size(size).color(color));
-    match on_press {
-        Some(event) => button
-            .style(update_banner_link_style)
-            .on_press(event)
-            .boxed(),
-        None => button.style(update_banner_disabled_style).boxed(),
-    }
-}
+    let dismiss = Button::new("update-dismiss")
+        .ghost()
+        .xsmall()
+        .icon(IconName::Close)
+        .accessibility_label(lang.tr("Dismiss"))
+        .tooltip(lang.tr("Dismiss"))
+        .on_click(on_message(
+            root,
+            Message::Overlay(OverlayEvent::DismissUpdateBanner),
+        ));
 
-fn update_banner_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(super::theme::color_accent().into()),
-        ..container::Style::default()
-    }
-}
-
-fn update_banner_link_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let alpha = match status {
-        button::Status::Hovered => 0.25,
-        button::Status::Pressed => 0.35,
-        _ => 0.15,
-    };
-    button::Style {
-        background: Some(super::theme::color_on_accent().scale_alpha(alpha).into()),
-        text_color: super::theme::color_on_accent(),
-        border: Border::default().rounded(4),
-        ..button::Style::default()
-    }
-}
-
-fn update_banner_disabled_style(_theme: &Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: Some(super::theme::color_on_accent().scale_alpha(0.08).into()),
-        text_color: super::theme::color_on_accent().scale_alpha(0.4),
-        border: Border::default().rounded(4),
-        ..button::Style::default()
-    }
+    div()
+        .w_full()
+        .p_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(Label::new(message)))
+                .child(notes_btn)
+                .child(action)
+                .child(dismiss),
+        )
+        .into_any_element()
 }

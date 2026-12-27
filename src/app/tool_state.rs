@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::app::{App, Message, ToolEvent};
+use crate::app::task::AppTask;
+use crate::app::{App, ToolEvent};
 use crabot::HashSetExt;
 use crabot::tools;
-use iced::Task;
 
 /// Drop `removed` tool names from `enabled` and add `added` ones.
 pub(crate) fn apply_names(enabled: &mut HashSet<String>, removed: &[String], added: &[String]) {
@@ -34,7 +34,7 @@ fn reload_mcp_server(
     app: &mut App,
     old: &tools::mcp::McpServer,
     new: &tools::mcp::McpServer,
-) -> Task<Message> {
+) -> AppTask {
     let tool_name = |tool: &tools::mcp::McpTool| {
         tools::mcp::tool_name(&new.name, new.qualify_tool_names, &tool.remote_name)
     };
@@ -112,8 +112,8 @@ pub(crate) fn apply_saved_mcp_servers(
     app: &mut App,
     old_servers: &[tools::mcp::McpServer],
     servers: &[tools::mcp::McpServer],
-) -> Task<Message> {
-    let mut tasks: Vec<Task<Message>> = Vec::new();
+) -> AppTask {
+    let mut tasks: Vec<AppTask> = Vec::new();
     for old in old_servers {
         match servers.iter().find(|s| s.name == old.name) {
             Some(new) if is_reconfigured(old, new) => {
@@ -133,10 +133,10 @@ pub(crate) fn apply_saved_mcp_servers(
             tasks.push(app.tools.start_discovery(new.clone()));
         }
     }
-    Task::batch(tasks)
+    AppTask::batch(tasks)
 }
 
-pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
+pub(crate) fn update(app: &mut App, event: ToolEvent) -> AppTask {
     match event {
         ToolEvent::ToggleMcpServer(server, enabled) => {
             if enabled {
@@ -155,7 +155,7 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
                 .mcp_servers_owning(&tool_name)
                 .map(str::to_string)
                 .collect();
-            let mut tasks: Vec<Task<Message>> = Vec::new();
+            let mut tasks: Vec<AppTask> = Vec::new();
             for server in servers {
                 if enabled {
                     // A checked tool turns the server on.
@@ -165,7 +165,7 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
                     disable_if_no_tools(app, &server);
                 }
             }
-            return Task::batch(tasks);
+            return AppTask::batch(tasks);
         }
         ToolEvent::SetMcpServerTools(server, enabled) => {
             if enabled {
@@ -195,7 +195,7 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
             if stale {
                 // A superseded attempt may still have retained its connection.
                 tools::mcp::discard_connection(&server, epoch);
-                return Task::none();
+                return AppTask::none();
             }
             app.tools.mcp_pending.remove(&server);
             match result {
@@ -239,5 +239,5 @@ pub(crate) fn update(app: &mut App, event: ToolEvent) -> Task<Message> {
             }
         }
     }
-    Task::none()
+    AppTask::none()
 }

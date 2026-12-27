@@ -7,7 +7,7 @@
   <img src="assets/images/logo.png" alt="Crabot Logo" width="200">
 </p>
 
-A pure-Rust native GUI coding agent using [iced](https://iced.rs) and [genai](https://crates.io/crates/genai) for multi-provider LLM.
+A pure-Rust native GUI coding agent using [GPUI](https://gpui-kit.com) (`gpui-kit`) and [genai](https://crates.io/crates/genai) for multi-provider LLM.
 
 
 Crabot's distinguishing feature is that you define the agent yourself: the system prompt is assembled from sections you enable and pick (preamble, skills, work mode, workspace, `AGENTS.md`, date, and MCP guidance), and the tool set is a per-session combination of built-in, custom (CLI or HTTP API), and MCP tools.
@@ -101,7 +101,6 @@ To keep context lean, a few habits help:
 | `↑` / `↓`             | Scroll the message view; navigate the session list while the session picker is focused |
 | `Home` / `End`        | Scroll the message view to the top / bottom                                            |
 | `PageUp` / `PageDown` | Scroll the message view up / down by one page                                          |
-| `Space`               | Scroll the message view down by one page                                               |
 | `Esc`                 | Close the settings dialog or search bar, or exit Markdown source view                  |
 
 ### Mouse

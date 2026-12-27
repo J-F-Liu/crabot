@@ -1,245 +1,52 @@
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+//! GPUI center-pane conversation header, status bar, and virtualized row builders.
 
-use crabot::chat::{
-    Dialog, MarkdownContent, MathFormula, Turn, TurnBody, streaming_tool_ids, tool_items,
-};
-use crabot::model::ModelConfig;
-use crabot::session::{SearchHit, SearchHitKind, Session};
-use crabot::user::{AttachmentKind, UserPrompt};
-use genai::chat::ChatRole;
-use iced::widget::markdown::Viewer as _;
-use iced::widget::text::{LineHeight, Rich as RichText, Span, Wrapping};
-use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Length, Padding, Point, Rectangle, Size, Task,
-    Theme, Vector, Widget,
-    advanced::text::IntoFragment,
-    advanced::widget::operate,
-    advanced::widget::operation::{Operation, Outcome, Scrollable},
-    alignment, font, mouse,
-    widget::operation::{Animation, scrollable as scrollable_op},
-    widget::scrollable::{AbsoluteOffset, Direction, RelativeOffset, Scrollbar},
-    widget::{
-        self, Space, button, column, container, hover, image, markdown, mouse_area, rich_text, row,
-        span, stack, svg, text,
-    },
-};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::app::session_state::SessionEvent;
-use crate::app::{AttachmentPreview, ConversationState, PreviewContent, SessionTab, SourceBody};
-use crate::llm::DialogPhase;
-use crate::views::search_bar::SearchState;
-use crate::widgets::popup_menu::PopupMenu;
-use crate::widgets::scoped_scrollable::scrollable;
-use crate::widgets::selection_scope::selection_scope;
-use crate::{AskRequest, CenterPaneEvent, ConversationEvent};
+use crabot::chat::{Dialog, Turn, TurnBody};
 use crabot::i18n::Lang;
+use crabot::model::ModelConfig;
+use crabot::session::Session;
+use crabot::user::UserPrompt;
+use genai::chat::ChatRole;
+use gpui_kit::base::h_flex;
+use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+};
+use gpui_kit::{
+    AnyElement, App as GpuiApp, AppContext as _, ClickEvent, Context, Entity,
+    InteractiveElement as _, IntoElement as _, ListState, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, div, px,
+};
+
+use crate::app::session_state::{self, SessionEvent};
+use crate::app::{App, ConversationEvent, Message, SessionTab, SourceBody};
+use crate::app_view::{AppView, Bindings};
+use crate::llm::DialogPhase;
+use crate::widgets::on_message;
 
 use super::icons;
-use super::inline_flow::{FlowItem, FlowKind, InlineFlow};
-use super::math as math_render;
-use super::search_highlight::{SearchRef, span_slice};
-use super::session_tabs::localize_tab_label;
-use super::styles::{
-    assistant_bubble_style, bordered_bar_style, chip_style, content_box_style, icon_button_style,
-    menu_container_style, menu_item_style, pane_center, reasoning_box_style, role_badge_style,
-    sel_default, sel_markdown, sel_muted, session_header_style, tool_bubble_style,
-    user_bubble_style,
-};
-use super::theme::{
-    CRABOT_DIALOG_RADIUS, color_accent, color_card, color_code_bg, color_code_border,
-    color_code_text, color_danger_text, color_muted, color_success, color_surface,
-    color_text_strong, color_tool_accent, thin_vertical,
-};
-use super::tool_message::{
-    arg_rows, ask_result_view, bold_font, highlighted_text, result_text, selectable,
-};
-use super::tool_view;
+use super::search_highlight::{SearchRef, highlighted_text};
+use super::{search_bar, tool_message};
 
-pub(crate) const MESSAGE_SCROLL: widget::Id = widget::Id::new("messages");
-pub(crate) const SEARCH_INPUT: widget::Id = widget::Id::new("search-input");
-pub(crate) const ASK_INPUT: widget::Id = widget::Id::new("ask-input");
-
-/// Fraction of the viewport scrolled per page key (leaves 10% overlap for context).
-const PAGE_SCROLL_FRACTION: f32 = 0.9;
-
-/// Vertical pixels scrolled per arrow-key press on the message view.
-pub(crate) const SCROLL_STEP: f32 = 40.0;
-
-/// Upward nudge so rasterized formula SVGs align with text ink baselines.
-const INLINE_FORMULA_RAISE: f32 = 1.0;
-
-/// Tallest a header bar's label grows before it scrolls.
-const HEADER_MAX_HEIGHT: f32 = 200.0;
-
-/// Largest inline image preview bounds; the decode budget derives from these.
 pub(crate) const PREVIEW_MAX_WIDTH: f32 = 480.0;
 pub(crate) const PREVIEW_MAX_HEIGHT: f32 = 360.0;
+pub(crate) const SCROLL_STEP: f32 = 40.0;
 
-/// Height a long text preview scrolls within.
-const TEXT_PREVIEW_MAX_HEIGHT: f32 = 260.0;
+const HEADER_MAX_HEIGHT: f32 = 200.0;
 
-/// Top clearance for a leading code block so hover actions clear its copy chip.
-const HOVER_ACTION_PAD: f32 = 32.0;
-
-/// Snap the message scroll to the end; a relative offset keeps it pinned as content grows.
-pub(crate) fn scroll_to_end() -> Task<()> {
-    scrollable_op::snap_to(
-        MESSAGE_SCROLL.clone(),
-        RelativeOffset::END,
-        Animation::Instant,
-    )
-}
-
-/// Follow the conversation to the ask controls and focus the answer input.
-pub(crate) fn reveal_ask() -> Task<()> {
-    scroll_to_end().chain(widget::operation::focus(ASK_INPUT.clone()))
-}
-
-/// Snap the message scroll to the start unconditionally.
-pub(crate) fn scroll_to_start() -> Task<()> {
-    scrollable_op::snap_to(
-        MESSAGE_SCROLL.clone(),
-        RelativeOffset::START,
-        Animation::Instant,
-    )
-}
-
-/// Scroll the message viewport vertically by `delta_y` pixels (positive = down).
-pub(crate) fn scroll_by(delta_y: f32) -> Task<()> {
-    scrollable_op::scroll_by(
-        MESSAGE_SCROLL.clone(),
-        AbsoluteOffset { x: 0.0, y: delta_y },
-        Animation::Instant,
-    )
-}
-
-/// Scroll the message viewport down by one page.
-pub(crate) fn scroll_page_down(viewport_height: f32) -> Task<()> {
-    scroll_by(viewport_height * PAGE_SCROLL_FRACTION)
-}
-
-/// Scroll the message viewport up by one page.
-pub(crate) fn scroll_page_up(viewport_height: f32) -> Task<()> {
-    scroll_by(-viewport_height * PAGE_SCROLL_FRACTION)
-}
-
-/// Measure each turn's content-relative y-offset (index `i` → turn `i`).
-pub(crate) fn measure_turn_offsets(turn_ids: Vec<widget::Id>) -> Task<Vec<f32>> {
-    struct MeasureAll {
-        scrollable_id: widget::Id,
-        turn_ids: Vec<widget::Id>, // turn_ids[i] = id for turn i
-        scrollable_bounds: Option<Rectangle>,
-        offsets: Vec<f32>,
-    }
-
-    impl Operation<Vec<f32>> for MeasureAll {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Vec<f32>>)) {
-            operate(self);
-        }
-
-        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle, _viewport: &Rectangle) {
-            if let Some(id) = id
-                && let Some(idx) = self.turn_ids.iter().position(|tid| tid == id)
-                && let Some(sb) = self.scrollable_bounds
-            {
-                // `bounds` is absolute layout position without scroll translation —
-                // iced applies translation separately, so `bounds.y - sb.y` is the
-                // content-relative offset that `scroll_to(AbsoluteOffset { y })` expects.
-                let y = bounds.y - sb.y;
-                if idx >= self.offsets.len() {
-                    self.offsets.resize(idx + 1, 0.0);
-                }
-                self.offsets[idx] = y;
-            }
-        }
-
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: Rectangle,
-            _content: Size,
-            _translation: Vector,
-            _state: &mut dyn Scrollable,
-        ) {
-            if id == Some(&self.scrollable_id) {
-                self.scrollable_bounds = Some(bounds);
-            }
-        }
-
-        fn finish(&self) -> Outcome<Vec<f32>> {
-            Outcome::Some(self.offsets.clone())
-        }
-    }
-
-    operate(MeasureAll {
-        scrollable_id: MESSAGE_SCROLL.clone(),
-        turn_ids,
-        scrollable_bounds: None,
-        offsets: Vec::new(),
-    })
-}
-
-/// Pin the message viewport to its current visual offset as an absolute one.
-///
-/// Unlike the stock scrollable operations, this reports completion, so callers
-/// can sequence a layout change after the pin with [`Task::then`].
-pub(crate) fn pin_scroll() -> Task<()> {
-    struct PinScroll;
-
-    impl Operation<()> for PinScroll {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-            operate(self);
-        }
-
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: Rectangle,
-            content: Size,
-            translation: Vector,
-            state: &mut dyn Scrollable,
-        ) {
-            if id == Some(&MESSAGE_SCROLL) {
-                // `translation` is the current visual offset; store it as absolute.
-                state.scroll_to(
-                    AbsoluteOffset {
-                        x: None,
-                        y: Some(translation.y),
-                    },
-                    Animation::Instant,
-                    bounds,
-                    content,
-                );
-            }
-        }
-
-        fn finish(&self) -> Outcome<()> {
-            // Completion drives the caller's chain; a stock op would never yield.
-            Outcome::Some(())
-        }
-    }
-
-    operate(PinScroll)
-}
-
-/// Scroll the message view to an absolute y-offset; `None` scrolls to top.
-pub(crate) fn scroll_to(y: Option<f32>) -> Task<()> {
-    match y {
-        Some(y) => scrollable_op::scroll_to(
-            MESSAGE_SCROLL.clone(),
-            AbsoluteOffset {
-                x: None,
-                y: Some(y),
-            },
-            Animation::Instant,
-        ),
-        None => scroll_to_start(),
-    }
-}
-
-// ── dialog styles ─────────────────────────────────────────────────
+static FORMULA_CACHE: LazyLock<Arc<Mutex<crate::views::math::FormulaCache>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(crate::views::math::FormulaCache::default())));
 
 /// Dialog header title with a localized `Dialog N` fallback.
 pub(crate) fn dialog_header_title(dialog: &Dialog, index: usize, lang: Lang) -> String {
@@ -251,1660 +58,194 @@ pub(crate) fn dialog_header_title(dialog: &Dialog, index: usize, lang: Lang) -> 
     }
 }
 
-/// Hover-revealed delete action; its width is reserved when hidden.
-fn dialog_delete_action(index: usize, visible: bool) -> Element<'static, CenterPaneEvent> {
-    if !visible {
-        return Space::new().width(14).height(14).boxed();
-    }
-    button(icons::svg_icon(icons::TRASH))
-        .on_press(CenterPaneEvent::Conversation(
-            ConversationEvent::RequestDeleteDialog(index),
-        ))
-        .padding(0)
-        .style(icon_button_style)
-        .boxed()
-}
-
-fn dialog_container_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        // Match the center pane so dark themes do not stack an extra card layer.
-        background: Some(color_card().into()),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: CRABOT_DIALOG_RADIUS.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-// ── search match styles ───────────────────────────────────────────
-
-/// Style for a turn that matches the search query (not the current match).
-fn search_match_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(color_accent().scale_alpha(0.08).into()),
-        border: Border {
-            color: color_accent().scale_alpha(0.3),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-/// Style for the currently-focused search match.
-fn search_current_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(color_accent().scale_alpha(0.15).into()),
-        border: Border {
-            color: color_accent(),
-            width: 2.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-/// Outline style for a search hit of `kind` at `flat_idx`; none when it doesn't match.
-fn search_hit_style(
-    state: &SearchState,
-    kind: SearchHitKind,
-    flat_idx: usize,
-) -> fn(&Theme) -> container::Style {
-    let is_hit = |h: &SearchHit| h.kind == kind && h.flat_idx == flat_idx;
-    if state.results.get(state.current).is_some_and(is_hit) {
-        search_current_style
-    } else if state.results.iter().any(is_hit) {
-        search_match_style
-    } else {
-        |_| container::Style::default()
-    }
-}
-
-/// Small work-mode badge pill shown in dialog headers.
-fn work_mode_badge<'a>(
-    name: &'a str,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'a, CenterPaneEvent> {
-    let semibold = Font {
-        weight: font::Weight::Semibold,
-        ..Font::DEFAULT
-    };
-    container(highlighted_text(name, search, 11.0 * font_scale, semibold))
-        .padding([2, 8])
-        .style(|_theme: &Theme| container::Style {
-            background: Some(color_accent().scale_alpha(0.12).into()),
-            border: Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            text_color: Some(color_accent()),
-            ..container::Style::default()
-        })
-        .boxed()
-}
-
-/// Small turn-count pill.
-fn turn_count_badge(
-    count: usize,
-    font_scale: f32,
-    lang: Lang,
-) -> Element<'static, CenterPaneEvent> {
-    let label = lang
-        .tr(if count == 1 { "{} turn" } else { "{} turns" })
-        .replacen("{}", &count.to_string(), 1);
-    container(text(label).size(10.0 * font_scale).center())
-        .padding([2, 8])
-        .style(|_theme: &Theme| container::Style {
-            background: Some(color_surface().into()),
-            border: Border {
-                radius: 10.0.into(),
-                ..Default::default()
-            },
-            text_color: Some(color_muted()),
-            ..container::Style::default()
-        })
-        .boxed()
-}
-
-/// Shared context for building turn blocks.
-struct TurnView<'a> {
-    expanded_turns: &'a HashSet<(usize, usize)>,
-    markdown_source_turns: &'a HashSet<(usize, SourceBody)>,
-    attachment_previews: &'a HashMap<String, AttachmentPreview>,
-    markdown_theme: &'a Theme,
-    font_scale: f32,
-    /// Active UI language for the fixed labels rendered inside turn blocks.
-    lang: Lang,
-    /// Active search, if any.
-    search: SearchRef<'a>,
-}
-
-impl<'a> TurnView<'a> {
-    /// Header timestamp — keyword-highlighted when it matches the search query.
-    fn timestamp(&self, ts: &'a str) -> Element<'a, CenterPaneEvent> {
-        let size = 11.0 * self.font_scale;
-        if self.search.is_some_and(|search| search.is_match(ts)) {
-            highlighted_text(ts, self.search, size, Font::DEFAULT)
-        } else {
-            text(ts).size(size).color(color_muted()).boxed()
+/// Index of the dialog containing the global flat turn index `flat_turn`.
+pub(crate) fn dialog_index_for_flat_turn(session: &Session, flat_turn: usize) -> Option<usize> {
+    let mut base = 0usize;
+    for (di, dialog) in session.dialogs.iter().enumerate() {
+        if flat_turn >= base && flat_turn < base + dialog.turns.len() {
+            return Some(di);
         }
+        base += dialog.turns.len();
     }
-
-    /// Whether `md` renders as Markdown for `key`, not plain text or raw source.
-    fn renders_markdown(&self, key: (usize, SourceBody), md: Option<&MarkdownContent>) -> bool {
-        md.is_some() && !self.markdown_source_turns.contains(&key)
-    }
-
-    /// Render `md` as Markdown unless `key` is shown as raw source.
-    fn body(
-        &self,
-        key: (usize, SourceBody),
-        md: Option<&'a MarkdownContent>,
-        text: &'a str,
-        size: f32,
-        style: fn(&Theme) -> text::Style,
-    ) -> Element<'a, CenterPaneEvent> {
-        let show_markdown = self.renders_markdown(key, md);
-        let Some(md) = md.filter(|_| show_markdown) else {
-            return self.plain_body(text, size, style);
-        };
-        let body = markdown_element(md, size, self);
-        if matches!(md.items().first(), Some(markdown::Item::CodeBlock { .. })) {
-            container(body)
-                .width(Length::Fill)
-                .padding(Padding::new(0.0).top(HOVER_ACTION_PAD))
-                .boxed()
-        } else {
-            body
-        }
-    }
-
-    /// Source-toggle button for a Markdown body `key`; `None` for plain text.
-    fn source_button(
-        &self,
-        key: (usize, SourceBody),
-        md: Option<&MarkdownContent>,
-    ) -> Option<Element<'a, CenterPaneEvent>> {
-        md.is_some().then(|| {
-            let source_shown = self.markdown_source_turns.contains(&key);
-            let tip = if source_shown {
-                self.lang.tr("Show rendered Markdown")
-            } else {
-                self.lang.tr("View Markdown source")
-            };
-            let event = ConversationEvent::SetMarkdownSource(key.0, key.1, !source_shown);
-            icons::icon_action(icons::CODE, tip, event)
-                .map(CenterPaneEvent::Conversation)
-                .boxed()
-        })
-    }
-
-    /// Selectable plain text styled for a turn body.
-    fn plain_body(
-        &self,
-        text: &'a str,
-        size: f32,
-        style: fn(&Theme) -> text::Style,
-    ) -> Element<'a, CenterPaneEvent> {
-        selectable(text, self.search)
-            .size(size * self.font_scale)
-            .style(style)
-            .boxed()
-    }
+    None
 }
 
-// ── turn block builders ────────────────────────────────────────────
-
-/// Colored role badge in a turn header. Tool-name badges highlight search
-/// matches; role labels pass `None`. `badge_text` is caller-localized;
-/// `style_label` stays English (style key).
-fn role_badge<'a>(
-    badge_text: impl IntoFragment<'a>,
-    style_label: &'static str,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'a, CenterPaneEvent> {
-    container(highlighted_text(
-        badge_text,
-        search,
-        12.0 * font_scale,
-        bold_font(),
-    ))
-    .padding([3, 0])
-    .style(role_badge_style(style_label))
-    .boxed()
-}
-
-/// Wrap a turn's content in its role-colored bubble.
-fn wrap_bubble<'a>(
-    content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-    style: fn(&Theme) -> container::Style,
-) -> Element<'a, CenterPaneEvent> {
-    container(content)
-        .width(Fill)
-        .padding([8, 10])
-        .style(style)
-        .boxed()
-}
-
-/// Tool item header without an expand indicator (pending/streaming/ask items).
-fn tool_header_row<'a>(
-    badge: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-    status_text: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-    ts_text: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-) -> Element<'a, CenterPaneEvent> {
-    row![
-        badge,
-        status_text,
-        Space::new().width(Length::Fill),
-        ts_text,
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .boxed()
-}
-
-/// Build a Tool turn block — completed (`Tool`) or pending (`Temp`) calls;
-/// multiple calls from one response are grouped as stacked sub-items.
-fn tool_turn_block<'a>(
-    msg: &'a Turn,
-    i: usize,
-    ctx: &TurnView<'a>,
-    streaming_ids: &HashSet<&str>,
-) -> Element<'a, CenterPaneEvent> {
-    let items = tool_items(msg, streaming_ids);
-    if items.is_empty() {
-        // No results yet — avoid rendering an empty bubble.
-        return Space::new().height(0).boxed();
-    }
-
-    let mut elements: Vec<Element<'a, CenterPaneEvent>> = Vec::new();
-
-    for (idx, (name, args, result, ts, streaming)) in items.into_iter().enumerate() {
-        if idx > 0 {
-            elements.push(Space::new().height(8).boxed());
-        }
-
-        // Localize the chrome only; `name` stays raw for search highlighting.
-        let badge_label = ctx.lang.tr("Tool - {name}").replacen("{name}", name, 1);
-        let badge = role_badge(badge_label, "Tool", ctx.font_scale, ctx.search);
-        let completed = result.is_some() && !streaming;
-
-        let (status_icon, status_color) = match (result, streaming) {
-            (Some(Ok(_)), false) => ("✓", color_success()),
-            (Some(Err(_)), false) => ("✗", color_danger_text()),
-            _ => ("⏳", color_muted()),
-        };
-
-        let status_text = text(status_icon)
-            .size(12.0 * ctx.font_scale)
-            .color(status_color)
-            .font(if completed {
-                Font {
-                    weight: font::Weight::Bold,
-                    ..Font::DEFAULT
-                }
-            } else {
-                Font::DEFAULT
-            });
-
-        let ts_text = ctx.timestamp(ts);
-
-        // Running tool: header + args + live output, no expand/collapse
-        // control; the placeholder is replaced by the final result on finish.
-        if streaming {
-            elements.push(tool_header_row(badge, status_text, ts_text));
-            elements.extend(arg_rows(
-                tool_view::arg_rows(name, args),
-                ctx.font_scale,
-                ctx.search,
-                ctx.lang,
-            ));
-            if let Some(Ok(buffer)) = result {
-                elements.push(super::tool_message::streaming_result_text(
-                    buffer,
-                    ctx.font_scale,
-                    ctx.lang,
-                ));
-            }
-            continue;
-        }
-
-        // Completed ask tool: render question + answer without expand/collapse.
-        if tool_view::renders_own_view(name) && completed {
-            elements.push(tool_header_row(badge, status_text, ts_text));
-            elements.push(
-                ask_result_view(args, result.unwrap(), ctx.font_scale, ctx.lang)
-                    .map(CenterPaneEvent::Conversation)
-                    .boxed(),
-            );
-            continue;
-        }
-
-        let expanded = completed && ctx.expanded_turns.contains(&(i, idx));
-        let indicator = if expanded { "▼" } else { "⏵" };
-
-        if completed {
-            let header = row![
-                badge,
-                status_text,
-                text(indicator)
-                    .size(10.0 * ctx.font_scale)
-                    .color(color_tool_accent()),
-                Space::new().width(Length::Fill),
-                ts_text,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            elements.push(
-                mouse_area(header)
-                    .on_press(CenterPaneEvent::Conversation(
-                        ConversationEvent::ToggleTurnExpand(i, idx),
-                    ))
-                    .interaction(mouse::Interaction::Pointer)
-                    .boxed(),
-            );
-        } else {
-            elements.push(tool_header_row(badge, status_text, ts_text));
-        }
-
-        if expanded {
-            elements.extend(arg_rows(
-                tool_view::arg_rows(name, args),
-                ctx.font_scale,
-                ctx.search,
-                ctx.lang,
-            ));
-            elements.push(result_text(
-                result.unwrap(),
-                ctx.font_scale,
-                ctx.search,
-                ctx.lang,
-            ));
-        } else {
-            elements.extend(arg_rows(
-                tool_view::preview_rows(name, args),
-                ctx.font_scale,
-                ctx.search,
-                ctx.lang,
-            ));
-        }
-
-        // Any tool that attached a picture can preview it inline.
-        if let Some(path) = attached_image_path(result) {
-            let preview = ctx.attachment_previews.get(path);
-            elements.push(image_toggle(path, preview.is_some(), ctx));
-            if let Some(preview) = preview {
-                elements.push(attachment_preview_body(preview, ctx));
-            }
-        }
-    }
-
-    wrap_bubble(column(elements).spacing(8).width(Fill), tool_bubble_style)
-}
-
-/// Picture path a successful tool result attached, if any.
-fn attached_image_path(result: Option<&Result<String, String>>) -> Option<&str> {
-    crabot::tools::image_result_path(result?.as_ref().ok()?)
-}
-
-/// Clickable row that toggles an inline preview.
-fn preview_toggle<'a>(
-    icon: &'static str,
-    label: Element<'a, CenterPaneEvent>,
-    expanded: bool,
-    ctx: &TurnView<'a>,
-    event: ConversationEvent,
-) -> Element<'a, CenterPaneEvent> {
-    mouse_area(
-        row![
-            text(icon).size(13.0 * ctx.font_scale),
-            text(if expanded { "▾" } else { "▸" })
-                .size(10.0 * ctx.font_scale)
-                .color(color_muted()),
-            label,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .on_press(CenterPaneEvent::Conversation(event))
-    .interaction(mouse::Interaction::Pointer)
-    .boxed()
-}
-
-/// Clickable row that expands the picture a tool call returned.
-fn image_toggle<'a>(
-    path: &'a str,
-    expanded: bool,
-    ctx: &TurnView<'a>,
-) -> Element<'a, CenterPaneEvent> {
-    let label = ctx
-        .lang
-        .tr(if expanded { "Hide image" } else { "Show image" });
-    preview_toggle(
-        "🖼️",
-        text(label)
-            .size(12.0 * ctx.font_scale)
-            .color(color_tool_accent())
-            .boxed(),
-        expanded,
-        ctx,
-        ConversationEvent::ToggleAttachmentPreview(path.to_string(), AttachmentKind::Image),
-    )
-}
-
-type StyledSpan = Span<'static, markdown::Uri>;
-
-/// A contiguous styled text run or a formula extracted from one.
-enum TextPart {
-    Run(Arc<[StyledSpan]>),
-    Formula {
-        index: usize,
-        color: Option<Color>,
-        link: Option<markdown::Uri>,
-    },
-}
-
-impl TextPart {
-    fn formula_index(&self) -> Option<usize> {
-        match self {
-            Self::Formula { index, .. } => Some(*index),
-            Self::Run(_) => None,
-        }
-    }
-}
-
-/// Markdown viewer; `markdown_theme` only styles spans, drawing uses the app theme.
-struct CrabotViewer<'a> {
-    markdown_theme: &'a Theme,
-    content: &'a MarkdownContent,
-    lang: Lang,
-    /// Active search, if any.
-    search: SearchRef<'a>,
-}
-
-impl<'a> CrabotViewer<'a> {
-    /// Rich text for one Markdown run, search matches highlighted.
-    fn text_run(
-        &self,
-        settings: markdown::Settings,
-        text: &markdown::Text,
-    ) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
-        let spans = text.spans(settings, self.markdown_theme, self.highlighter());
-        let highlighted = self
-            .search
-            .and_then(|search| search.highlight_markdown(&spans));
-        rich_text(highlighted.unwrap_or(spans))
-    }
-
-    /// Selectable rich text with the app's markdown selection style.
-    fn text_widget(
-        &self,
-        settings: markdown::Settings,
-        text: &markdown::Text,
-        size: impl Into<iced::Pixels>,
-    ) -> Element<'a, CenterPaneEvent> {
-        let size = size.into();
-        let spans = text.spans(settings, self.markdown_theme, self.highlighter());
-        let highlighted = self
-            .search
-            .and_then(|search| search.highlight_markdown(&spans));
-        let spans = highlighted.unwrap_or(spans);
-        let has_math = spans
-            .iter()
-            .any(|span| self.content.find_marker(&span.text, 0).is_some());
-        if !has_math {
-            return styled_run(spans, size, settings.line_height, Wrapping::Word).boxed();
-        }
-
-        let parts = self.math_parts(&spans);
-        let has_display = parts.iter().any(|part| {
-            part.formula_index()
-                .is_some_and(|index| self.content.math()[index].display)
-        });
-        if !has_display {
-            let items = self.inline_items(parts, settings, size);
-            return inline_flow(items, settings, size);
-        }
-
-        let mut blocks: Vec<Element<'static, CenterPaneEvent>> = Vec::new();
-        let mut inline: Vec<TextPart> = Vec::new();
-        for part in parts {
-            if part
-                .formula_index()
-                .is_some_and(|index| self.content.math()[index].display)
-            {
-                self.flush_inline_parts(std::mem::take(&mut inline), settings, size, &mut blocks);
-                let TextPart::Formula { index, color, link } = part else {
-                    unreachable!("display part is a formula");
-                };
-                blocks.push(self.display_formula_widget(
-                    &self.content.math()[index],
-                    settings,
-                    size,
-                    color.unwrap_or_else(color_text_strong),
-                    link,
-                ));
-            } else if !matches!(&part, TextPart::Run(run) if run_is_blank(run)) {
-                inline.push(part);
-            }
-        }
-        self.flush_inline_parts(inline, settings, size, &mut blocks);
-        column(blocks)
-            .spacing(settings.spacing.0)
-            .width(Length::Fill)
-            .boxed()
-    }
-
-    fn math_parts(&self, spans: &[StyledSpan]) -> Vec<TextPart> {
-        let mut parts = Vec::new();
-        let mut run: Vec<StyledSpan> = Vec::new();
-        for span in spans {
-            let source = span.text.as_ref();
-            let mut cursor = 0;
-            while let Some(hit) = self.content.find_marker(source, cursor) {
-                if hit.start > cursor {
-                    run.push(span_slice(span, &source[cursor..hit.start]));
-                }
-                if !run.is_empty() {
-                    parts.push(TextPart::Run(std::mem::take(&mut run).into()));
-                }
-                parts.push(TextPart::Formula {
-                    index: hit.formula,
-                    color: span.color,
-                    link: span.link.clone(),
-                });
-                cursor = hit.end;
-            }
-            if cursor < source.len() {
-                run.push(if cursor == 0 {
-                    span.clone()
-                } else {
-                    span_slice(span, &source[cursor..])
-                });
-            }
-        }
-        if !run.is_empty() {
-            parts.push(TextPart::Run(run.into()));
-        }
-        parts
-    }
-
-    fn flush_inline_parts(
-        &self,
-        parts: Vec<TextPart>,
-        settings: markdown::Settings,
-        size: iced::Pixels,
-        blocks: &mut Vec<Element<'static, CenterPaneEvent>>,
-    ) {
-        let items = self.inline_items(parts, settings, size);
-        if !items.is_empty() {
-            blocks.push(inline_flow(items, settings, size));
-        }
-    }
-
-    fn inline_items(
-        &self,
-        parts: Vec<TextPart>,
-        settings: markdown::Settings,
-        size: iced::Pixels,
-    ) -> Vec<FlowItem> {
-        let mut items = Vec::new();
-        for part in parts {
-            match part {
-                TextPart::Run(run) => {
-                    append_text_flow_items(run, settings, size, &mut items);
-                }
-                TextPart::Formula { index, color, link } => {
-                    items.push(self.inline_formula_item(
-                        &self.content.math()[index],
-                        settings,
-                        size,
-                        color.unwrap_or_else(color_text_strong),
-                        link,
-                    ));
-                }
-            }
-        }
-        items
-    }
-
-    fn inline_formula_item(
-        &self,
-        formula: &MathFormula,
-        settings: markdown::Settings,
-        size: iced::Pixels,
-        color: Color,
-        link: Option<markdown::Uri>,
-    ) -> FlowItem {
-        let text = crabot::math::delimited_source(&formula.source, false);
-        if let Some(image) = math_render::formula(&formula.source, false, size.0, color) {
-            FlowItem {
-                content: formula_with_link(
-                    svg(image.handle)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .boxed(),
-                    link,
-                ),
-                kind: FlowKind::Formula {
-                    width: image.width,
-                    height: image.height,
-                    baseline: image.baseline + INLINE_FORMULA_RAISE,
-                },
-                text,
-            }
-        } else {
-            let mut fallback = span(text.clone()).font(Font::MONOSPACE).color(color);
-            if let Some(url) = link {
-                fallback = fallback.link(url);
-            }
-            FlowItem {
-                content: Space::new().width(0).height(0).boxed(),
-                kind: FlowKind::Text {
-                    spans: vec![fallback],
-                    size,
-                    line_height: settings.line_height,
-                },
-                text,
-            }
-        }
-    }
-
-    fn display_formula_widget(
-        &self,
-        formula: &MathFormula,
-        settings: markdown::Settings,
-        size: iced::Pixels,
-        color: Color,
-        link: Option<markdown::Uri>,
-    ) -> Element<'static, CenterPaneEvent> {
-        let body: Element<'static, CenterPaneEvent> =
-            if let Some(image) = math_render::formula(&formula.source, true, size.0, color) {
-                svg(image.handle)
-                    .width(Length::Fixed(image.width))
-                    .height(Length::Fixed(image.height))
-                    .boxed()
-            } else {
-                let raw = crabot::math::delimited_source(&formula.source, true);
-                formula_fallback_text(raw, size, settings.line_height, color).boxed()
-            };
-        let body = formula_with_link(body, link);
-        container(
-            widget::scrollable(container(body).center_x(Length::Fill))
-                .direction(Direction::Horizontal(Scrollbar::default())),
-        )
-        .width(Length::Fill)
-        .boxed()
-    }
-}
-
-fn inline_flow(
-    items: Vec<FlowItem>,
-    settings: markdown::Settings,
-    size: iced::Pixels,
-) -> Element<'static, CenterPaneEvent> {
-    InlineFlow::new(
-        items,
-        settings.line_height.to_absolute(size).0,
-        sel_markdown,
-    )
-    .boxed()
-}
-
-fn styled_run(
-    spans: Arc<[StyledSpan]>,
-    size: iced::Pixels,
-    line_height: LineHeight,
-    wrapping: Wrapping,
-) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
-    rich_text(spans)
-        .on_link_click(CenterPaneEvent::LinkClicked)
-        .size(size)
-        .line_height(line_height)
-        .wrapping(wrapping)
-        .selectable(true)
-        .style(sel_markdown)
-}
-
-fn formula_with_link(
-    content: Element<'static, CenterPaneEvent>,
-    link: Option<markdown::Uri>,
-) -> Element<'static, CenterPaneEvent> {
-    match link {
-        Some(url) => mouse_area(content)
-            .on_press(CenterPaneEvent::LinkClicked(url))
-            .interaction(mouse::Interaction::Pointer)
-            .boxed(),
-        None => content,
-    }
-}
-
-fn formula_fallback_text(
-    raw: String,
-    size: iced::Pixels,
-    line_height: LineHeight,
-    color: Color,
-) -> RichText<'static, markdown::Uri, CenterPaneEvent> {
-    let spans: Arc<[StyledSpan]> = [span(raw).font(Font::MONOSPACE).color(color)].into();
-    styled_run(spans, size, line_height, Wrapping::WordOrGlyph)
-}
-
-/// Splits styled spans on hard line breaks (`\n`, `\r\n`, or `\r`), preserving styles.
-fn split_spans_on_newlines(spans: &[StyledSpan]) -> Vec<Vec<StyledSpan>> {
-    let mut lines: Vec<Vec<StyledSpan>> = vec![Vec::new()];
-    for span in spans {
-        let text = span.text.as_ref();
-        let mut cursor = 0;
-        while cursor < text.len() {
-            let Some(relative) = text[cursor..].find(['\n', '\r']) else {
-                break;
-            };
-            let newline = cursor + relative;
-            if newline > cursor {
-                lines
-                    .last_mut()
-                    .expect("lines is non-empty")
-                    .push(span_slice(span, &text[cursor..newline]));
-            }
-            let mut next = newline + 1;
-            if text.as_bytes()[newline] == b'\r' && text.as_bytes().get(next) == Some(&b'\n') {
-                next += 1;
-            }
-            lines.push(Vec::new());
-            cursor = next;
-        }
-        if cursor < text.len() {
-            lines
-                .last_mut()
-                .expect("lines is non-empty")
-                .push(span_slice(span, &text[cursor..]));
-        }
-    }
-    lines
-}
-
-fn append_text_flow_items(
-    run: Arc<[StyledSpan]>,
-    settings: markdown::Settings,
-    size: iced::Pixels,
-    items: &mut Vec<FlowItem>,
-) {
-    let lines = split_spans_on_newlines(&run);
-    let last = lines.len().saturating_sub(1);
-    for (index, spans) in lines.into_iter().enumerate() {
-        if !spans.is_empty() {
-            let text = spans.iter().map(|span| span.text.as_ref()).collect();
-            items.push(FlowItem {
-                content: Space::new().width(0).height(0).boxed(),
-                kind: FlowKind::Text {
-                    spans,
-                    size,
-                    line_height: settings.line_height,
-                },
-                text,
-            });
-        }
-        if index != last {
-            items.push(FlowItem {
-                content: Space::new().width(0).height(0).boxed(),
-                kind: FlowKind::Break,
-                text: "\n".to_owned(),
-            });
-        }
-    }
-}
-
-fn run_is_blank(run: &[StyledSpan]) -> bool {
-    run.iter().all(|span| span.text.trim().is_empty())
-}
-
-impl<'a> markdown::Viewer<'a, CenterPaneEvent, Theme, iced::Renderer> for CrabotViewer<'a> {
-    fn theme(&self) -> &Theme {
-        self.markdown_theme
-    }
-
-    fn highlighter(&self) -> &dyn iced::advanced::text::Highlighter<iced::Code, Theme> {
-        <Theme as markdown::Catalog>::highlighter(self.markdown_theme)
-    }
-
-    fn on_link_click(url: markdown::Uri) -> CenterPaneEvent {
-        CenterPaneEvent::LinkClicked(url)
-    }
-
-    fn image(
-        &self,
-        settings: markdown::Settings,
-        _url: &'a markdown::Uri,
-        _title: &'a str,
-        alt: &markdown::Text,
-    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        container(self.text_widget(settings, alt, settings.text_size))
-            .padding(settings.spacing.0)
-            .class(<Theme as markdown::Catalog>::code_block())
-    }
-
-    fn code_block(
-        &self,
-        settings: markdown::Settings,
-        _language: Option<&'a str>,
-        code: &'a str,
-        lines: &'a [markdown::Text],
-    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        let block = container(
-            scrollable(
-                column(lines.iter().map(|line| {
-                    self.text_run(settings, line)
-                        .on_link_click(CenterPaneEvent::LinkClicked)
-                        .font(settings.code_block_font)
-                        .size(settings.code_block_size)
-                        .selectable(true)
-                        .style(sel_markdown)
-                }))
-                .padding(settings.code_block_size),
-            )
-            .direction(Direction::Horizontal(
-                Scrollbar::default()
-                    .width(settings.code_block_size / 2)
-                    .scroller_width(settings.code_block_size / 2),
-            )),
-        )
-        .width(Length::Fill)
-        .padding(settings.code_block_size / 4)
-        .style(|_theme: &Theme| container::Style {
-            background: Some(color_code_bg().into()),
-            border: Border {
-                color: color_code_border(),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            text_color: Some(color_code_text()),
-            ..container::Style::default()
-        });
-
-        hover_copy(block, self.lang.tr("Copy code"), || {
-            ConversationEvent::Copy {
-                text: code.to_owned(),
-                markdown: false,
-            }
-        })
-    }
-
-    fn heading(
-        &self,
-        settings: markdown::Settings,
-        level: &'a markdown::HeadingLevel,
-        text: &'a markdown::Text,
-    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        let size = match level {
-            markdown::HeadingLevel::H1 => settings.h1_size,
-            markdown::HeadingLevel::H2 => settings.h2_size,
-            markdown::HeadingLevel::H3 => settings.h3_size,
-            markdown::HeadingLevel::H4 => settings.h4_size,
-            markdown::HeadingLevel::H5 => settings.h5_size,
-            markdown::HeadingLevel::H6 => settings.h6_size,
-        };
-        container(self.text_widget(
-            markdown::Settings {
-                font: Font {
-                    weight: font::Weight::Bold,
-                    ..settings.font
-                },
-                inline_code_font: Font {
-                    weight: font::Weight::Bold,
-                    ..settings.inline_code_font
-                },
-                inline_code_size: size * (settings.inline_code_size / settings.text_size),
-                ..settings
-            },
-            text,
-            size,
-        ))
-    }
-
-    fn paragraph(
-        &self,
-        settings: markdown::Settings,
-        text: &markdown::Text,
-    ) -> impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a {
-        let size = settings.text_size;
-        self.text_widget(settings, text, size)
-    }
-}
-
-/// Overlay `content` with top-right action chips shown while hovered.
-fn hover_actions<'a>(
-    content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-    actions: impl IntoIterator<Item = Element<'a, CenterPaneEvent>>,
-) -> Element<'a, CenterPaneEvent> {
-    let mut actions = actions.into_iter().peekable();
-    if actions.peek().is_none() {
-        return content.boxed();
-    }
-    let chip = container(row(actions).spacing(2))
-        .padding(1)
-        .style(chip_style);
-    let overlay = container(chip)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::Start)
-        .padding(4);
-    hover(container(content).width(Length::Fill), overlay).boxed()
-}
-
-/// Overlay `content` with a top-right copy chip shown while hovered.
-fn hover_copy<'a>(
-    content: impl Widget<CenterPaneEvent, Theme, iced::Renderer> + 'a,
-    tip: &'a str,
-    on_copy: impl Fn() -> ConversationEvent + 'a,
-) -> Element<'a, CenterPaneEvent> {
-    hover_actions(
-        content,
-        [icons::icon_action_with(icons::COPY, tip, move || {
-            CenterPaneEvent::Conversation(on_copy())
-        })],
-    )
-}
-
-/// Render Markdown as selectable rich text.
-fn markdown_element<'a>(
-    md: &'a MarkdownContent,
-    text_size: f32,
-    ctx: &TurnView<'a>,
-) -> Element<'a, CenterPaneEvent> {
-    let settings = markdown::Settings::with_text_size(text_size * ctx.font_scale);
-    markdown::view_with(
-        md.items(),
-        settings,
-        &CrabotViewer {
-            markdown_theme: ctx.markdown_theme,
-            content: md,
-            lang: ctx.lang,
-            search: ctx.search,
-        },
-    )
-    .boxed()
-}
-
-/// Build a complete Text turn block (header + body + bubble).
-fn text_turn_block<'a>(
-    msg: &'a Turn,
-    i: usize,
-    ctx: &TurnView<'a>,
-) -> Element<'a, CenterPaneEvent> {
-    let TurnBody::Text(tc) = &msg.body else {
-        unreachable!("text_turn_block called on non-Text turn")
-    };
-
-    let role_label = msg.role_label();
-    let bubble_style: fn(&Theme) -> container::Style = match msg.role {
-        ChatRole::User => user_bubble_style,
-        _ => assistant_bubble_style,
-    };
-    // Only the displayed label is localized; `style_label` stays English
-    // because `role_badge_style` keys its palette on it.
-    let badge = role_badge(ctx.lang.tr(role_label), role_label, ctx.font_scale, None);
-    let ts_text = ctx.timestamp(&msg.timestamp);
-    let mut content_col: iced::widget::Column<Element<'a, CenterPaneEvent>> =
-        column![].spacing(8).width(Fill);
-
-    // ── header: badge + (indicator if reasoning) + timestamp ──
-    if tc.reasoning.is_some() {
-        // Reasoning by default is expanded so inverse membership.
-        let expanded = !ctx.expanded_turns.contains(&(i, 0));
-        let indicator = if expanded { "▼" } else { "⏵" };
-        let header = row![
-            badge,
-            text(indicator)
-                .size(10.0 * ctx.font_scale)
-                .color(color_accent()),
-            Space::new().width(Length::Fill),
-            ts_text,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        content_col = content_col.push(
-            mouse_area(header)
-                .on_press(CenterPaneEvent::Conversation(
-                    ConversationEvent::ToggleTurnExpand(i, 0),
-                ))
-                .interaction(mouse::Interaction::Pointer)
-                .boxed(),
-        );
-    } else {
-        let header =
-            row![badge, Space::new().width(Length::Fill), ts_text].align_y(Alignment::Center);
-        content_col = content_col.push(header.boxed());
-    }
-
-    // ── body: reasoning + content ──
-    // Accent-outline the answer only when reasoning is shown beside it.
-    let distinguish_content = tc.reasoning.is_some() && !tc.content.trim().is_empty();
-    if let Some(reasoning) = &tc.reasoning {
-        // Default expanded; badge-row click toggles collapse.
-        if !ctx.expanded_turns.contains(&(i, 0)) {
-            let key = (i, SourceBody::Reasoning);
-            let md = tc.reasoning_markdown();
-            let reasoning_body = ctx.body(key, md, reasoning, 13.0, sel_muted);
-            let reasoning_body = hover_actions(reasoning_body, ctx.source_button(key, md));
-            content_col = content_col.push(
-                container(reasoning_body)
-                    .style(reasoning_box_style)
-                    .width(Length::Fill)
-                    .padding(Padding {
-                        top: 10.0,
-                        right: 10.0,
-                        bottom: 10.0,
-                        left: 10.0,
-                    })
-                    .boxed(),
-            );
-        }
-    }
-    // Rendered Markdown, with search matches highlighted inline.
-    let key = (i, SourceBody::Content);
-    let content_md = tc.content_markdown();
-    let content_body = ctx.body(key, content_md, &tc.content, 14.0, sel_default);
-    let copy = (!tc.content.is_empty()).then(|| {
-        // Strip Markdown unless the raw source view is shown.
-        let markdown = ctx.renders_markdown(key, content_md);
-        icons::icon_action_with(icons::COPY, ctx.lang.tr("Copy content"), move || {
-            ConversationEvent::Copy {
-                text: tc.content.clone(),
-                markdown,
-            }
-        })
-        .map(CenterPaneEvent::Conversation)
-        .boxed()
-    });
-    let content_body = hover_actions(
-        content_body,
-        ctx.source_button(key, content_md).into_iter().chain(copy),
-    );
-    let content_body = if distinguish_content {
-        container(content_body)
-            .style(content_box_style)
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 10.0,
-                right: 10.0,
-                bottom: 10.0,
-                left: 10.0,
-            })
-            .boxed()
-    } else {
-        container(content_body).width(Length::Fill).boxed()
-    };
-    content_col = content_col.push(content_body);
-
-    wrap_bubble(content_col, bubble_style)
-}
-
-/// Build a single turn block (header + body) wrapped in its role-colored bubble.
-fn turn_block<'a>(
-    msg: &'a Turn,
-    i: usize,
-    ctx: &TurnView<'a>,
-    streaming_ids: &HashSet<&str>,
-) -> Element<'a, CenterPaneEvent> {
-    match &msg.body {
-        TurnBody::Tool(_) | TurnBody::Temp(_) => tool_turn_block(msg, i, ctx, streaming_ids),
-        TurnBody::Text(_) => text_turn_block(msg, i, ctx),
-        TurnBody::Attachment(_) => attachment_turn_block(msg, ctx),
-    }
-}
-
-/// Build a compact block listing the files attached to a prompt.
-fn attachment_turn_block<'a>(msg: &'a Turn, ctx: &TurnView<'a>) -> Element<'a, CenterPaneEvent> {
-    let TurnBody::Attachment(items) = &msg.body else {
-        unreachable!("attachment_turn_block called on non-Attachment turn")
-    };
-
-    let badge = role_badge(ctx.lang.tr("Attachment"), "User", ctx.font_scale, None);
-    let header = row![
-        badge,
-        Space::new().width(Length::Fill),
-        ctx.timestamp(&msg.timestamp),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    let mut files = column![].spacing(4).width(Fill);
-    for item in items {
-        let preview = ctx.attachment_previews.get(&item.path);
-        files = files.push(preview_toggle(
-            item.kind.icon(),
-            highlighted_text(
-                item.display_name(),
-                ctx.search,
-                13.0 * ctx.font_scale,
-                Font::DEFAULT,
-            ),
-            preview.is_some(),
-            ctx,
-            ConversationEvent::ToggleAttachmentPreview(item.path.clone(), item.kind),
-        ));
-        if let Some(preview) = preview {
-            files = files.push(attachment_preview_body(preview, ctx));
-        }
-    }
-
-    wrap_bubble(
-        column![header, files].spacing(6).width(Fill),
-        user_bubble_style,
-    )
-}
-
-/// Body of an expanded attachment preview.
-fn attachment_preview_body<'a>(
-    preview: &'a AttachmentPreview,
-    ctx: &TurnView<'a>,
-) -> Element<'a, CenterPaneEvent> {
-    match preview {
-        AttachmentPreview::Loading(_) => text(ctx.lang.tr("Loading…"))
-            .size(12.0 * ctx.font_scale)
-            .color(color_muted())
-            .boxed(),
-        AttachmentPreview::Failed(reason) => text(
-            ctx.lang
-                .tr("Failed to load attachment: {reason}")
-                .replacen("{reason}", reason, 1),
-        )
-        .size(12.0 * ctx.font_scale)
-        .color(color_danger_text())
-        .boxed(),
-        AttachmentPreview::Ready(PreviewContent::Image(handle)) => {
-            container(image(handle.clone()).border_radius(6.0))
-                .width(Length::Fit.max(PREVIEW_MAX_WIDTH))
-                .height(Length::Fit.max(PREVIEW_MAX_HEIGHT))
-                .padding(4)
-                .style(chip_style)
-                .boxed()
-        }
-        AttachmentPreview::Ready(PreviewContent::Text(content)) => container(
-            scrollable(
-                selectable(content.as_ref(), ctx.search)
-                    .size(12.0 * ctx.font_scale)
-                    .font(Font::MONOSPACE)
-                    .style(sel_default),
-            )
-            .direction(Direction::Vertical(
-                Scrollbar::new().width(4).scroller_width(4),
-            )),
-        )
-        .height(Length::Fit.max(TEXT_PREVIEW_MAX_HEIGHT))
-        .width(Fill)
-        .padding(8)
-        .style(chip_style)
-        .boxed(),
-    }
-}
-
-pub(crate) fn center_pane<'a>(
-    conversation: &'a ConversationState,
-    markdown_theme: &'a Theme,
-    font_scale: f32,
-    lang: Lang,
-    model: Option<&'a ModelConfig>,
-    right_pane_collapsed: bool,
-    selection_origin: Option<Point>,
-) -> Element<'a, CenterPaneEvent> {
-    let tab: &SessionTab = conversation.viewing();
-    let dialogs: &[Dialog] = tab.session.dialogs.as_slice();
-    let expanded_turns: &HashSet<(usize, usize)> = &tab.expanded_turns;
-    let expanded_dialogs: &HashSet<usize> = &tab.expanded_dialogs;
-    let status = conversation.status(lang);
-    let phase = tab.session_state.phase();
-    let stopping = tab.session_state.stop_requested();
-    let pending_user_prompt: Option<&UserPrompt> = tab.session_state.pending_prompt.as_ref();
-    let ask_request: Option<&AskRequest> = tab.session_state.ask_request.as_ref();
-    let ask_input: &str = &tab.session_state.ask_input;
-    let ask_custom_input = tab.session_state.ask_custom_input;
-    let search_state: &SearchState = &tab.search;
-    // Ensure turn widget IDs match the dialog layout for scroll-to-match.
-    let total: usize = dialogs.iter().map(|d| d.turns.len()).sum();
-    search_state.ensure_turn_ids(total);
-    let turn_ids = search_state.turn_ids();
-    // Query shown in the bar; highlighting uses `search_state.matcher()`.
-    let search_query: &str = if search_state.visible {
-        &search_state.query
-    } else {
-        ""
-    };
-    let search_results: &[SearchHit] = &search_state.results;
-    // Running / retrying-in-background tab numbers for the status line.
-    let mut running_tabs = Vec::new();
-    let mut retrying_tabs = Vec::new();
-    for bg_tab in conversation
-        .running_positions()
-        .filter(|&rp| rp != conversation.viewing)
-        .map(|rp| &conversation.session_tabs[rp])
-    {
-        if bg_tab.retrying() {
-            retrying_tabs.push(bg_tab.number);
-        } else {
-            running_tabs.push(bg_tab.number);
-        }
-    }
-    let viewing_number = tab.number;
-    // Move the right pane's usage summary into the status bar when collapsed.
-    let usage = right_pane_collapsed.then(|| usage_summary(tab, model));
-    // Set up shared context for turn block builders.
-    let turn_ctx = TurnView {
-        expanded_turns,
-        markdown_source_turns: &tab.markdown_source_turns,
-        attachment_previews: &tab.attachment_previews,
-        markdown_theme,
-        font_scale,
-        lang,
-        search: search_state.matcher(),
-    };
-    // Flatten dialogs into turns with a running flat index per dialog.
-    let mut flat_idx: usize = 0;
-    let hovered_dialog = conversation.hovered_dialog;
-    let can_delete_dialogs = !tab.running();
-    let dialog_blocks: Vec<Element<'_, CenterPaneEvent>> = dialogs
-        .iter()
-        .enumerate()
-        .map(|(di, dialog)| {
-            let dialog_start = flat_idx; // First flat turn index of this dialog.
-            let collapsed = !expanded_dialogs.contains(&di);
-            let indicator = if collapsed { "⊞" } else { "⊟" };
-            let title = dialog_header_title(dialog, di, lang);
-            let turn_count = dialog.turns.len();
-
-            // ── clickable header ──────────────────────────────────
-            let mut row_elements: Vec<Element<'_, CenterPaneEvent>> = vec![
-                text(indicator)
-                    .size(10.0 * font_scale)
-                    .color(color_accent())
-                    .boxed(),
-            ];
-            if let Some(mode) = &dialog.mode {
-                row_elements.push(work_mode_badge(
-                    mode.label(lang),
-                    font_scale,
-                    turn_ctx.search,
-                ));
-            }
-            row_elements.push(highlighted_text(
-                title,
-                turn_ctx.search,
-                13.0 * font_scale,
-                bold_font(),
-            ));
-            let title_row = iced::widget::Row::with_children(row_elements)
-                .width(Length::Fill)
-                .spacing(8)
-                .align_y(Alignment::Center);
-
-            let delete_slot =
-                dialog_delete_action(di, can_delete_dialogs && hovered_dialog == Some(di));
-
-            let header_style =
-                search_hit_style(search_state, SearchHitKind::DialogHeader, dialog_start);
-            // The delete button sits outside the expand area so it only opens the modal.
-            let expand_area = mouse_area(
-                row![title_row, turn_count_badge(turn_count, font_scale, lang)]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .width(Fill),
-            )
-            .on_press(CenterPaneEvent::Conversation(
-                ConversationEvent::ToggleDialogExpand(di),
-            ))
-            .interaction(mouse::Interaction::Pointer);
-            let header = mouse_area(
-                container(
-                    row![expand_area, delete_slot]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .width(Fill),
-                )
-                .width(Fill)
-                .padding([8, 12])
-                .style(header_style),
-            )
-            .on_enter(CenterPaneEvent::Conversation(
-                ConversationEvent::DialogHoverEnter(di),
-            ))
-            .on_exit(CenterPaneEvent::Conversation(
-                ConversationEvent::DialogHoverExit(di),
-            ))
-            .interaction(mouse::Interaction::Pointer);
-
-            // ── turn blocks (only built when expanded) ────────────
-            let turn_blocks: Vec<Element<'_, CenterPaneEvent>> = if collapsed {
-                flat_idx += dialog.turns.len();
-                Vec::new()
-            } else {
-                // Pending calls already rendered by a live streaming placeholder.
-                let streaming_ids = streaming_tool_ids(dialog);
-                dialog
-                    .turns
-                    .iter()
-                    .map(|msg| {
-                        let i = flat_idx;
-                        flat_idx += 1;
-                        let block = turn_block(msg, i, &turn_ctx, &streaming_ids);
-                        let style = search_hit_style(search_state, SearchHitKind::Turn, i);
-                        container(block)
-                            .width(Fill)
-                            .padding(2)
-                            .style(style)
-                            .id(turn_ids[i].clone())
-                            .boxed()
-                    })
-                    .collect()
-            };
-
-            // ── assemble dialog container ──────────────────────────
-            let mut content = column![header];
-            if !turn_blocks.is_empty() {
-                content = content.push(
-                    container(column(turn_blocks).spacing(8))
-                        .padding(8.0)
-                        .width(Fill)
-                        .boxed(),
-                );
-            }
-            container(content.spacing(0).width(Fill))
-                .style(dialog_container_style)
-                .clip(true)
-                .boxed()
-        })
-        .collect();
-
-    container(column![
-        super::session_tabs::session_tabs(conversation, lang, right_pane_collapsed),
-        selection_scope(
-            session_header(tab.header_title(), conversation, lang),
-            selection_origin,
-        ),
-        selection_scope(
-            pending_header(pending_user_prompt, viewing_number, lang),
-            selection_origin,
-        ),
-        if search_state.visible {
-            super::search_bar::view(search_query, search_results, search_state.current, lang)
-                .map(|event| CenterPaneEvent::Conversation(ConversationEvent::SearchEvent(event)))
-                .boxed()
-        } else {
-            Space::new().width(0).height(0).boxed()
-        },
-        selection_scope(
-            scrollable(
-                column![
-                    session_info(&tab.session, font_scale, conversation, lang),
-                    column(dialog_blocks).spacing(8),
-                ]
-                .spacing(8)
-                .padding(0),
-            )
-            .height(Fill)
-            .direction(Direction::Vertical(
-                Scrollbar::new().width(6).scroller_width(6)
-            ))
-            .id(MESSAGE_SCROLL.clone())
-            .on_scroll(|scroll| CenterPaneEvent::SessionViewScrolled(scroll.viewport)),
-            selection_origin,
-        ),
-        ask_request
-            .map(|request| {
-                selection_scope(
-                    super::tool_message::ask_view(
-                        request,
-                        ask_input,
-                        ask_custom_input,
-                        tab.session_state.ask_seconds_left,
-                        font_scale,
-                        lang,
-                    )
-                    .map(CenterPaneEvent::Conversation),
-                    selection_origin,
-                )
-            })
-            .unwrap_or_else(|| Space::new().boxed()),
-        status_line(
-            status,
-            phase,
-            stopping,
-            &running_tabs,
-            &retrying_tabs,
-            viewing_number,
-            font_scale,
-            lang,
-            usage,
-        ),
-    ])
-    .width(Fill)
-    .height(Fill)
-    .style(pane_center)
-    .boxed()
-}
-
-// ── session header ──────────────────────────────────────────────────
-
-/// Header bar with a collapsed actions popup (copy/resend/clone/compact/export).
-fn session_header<'a>(
-    prompt: &'a str,
-    conversation: &'a ConversationState,
-    lang: Lang,
-) -> Element<'a, CenterPaneEvent> {
-    // Localize the untitled placeholder; real session titles pass through.
+/// Session header block: title, actions dropdown, session info, pending prompt, and search bar.
+pub(crate) fn session_header_block(
+    app: &App,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> AnyElement {
+    let conversation = &app.conversation;
+    let tab = conversation.viewing();
+    let lang = app.settings.language;
+    let prompt = tab.header_title();
     let title = if prompt == SessionTab::NEW_SESSION_TITLE {
-        lang.tr(SessionTab::NEW_SESSION_TITLE)
+        lang.tr(SessionTab::NEW_SESSION_TITLE).to_string()
     } else {
-        prompt
+        prompt.to_owned()
     };
-    header_bar(
-        selectable(title, None)
-            .size(14.0)
-            .style(sel_default)
-            .boxed(),
-        header_actions_menu(conversation, lang),
-        session_header_style,
-    )
-}
 
-/// The "…" trigger and its copy/resend/clone/compact/export popup menu.
-fn header_actions_menu(
-    conversation: &ConversationState,
-    lang: Lang,
-) -> Element<'static, CenterPaneEvent> {
-    let menu_open = conversation.header_menu_open;
     let idle = !conversation.viewing_is_streaming();
-    let has_reply = conversation.viewing().session.has_reply();
-    // `None` renders the item disabled (no on_press handler).
-    let items = [
+    let has_reply = tab.session.has_reply();
+    let menu_items = [
         (
-            icons::COPY,
-            lang.tr("Copy title"),
-            Some(ConversationEvent::CopySessionTitle),
+            lang.tr("Copy title").to_string(),
+            true,
+            ConversationEvent::CopySessionTitle,
         ),
         (
-            icons::RESEND,
-            lang.tr("Resend session"),
-            idle.then_some(ConversationEvent::ResendSessionHistory),
+            lang.tr("Resend session").to_string(),
+            idle,
+            ConversationEvent::ResendSessionHistory,
         ),
         (
-            icons::FORK,
-            lang.tr("Clone session"),
-            has_reply.then_some(ConversationEvent::CloneSession),
+            lang.tr("Clone session").to_string(),
+            has_reply,
+            ConversationEvent::CloneSession,
         ),
         (
-            icons::COMPACT,
-            lang.tr("Compact session"),
-            (idle && has_reply).then_some(ConversationEvent::CompactSession),
+            lang.tr("Compact session").to_string(),
+            idle && has_reply,
+            ConversationEvent::CompactSession,
         ),
         (
-            icons::DOWNLOAD,
-            lang.tr("Export as HTML"),
-            Some(ConversationEvent::ExportSessionHtml),
+            lang.tr("Export as HTML").to_string(),
+            true,
+            ConversationEvent::ExportSessionHtml,
         ),
     ];
 
-    let overlay = container(
-        column(items.into_iter().map(|(icon, label, event)| {
-            let enabled = event.is_some();
-            let mut item = button(
-                row![
-                    icons::svg_icon_with_hover(icon, enabled),
-                    text(label).size(13)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 12])
-            .width(Fill)
-            .style(menu_item_style);
-            if let Some(event) = event {
-                item = item.on_press(CenterPaneEvent::Conversation(event));
+    let menu_root = root.clone();
+    let actions = Button::new("session-header-actions")
+        .icon(IconName::Ellipsis)
+        .ghost()
+        .small()
+        .accessibility_label(lang.tr("Session actions"))
+        .tooltip(lang.tr("Session actions"))
+        .dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            for (label, enabled, event) in &menu_items {
+                let item = PopupMenuItem::new(label.clone())
+                    .disabled(!enabled)
+                    .on_click(on_message(&menu_root, Message::Conversation(event.clone())));
+                menu = menu.item(item);
             }
-            item.boxed()
-        }))
-        .width(180)
-        .padding([4, 0]),
-    )
-    .style(menu_container_style);
+            menu
+        });
 
-    let trigger = button(icons::svg_icon(icons::MORE_HORIZONTAL))
-        .on_press(CenterPaneEvent::Conversation(
-            ConversationEvent::ToggleHeaderActionsMenu,
-        ))
-        .padding([6, 8])
-        .style(icon_button_style);
+    let copy_title = icons::msg_icon_button(
+        "copy-session-title",
+        IconName::Copy,
+        lang.tr("Copy title"),
+        root,
+        Message::Conversation(ConversationEvent::CopySessionTitle),
+    );
 
-    PopupMenu::new(trigger, overlay, menu_open)
-        .right_aligned()
-        .gap(2.0)
-        .on_dismiss(CenterPaneEvent::Conversation(
-            ConversationEvent::ToggleHeaderActionsMenu,
-        ))
-        .boxed()
-}
+    let header = h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_h(px(HEADER_MAX_HEIGHT))
+                .overflow_hidden()
+                .child(Label::new(title)),
+        )
+        .child(copy_title)
+        .child(actions);
 
-/// Displays model ID, the spawning parent session, and creation time.
-fn session_info<'a>(
-    session: &'a Session,
-    font_scale: f32,
-    conversation: &'a ConversationState,
-    lang: Lang,
-) -> Element<'a, CenterPaneEvent> {
-    let model_id = session.model.as_ref().map(|m| m.model_id.as_str());
-    let parent = session.parent.as_str();
-    if model_id.is_none() && parent.is_empty() {
-        return Space::new().width(0).height(0).boxed();
+    let mut col = gpui_kit::base::v_flex().w_full().gap_1();
+    col = col.child(header);
+
+    let model_id = tab.session.model.as_ref().map(|m| m.model_id.as_str());
+    let parent = tab.session.parent.as_str();
+    if model_id.is_some() || !parent.is_empty() {
+        let mut info = h_flex().w_full().gap_4().px_3().items_center();
+        if let Some(model_id) = model_id {
+            info = info.child(
+                Label::new(
+                    lang.tr("Model: {model_id}")
+                        .replacen("{model_id}", model_id, 1),
+                )
+                .text_size(px(12.0)),
+            );
+        }
+        info = info.child(div().flex_1());
+        if !parent.is_empty() {
+            let source = parent_label(conversation, parent, lang);
+            info = info.child(Label::new(
+                lang.tr("Spawned from {}").replacen("{}", &source, 1),
+            ));
+        }
+        info = info.child(Label::new(lang.tr("Created: {}").replacen(
+            "{}",
+            &tab.session.created_at_text(),
+            1,
+        )));
+        col = col.child(info);
     }
-    let mut info: iced::widget::Row<Element<'a, CenterPaneEvent>> =
-        row![].spacing(8).align_y(Alignment::Center);
-    if let Some(model_id) = model_id {
-        let model = lang
-            .tr("Model: {model_id}")
-            .replacen("{model_id}", model_id, 1);
-        info = info.push(
-            selectable(model, None)
-                .size(12.0 * font_scale)
-                .style(sel_muted)
-                .boxed(),
+
+    if let Some(pending) = tab.session_state.pending_prompt.as_ref() {
+        let text = pending_prompt_text(pending);
+        let cancel = icons::msg_icon_button(
+            "discard-pending-prompt",
+            IconName::Close,
+            lang.tr("Discard pending prompt"),
+            root,
+            Message::Conversation(ConversationEvent::CancelPendingPrompt(tab.number)),
+        );
+        col = col.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .child(div().flex_1().min_w_0().child(Label::new(text)))
+                .child(cancel),
         );
     }
-    if !parent.is_empty() {
-        let source = parent_label(conversation, parent, lang);
-        let spawned = lang.tr("Spawned from {}").replacen("{}", &source, 1);
-        info = info.push(Space::new().width(Length::Fill).boxed()).push(
-            selectable(spawned, None)
-                .size(12.0 * font_scale)
-                .style(sel_muted)
-                .boxed(),
-        );
+
+    if let Some(request) = tab.session_state.ask_request.as_ref() {
+        col = col.child(tool_message::ask_view(
+            request,
+            &tab.session_state.ask_input,
+            tab.session_state.ask_custom_input,
+            tab.session_state.ask_seconds_left,
+            app.settings.font_scale,
+            lang,
+            root,
+            bindings,
+            cx,
+        ));
     }
-    let created = lang
-        .tr("Created: {}")
-        .replacen("{}", &session.created_at_text(), 1);
-    let time_text = selectable(created, None)
-        .size(12.0 * font_scale)
-        .style(sel_muted)
-        .boxed();
-    container(
-        info.push(Space::new().width(Length::Fill).boxed())
-            .push(time_text)
-            .width(Fill),
-    )
-    .padding(Padding {
-        top: 4.0,
-        right: 14.0,
-        bottom: 4.0,
-        left: 12.0,
-    })
-    .boxed()
+
+    if tab.search.visible {
+        col = col.child(search_bar::search_bar_view(
+            &tab.search.query,
+            &tab.search.results,
+            tab.search.current,
+            lang,
+            root,
+            bindings,
+        ));
+    }
+
+    col.into_any_element()
 }
 
-/// Parent reference: the open tab's title ("2-workspace"), else the raw session id.
-fn parent_label(conversation: &ConversationState, parent: &str, lang: Lang) -> String {
+fn parent_label(conversation: &crate::app::ConversationState, parent: &str, lang: Lang) -> String {
     conversation
         .session_tabs
         .iter()
         .find(|t| t.session.id == parent)
-        .map(|t| localize_tab_label(&t.tab_title(), lang))
+        .map(|t| crate::views::modal::localize_tab_label(&t.tab_title(), lang))
         .unwrap_or_else(|| lang.tr("session {}").replacen("{}", parent, 1))
 }
 
-/// Scrollable header label with a trailing action, e.g. the session menu or the
-/// pending prompt's discard button.
-fn header_bar<'a>(
-    label: Element<'a, CenterPaneEvent>,
-    action: Element<'a, CenterPaneEvent>,
-    style: fn(&Theme) -> container::Style,
-) -> Element<'a, CenterPaneEvent> {
-    let label = scrollable(label)
-        .direction(thin_vertical())
-        .width(Fill)
-        .height(Length::Shrink);
-    let bar = row![
-        container(label)
-            .width(Fill)
-            .height(Length::Fit.max(HEADER_MAX_HEIGHT)),
-        action,
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    container(bar)
-        .width(Fill)
-        .padding([6, 14])
-        .style(style)
-        .boxed()
-}
-
-/// Pending prompt bar: muted, selectable text plus a button that hands the
-/// prompt back to the editor.
-fn pending_header<'a>(
-    prompt: Option<&'a UserPrompt>,
-    tab_number: usize,
-    lang: Lang,
-) -> Element<'a, CenterPaneEvent> {
-    let Some(prompt) = prompt else {
-        return Space::new().width(0).height(0).boxed();
-    };
-    header_bar(
-        selectable(pending_prompt_text(prompt), None)
-            .size(13.0)
-            .style(sel_muted)
-            .boxed(),
-        icons::icon_action(
-            icons::CLOSE,
-            lang.tr("Discard pending prompt"),
-            CenterPaneEvent::Conversation(ConversationEvent::CancelPendingPrompt(tab_number)),
-        ),
-        bordered_bar_style,
-    )
-}
-
-/// Pending bar text: the prompt body plus its attached file names.
 fn pending_prompt_text(prompt: &UserPrompt) -> String {
     let body = prompt.draft_text();
     let files = prompt.attachment_names();
@@ -1919,10 +260,6 @@ fn pending_prompt_text(prompt: &UserPrompt) -> String {
     }
 }
 
-// ── status line ───────────────────────────────────────────────────
-
-/// One-line usage summary for the status bar's right edge, e.g.
-/// `12.3% · $0.05`.
 fn usage_summary(tab: &SessionTab, model: Option<&ModelConfig>) -> String {
     let mut parts = Vec::new();
     let latest_usage = tab.session.latest_usage();
@@ -1936,91 +273,6 @@ fn usage_summary(tab: &SessionTab, model: Option<&ModelConfig>) -> String {
     parts.join(" · ")
 }
 
-/// Status bar row: phase text, stop/retry actions, and background sessions.
-#[allow(clippy::too_many_arguments)] // callers forward narrow state slices as-is
-fn status_line(
-    status_text: Cow<'static, str>,
-    phase: DialogPhase,
-    stopping: bool,
-    running_tabs: &[usize],
-    retrying_tabs: &[usize],
-    viewing_number: usize,
-    font_scale: f32,
-    lang: Lang,
-    usage: Option<String>,
-) -> Element<'static, CenterPaneEvent> {
-    let mut row: iced::widget::Row<Element<'static, CenterPaneEvent>> =
-        row![].align_y(Alignment::Center).spacing(8);
-
-    // Viewing tab status (already localized); stop button while streaming.
-    row = row.push(
-        text(status_text)
-            .size(12.0 * font_scale)
-            .color(color_muted())
-            .boxed(),
-    );
-    // Streaming actions: stop while busy, retry during a countdown unless stopping.
-    for (show, label, event) in [
-        (phase != DialogPhase::Idle, "⏹ Stop", SessionEvent::Stop),
-        (
-            phase == DialogPhase::Retrying && !stopping,
-            "🔄 Retry",
-            SessionEvent::RetryNow,
-        ),
-    ] {
-        if show {
-            row = row.push(
-                button(text(lang.tr(label)).size(11.0 * font_scale))
-                    .on_press(CenterPaneEvent::Conversation(
-                        ConversationEvent::SessionEvent(viewing_number, event),
-                    ))
-                    .padding([4, 10])
-                    .style(icon_button_style)
-                    .boxed(),
-            );
-        }
-    }
-
-    // Background running / retrying sessions indicator.
-    for (tabs, single, many) in [
-        (running_tabs, "Session {} running…", "Sessions {} running…"),
-        (
-            retrying_tabs,
-            "Session {} retrying…",
-            "Sessions {} retrying…",
-        ),
-    ] {
-        if let Some(label) = background_tabs_label(tabs, single, many, lang) {
-            row = row.push(
-                text(label)
-                    .size(12.0 * font_scale)
-                    .color(color_muted())
-                    .boxed(),
-            );
-        }
-    }
-
-    let bar = container(row)
-        .width(Fill)
-        .align_x(alignment::Horizontal::Center)
-        .padding([6, 12])
-        .style(bordered_bar_style);
-
-    // Overlay the usage text so the centered status text keeps its position.
-    let Some(usage) = usage else {
-        return bar.boxed();
-    };
-    stack![
-        bar,
-        container(text(usage).size(12.0 * font_scale).color(color_muted()))
-            .align_right(Fill)
-            .center_y(Fill)
-            .padding([0, 12])
-    ]
-    .boxed()
-}
-
-/// Label for background tab numbers, e.g. `Session 2 running…`; `None` if empty.
 fn background_tabs_label(tabs: &[usize], single: &str, many: &str, lang: Lang) -> Option<String> {
     if tabs.is_empty() {
         return None;
@@ -2032,4 +284,726 @@ fn background_tabs_label(tabs: &[usize], single: &str, many: &str, lang: Lang) -
         .join(", ");
     let template = if tabs.len() == 1 { single } else { many };
     Some(lang.tr(template).replacen("{}", &nums, 1))
+}
+
+/// Bottom center-pane bar: pending ask controls, phase label, stop/retry, background tabs, and usage.
+pub(crate) fn center_status_bar(
+    app: &App,
+    root: &WeakEntity<AppView>,
+    _cx: &mut GpuiApp,
+) -> AnyElement {
+    let conversation = &app.conversation;
+    let tab = conversation.viewing();
+    let lang = app.settings.language;
+    let status_text = conversation.status(lang);
+    let phase = tab.session_state.phase();
+    let stopping = tab.session_state.stop_requested();
+
+    let mut running_tabs = Vec::new();
+    let mut retrying_tabs = Vec::new();
+    for bg_tab in conversation
+        .running_positions()
+        .filter(|&rp| rp != conversation.viewing)
+        .map(|rp| &conversation.session_tabs[rp])
+    {
+        if bg_tab.retrying() {
+            retrying_tabs.push(bg_tab.number);
+        } else {
+            running_tabs.push(bg_tab.number);
+        }
+    }
+
+    let col = gpui_kit::base::v_flex().w_full();
+    let mut row = h_flex().w_full().gap_2().p_2().items_center();
+    row = row.child(Label::new(status_text.into_owned()));
+
+    if phase != DialogPhase::Idle {
+        row = row.child(
+            Button::new("status-stop")
+                .label(lang.tr("⏹ Stop"))
+                .small()
+                .on_click(on_message(
+                    root,
+                    Message::Conversation(ConversationEvent::SessionEvent(
+                        tab.number,
+                        SessionEvent::Stop,
+                    )),
+                )),
+        );
+    }
+    if phase == DialogPhase::Retrying && !stopping {
+        row = row.child(
+            Button::new("status-retry")
+                .label(lang.tr("🔄 Retry"))
+                .small()
+                .on_click(on_message(
+                    root,
+                    Message::Conversation(ConversationEvent::SessionEvent(
+                        tab.number,
+                        SessionEvent::RetryNow,
+                    )),
+                )),
+        );
+    }
+
+    for (ix, (tabs, single, many)) in [
+        (&running_tabs, "Session {} running…", "Sessions {} running…"),
+        (
+            &retrying_tabs,
+            "Session {} retrying…",
+            "Sessions {} retrying…",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(label) = background_tabs_label(tabs, single, many, lang) {
+            row = row.child(Label::new(label).id(("bg-tabs-label", ix)));
+        }
+    }
+
+    if app.settings.right_pane_width <= 0.0 {
+        let model = session_state::tab_model_config(app, tab);
+        row = row
+            .child(div().flex_1())
+            .child(Label::new(usage_summary(tab, model.as_ref())));
+    } else {
+        row = row.child(div().flex_1());
+    }
+
+    col.child(row).into_any_element()
+}
+
+/// One dialog header row (always emitted, even when collapsed or empty).
+pub(crate) fn dialog_header_row(
+    dialog_index: usize,
+    dialog: &Dialog,
+    tab: &SessionTab,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let expanded = tab.expanded_dialogs.contains(&dialog_index);
+    let chevron_icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let toggle_msg = Message::Conversation(ConversationEvent::ToggleDialogExpand(dialog_index));
+    let chevron = icons::msg_icon_button(
+        ("dialog-chevron", dialog_index),
+        chevron_icon,
+        lang.tr(if expanded { "Collapse" } else { "Expand" }),
+        root,
+        toggle_msg.clone(),
+    );
+    let search = tab.search.matcher();
+    let title = dialog_header_title(dialog, dialog_index, lang);
+    let title_button = Button::new(("dialog-title", dialog_index))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(highlighted_text(title.clone(), search, cx)),
+        )
+        .accessibility_label(title)
+        .ghost()
+        .small()
+        .on_click(on_message(root, toggle_msg));
+
+    let mut row = h_flex()
+        .w_full()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .items_center()
+        .child(chevron);
+    if let Some(mode) = &dialog.mode {
+        row = row.child(Tag::info().xsmall().child(highlighted_text(
+            mode.label(lang).to_string(),
+            search,
+            cx,
+        )));
+    }
+    row = row
+        .child(title_button)
+        .child(
+            Tag::secondary().xsmall().child(
+                lang.tr(if dialog.turns.len() == 1 {
+                    "{} turn"
+                } else {
+                    "{} turns"
+                })
+                .replacen("{}", &dialog.turns.len().to_string(), 1),
+            ),
+        )
+        .child(div().flex_1())
+        .child(
+            icons::msg_icon_button(
+                ("dialog-delete", dialog_index),
+                icons::icon_data(icons::TRASH),
+                lang.tr("Delete dialog"),
+                root,
+                Message::Conversation(ConversationEvent::RequestDeleteDialog(dialog_index)),
+            )
+            .disabled(tab.running()),
+        );
+    row.into_any_element()
+}
+
+/// One visible flat turn row inside the virtualized `ListState`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn turn_row(
+    flat_turn: usize,
+    row_ix: usize,
+    row_key: u64,
+    turn: &Turn,
+    tab: &SessionTab,
+    lang: Lang,
+    font_scale: f32,
+    list_state: &ListState,
+    slots: &SharedMarkdownSlots,
+    root: &WeakEntity<AppView>,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    match &turn.body {
+        TurnBody::Text(tc) => text_turn_element(
+            flat_turn, row_ix, row_key, tc, turn, tab, lang, font_scale, list_state, slots, root,
+            cx,
+        ),
+        TurnBody::Tool(_) | TurnBody::Temp(_) => {
+            tool_message::tool_turn_block(turn, flat_turn, row_key, tab, lang, font_scale, root, cx)
+        }
+        TurnBody::Attachment(items) => {
+            let search = tab.search.matcher();
+            let mut col = gpui_kit::base::v_flex().w_full().gap_2().p_2();
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(Tag::secondary().xsmall().child(lang.tr("Attachment")))
+                    .child(tool_message::timestamp_text(
+                        &turn.timestamp,
+                        font_scale,
+                        search,
+                        cx,
+                    )),
+            );
+            for (i, item) in items.iter().enumerate() {
+                let expanded = tab.attachment_previews.contains_key(&item.path);
+                let label_text = format!("{}  {}", item.kind.icon(), item.display_name());
+                let mut toggle = Button::new(format!("attach-toggle-{row_key}-{i}"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(highlighted_text(label_text.clone(), search, cx)),
+                    )
+                    .accessibility_label(label_text)
+                    .tooltip(item.path.clone())
+                    .ghost()
+                    .small()
+                    .on_click(on_message(
+                        root,
+                        Message::Conversation(ConversationEvent::ToggleAttachmentPreview(
+                            item.path.clone(),
+                            item.kind,
+                        )),
+                    ));
+                if expanded {
+                    toggle = toggle.selected(true);
+                }
+                col = col.child(toggle);
+                if let Some(preview) = tab.attachment_previews.get(&item.path) {
+                    col = col.child(tool_message::preview_body(
+                        preview,
+                        row_key,
+                        i,
+                        font_scale,
+                        tab.search.matcher(),
+                        lang,
+                        cx,
+                    ));
+                }
+            }
+            Bubble::new()
+                .with_variant(BubbleVariant::Secondary)
+                .child(col)
+                .into_any_element()
+        }
+    }
+}
+
+pub(crate) type SharedMarkdownSlots = Rc<RefCell<MarkdownSlotCache>>;
+
+/// Per-tab cache of Markdown view states; lives outside render so scrolling off-screen
+/// does not drop parsed documents or re-parse rows every time they re-enter the list.
+#[derive(Default)]
+pub(crate) struct MarkdownSlotCache {
+    slots: HashMap<(u64, u8), MarkdownSlot>,
+}
+
+struct MarkdownSlot {
+    text: Entity<TextViewState>,
+    applied_source: String,
+    hl_key: Option<u64>,
+    hl_bg: Option<gpui_kit::Hsla>,
+    row_ix: Rc<Cell<usize>>,
+    _observer: Subscription,
+}
+
+impl MarkdownSlotCache {
+    /// Drop cached bodies for removed rows and refresh surviving row indices.
+    pub(crate) fn sync_rows(&mut self, rows: impl IntoIterator<Item = (u64, usize)>) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let row_indices: HashMap<u64, usize> = rows.into_iter().collect();
+        self.slots.retain(|key, slot| {
+            let Some(&row_ix) = row_indices.get(&key.0) else {
+                return false;
+            };
+            slot.row_ix.set(row_ix);
+            true
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_for(
+        &mut self,
+        row_key: u64,
+        slot_id: u8,
+        source: &str,
+        query: &str,
+        search: SearchRef<'_>,
+        highlight_bg: gpui_kit::Hsla,
+        row_ix: usize,
+        list_state: &ListState,
+        cx: &mut Context<AppView>,
+    ) -> Entity<TextViewState> {
+        let slot = self.slots.entry((row_key, slot_id)).or_insert_with(|| {
+            let text = cx.new(|cx| TextViewState::markdown(source, cx));
+            let row_ix_cell = Rc::new(Cell::new(row_ix));
+            let observer = cx.observe(&text, {
+                let row_ix_cell = Rc::clone(&row_ix_cell);
+                let list_state = list_state.clone();
+                move |_, _text, cx: &mut Context<AppView>| {
+                    let ix = row_ix_cell.get();
+                    if ix < list_state.item_count() {
+                        list_state.remeasure_items(ix..ix + 1);
+                    }
+                    cx.notify();
+                }
+            });
+            MarkdownSlot {
+                text,
+                applied_source: source.to_owned(),
+                hl_key: None,
+                hl_bg: None,
+                row_ix: row_ix_cell,
+                _observer: observer,
+            }
+        });
+
+        slot.row_ix.set(row_ix);
+        let source_changed = slot.applied_source != source;
+        if source_changed {
+            slot.text.update(cx, |s, cx| s.set_text(source, cx));
+            slot.applied_source = source.to_owned();
+            slot.hl_key = None;
+        }
+        let rendered = slot.text.read(cx).rendered_text();
+        let rendered_str = rendered.as_str();
+        let new_hl_key = search.map(|_| {
+            let mut hasher = DefaultHasher::new();
+            query.hash(&mut hasher);
+            rendered_str.hash(&mut hasher);
+            hasher.finish()
+        });
+        if source_changed || slot.hl_key != new_hl_key || slot.hl_bg != Some(highlight_bg) {
+            let highlights: Vec<RangeHighlight> = search
+                .map(|m| {
+                    m.ranges(rendered_str)
+                        .into_iter()
+                        .map(|range| RangeHighlight::new(range, highlight_bg))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = slot
+                .text
+                .update(cx, |s, cx| s.set_range_highlights(highlights, cx));
+            slot.hl_key = new_hl_key;
+            slot.hl_bg = Some(highlight_bg);
+        }
+        slot.text.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn markdown_body_element(
+    slots: &SharedMarkdownSlots,
+    row_key: u64,
+    slot_id: u8,
+    source: &str,
+    query: &str,
+    font_scale: f32,
+    base_size: f32,
+    search: SearchRef<'_>,
+    row_ix: usize,
+    list_state: &ListState,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let highlight_bg = cx.theme().warning.opacity(0.35);
+    let text_entity = slots.borrow_mut().text_for(
+        row_key,
+        slot_id,
+        source,
+        query,
+        search,
+        highlight_bg,
+        row_ix,
+        list_state,
+        cx,
+    );
+    let formula_cache = FORMULA_CACHE.clone();
+    let (inline_math, block_math) = crate::views::math::math_plugins(&text_entity, &formula_cache);
+    let code_copy_root = root.clone();
+    let code_copy_label: SharedString = lang.tr("Copy code").into();
+    let code_lang_color: gpui_kit::Hsla = super::theme::active_colors(cx).code_text.into();
+    // Reserve a header strip inside code blocks for their own actions.
+    let mut text_style = super::theme::markdown_style(cx, font_scale);
+    text_style.code_block = text_style.code_block.pt(px(32.0));
+
+    let body = TextView::new(&text_entity)
+        .style(text_style)
+        .markdown_extensions(
+            gpui_kit::component::text::MarkdownExtensions::default().raw_html(false),
+        )
+        .plugin(inline_math)
+        .plugin(block_math)
+        .plugin(crate::views::math::SafeImagePlugin)
+        .image_source(crate::views::math::safe_image_source())
+        .code_block_actions(move |code_block, _, _| {
+            let copy = Button::new("copy-code-block")
+                .icon(Icon::from(IconName::Copy).text_color(code_lang_color))
+                .ghost()
+                .xsmall()
+                .accessibility_label(code_copy_label.clone())
+                .tooltip(code_copy_label.clone())
+                .on_click(on_message(
+                    &code_copy_root,
+                    Message::Conversation(ConversationEvent::Copy {
+                        text: code_block.code().to_string(),
+                        markdown: false,
+                    }),
+                ));
+            let mut row = div().flex().items_center().gap_2();
+            if let Some(language) = code_block.lang().filter(|l| !l.is_empty()) {
+                row = row.child(
+                    Label::new(language)
+                        .text_size(px(12.0 * font_scale))
+                        .text_color(code_lang_color),
+                );
+            }
+            row.child(copy)
+        })
+        .on_link_click(
+            |url: &SharedString, event: &ClickEvent, _window, cx: &mut GpuiApp| {
+                if (event.is_keyboard() || event.modifiers().secondary(cx))
+                    && let Err(e) = open::that_detached(url.as_str())
+                {
+                    tracing::warn!(%e, "failed to open link");
+                }
+            },
+        )
+        .text_size(px(base_size * font_scale));
+
+    // A leading code block needs an outer strip for the turn actions so they
+    // never cover the code block's own copy/language action bar.
+    let mut body = div().w_full().child(body);
+    if markdown_starts_with_code_block(source) {
+        body = body.pt(px(32.0));
+    }
+    body.into_any_element()
+}
+
+fn markdown_starts_with_code_block(source: &str) -> bool {
+    let Some(line) = source.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    if line.starts_with("    ") || line.starts_with('\t') {
+        return true;
+    }
+    let trimmed = line.trim_start_matches(' ');
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_turn_element(
+    flat_turn: usize,
+    row_ix: usize,
+    row_key: u64,
+    tc: &crabot::chat::TextContent,
+    turn: &Turn,
+    tab: &SessionTab,
+    lang: Lang,
+    font_scale: f32,
+    list_state: &ListState,
+    slots: &SharedMarkdownSlots,
+    root: &WeakEntity<AppView>,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let is_user = turn.role == ChatRole::User;
+    let search = tab.search.matcher();
+    let query = if tab.search.visible {
+        &tab.search.query
+    } else {
+        ""
+    };
+    let mut col = gpui_kit::base::v_flex().w_full().gap_2().p_2();
+
+    let role_tag = Tag::secondary()
+        .xsmall()
+        .child(lang.tr(turn.role_label()).to_string());
+    // Reasoning is expanded by default; membership in `expanded_turns` means collapsed.
+    let reasoning_expanded = !tab.expanded_turns.contains(&(flat_turn, 0));
+    let mut header = h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(role_tag)
+        .id(("reasoning-header", row_key));
+    if tc.reasoning.is_some() {
+        let icon = if reasoning_expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        header = header.child(
+            Icon::from(icon)
+                .text_color(cx.theme().muted_foreground)
+                .size(px(14.0)),
+        );
+    }
+    header = header
+        .child(div().flex_1())
+        .child(tool_message::timestamp_text(
+            &turn.timestamp,
+            font_scale,
+            search,
+            cx,
+        ));
+    if tc.reasoning.is_some() {
+        header = header
+            .cursor_pointer()
+            .aria_label(lang.tr(if reasoning_expanded {
+                "Collapse"
+            } else {
+                "Expand"
+            }))
+            .on_click(on_message(
+                root,
+                Message::Conversation(ConversationEvent::ToggleTurnExpand(flat_turn, 0)),
+            ));
+    }
+    col = col.child(header);
+
+    if let Some(reasoning) = tc.reasoning.as_ref()
+        && !tab.expanded_turns.contains(&(flat_turn, 0))
+    {
+        let key = (flat_turn, SourceBody::Reasoning);
+        let source_shown = tab.markdown_source_turns.contains(&key);
+        let md = tc.reasoning_markdown();
+        let reasoning_body = render_text_or_md(
+            row_key,
+            1,
+            md,
+            reasoning,
+            source_shown,
+            13.0,
+            font_scale,
+            query,
+            search,
+            row_ix,
+            list_state,
+            slots,
+            lang,
+            root,
+            cx,
+        );
+        let mut reasoning_actions = Vec::new();
+        if md.is_some() {
+            reasoning_actions.push(
+                source_toggle_button(
+                    format!("src-r-{row_key}"),
+                    SourceBody::Reasoning,
+                    flat_turn,
+                    source_shown,
+                    lang,
+                    root,
+                )
+                .into_any_element(),
+            );
+        }
+        col = col.child(hover_actions(reasoning_body, reasoning_actions, cx));
+    }
+
+    let content_key = (flat_turn, SourceBody::Content);
+    let content_md = tc.content_markdown();
+    let content_source_shown = tab.markdown_source_turns.contains(&content_key);
+    let renders_md = content_md.is_some() && !content_source_shown;
+
+    let content_body = render_text_or_md(
+        row_key,
+        0,
+        content_md,
+        &tc.content,
+        content_source_shown,
+        14.0,
+        font_scale,
+        query,
+        search,
+        row_ix,
+        list_state,
+        slots,
+        lang,
+        root,
+        cx,
+    );
+    let mut content_actions = Vec::new();
+    if content_md.is_some() {
+        content_actions.push(
+            source_toggle_button(
+                format!("src-c-{row_key}"),
+                SourceBody::Content,
+                flat_turn,
+                content_source_shown,
+                lang,
+                root,
+            )
+            .into_any_element(),
+        );
+    }
+    if !tc.content.is_empty() {
+        content_actions.push(
+            icons::msg_icon_button(
+                format!("copy-content-{row_key}"),
+                icons::icon_data(icons::COPY),
+                lang.tr("Copy content"),
+                root,
+                Message::Conversation(ConversationEvent::Copy {
+                    text: tc.content.clone(),
+                    markdown: renders_md,
+                }),
+            )
+            .into_any_element(),
+        );
+    }
+    col = col.child(hover_actions(content_body, content_actions, cx));
+
+    let bubble = Bubble::new().with_variant(if is_user {
+        BubbleVariant::Secondary
+    } else {
+        BubbleVariant::Ghost
+    });
+    bubble.child(col).into_any_element()
+}
+
+const TURN_ACTIONS_GROUP: &str = "turn-actions";
+
+/// Overlay top-right action buttons on `content`, revealed while hovered.
+fn hover_actions(content: AnyElement, actions: Vec<AnyElement>, cx: &GpuiApp) -> AnyElement {
+    if actions.is_empty() {
+        return content;
+    }
+    let row = h_flex().items_center().gap_1().children(actions);
+    div()
+        .relative()
+        .w_full()
+        .group(TURN_ACTIONS_GROUP)
+        .child(content)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .p_1()
+                .invisible()
+                .group_hover(TURN_ACTIONS_GROUP, |this| this.visible())
+                .child(
+                    div()
+                        .p(px(1.0))
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(row),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_or_md(
+    row_key: u64,
+    slot_id: u8,
+    md: Option<&str>,
+    plain: &str,
+    source_shown: bool,
+    base_size: f32,
+    font_scale: f32,
+    query: &str,
+    search: SearchRef<'_>,
+    row_ix: usize,
+    list_state: &ListState,
+    slots: &SharedMarkdownSlots,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    if !source_shown && let Some(md) = md {
+        return markdown_body_element(
+            slots, row_key, slot_id, md, query, font_scale, base_size, search, row_ix, list_state,
+            lang, root, cx,
+        );
+    }
+    tool_message::selectable_text(
+        format!("plain-{row_key}-{slot_id}"),
+        plain,
+        base_size * font_scale,
+        false,
+        search,
+        cx,
+    )
+}
+
+fn source_toggle_button(
+    id: String,
+    body: SourceBody,
+    flat_turn: usize,
+    source_shown: bool,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> Button {
+    let tip = if source_shown {
+        lang.tr("Show rendered Markdown")
+    } else {
+        lang.tr("View Markdown source")
+    };
+    icons::msg_icon_button(
+        id,
+        icons::icon_data(icons::CODE),
+        tip,
+        root,
+        Message::Conversation(ConversationEvent::SetMarkdownSource(
+            flat_turn,
+            body,
+            !source_shown,
+        )),
+    )
 }

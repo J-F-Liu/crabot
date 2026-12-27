@@ -1,20 +1,25 @@
-use iced::{
-    Alignment, Element, Fill, Widget,
-    widget::{button, column, container, row, text},
-};
-
 use crabot::i18n::Lang;
 use crabot::session::{
     MONTHS_PER_BATCH, list_session_months, list_session_paths, recent_months, year_month_from_id,
+};
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::{
+    Anchor, AnyElement, App as GpuiApp, ClickEvent, FontWeight, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use crate::ConversationEvent;
-use crate::widgets::dropdown::DropDown;
-
-use super::tool_message::bold_font;
+use crate::app::{ConversationEvent, Message};
+use crate::app_view::AppView;
+use crate::widgets::dispatch_deferred;
+use gpui_kit::InteractiveElement as _;
 
 /// Translation keys for load-earlier rows.
 const LOAD_EARLIER_LABEL: &str = "Load earlier…";
@@ -49,15 +54,11 @@ impl SessionEntry {
         matches!(self.kind, SessionEntryKind::Session)
     }
 
-    fn is_header(&self) -> bool {
+    pub(crate) fn is_header(&self) -> bool {
         matches!(self.kind, SessionEntryKind::Header)
     }
 
-    fn is_load_earlier(&self) -> bool {
-        matches!(self.kind, SessionEntryKind::LoadEarlier { .. })
-    }
-
-    fn is_loading_earlier(&self) -> bool {
+    pub(crate) fn is_loading_earlier(&self) -> bool {
         matches!(self.kind, SessionEntryKind::LoadingEarlier { .. })
     }
 
@@ -75,7 +76,7 @@ impl SessionEntry {
     }
 
     /// Exclusive cutoff month of either action kind.
-    fn action_before(&self) -> Option<&str> {
+    pub(crate) fn action_before(&self) -> Option<&str> {
         match &self.kind {
             SessionEntryKind::LoadEarlier { before }
             | SessionEntryKind::LoadingEarlier { before } => Some(before),
@@ -101,7 +102,7 @@ impl SessionEntry {
     }
 
     /// Trailing action; the title is a key relabeled on arrival.
-    fn load_earlier(before: &str) -> Self {
+    pub(crate) fn load_earlier(before: &str) -> Self {
         Self::row(
             LOAD_EARLIER_LABEL.to_string(),
             String::new(),
@@ -159,80 +160,161 @@ impl PartialEq for SessionEntry {
     }
 }
 
-/// Build the session picker dropdown over a borrowed option list.
-fn session_dropdown<'a>(
-    session_options: &'a [SessionEntry],
-    current_session_id: &str,
-    running: bool,
-    lang: Lang,
-) -> Element<'a, ConversationEvent> {
-    let selected = session_options
-        .iter()
-        .find(|e| e.is_session() && e.id == current_session_id);
-
-    let list = DropDown::new(session_options, selected, ConversationEvent::LoadSession)
-        .placeholder(lang.tr("New session"))
-        .width(Fill)
-        .menu_width(600.0)
-        .text_size(14.0)
-        .item_is_header(move |i| session_options.get(i).is_some_and(SessionEntry::is_header))
-        .item_keeps_open(move |i| {
-            session_options
-                .get(i)
-                .is_some_and(SessionEntry::is_load_earlier)
-        })
-        .item_disabled(move |i| {
-            session_options
-                .get(i)
-                .is_some_and(SessionEntry::is_loading_earlier)
-        })
-        .header_font(bold_font())
-        .item_indent(16.0)
-        .on_open(ConversationEvent::SessionPickerFocused);
-    // A running session keeps the muted look but stays pickable.
-    let list = if running {
-        list.style(crate::views::muted_dropdown_style)
-    } else {
-        list.style(crate::views::secondary_dropdown_style)
-    };
-
-    container(list).boxed()
+fn session_click(
+    root: &WeakEntity<AppView>,
+    msgs: Vec<Message>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static {
+    let root = root.clone();
+    move |_, window, cx| dispatch_deferred(&root, window, cx, msgs.clone())
 }
 
-pub(crate) fn session_view<'a>(
-    session_options: &'a [SessionEntry],
+pub(crate) fn session_picker_view(
+    session_options: &[SessionEntry],
     current_session_id: &str,
-    running: bool,
     loading: bool,
+    open: bool,
     lang: Lang,
-) -> Element<'a, ConversationEvent> {
-    let picker: Element<'a, ConversationEvent> = if loading {
-        container(
-            text(lang.tr(LOADING_LABEL))
-                .size(13)
-                .color(crate::views::theme::color_muted()),
-        )
-        .width(Fill)
-        .align_x(Alignment::Start)
-        .padding([5, 8])
-        .boxed()
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let trigger_label = if loading {
+        lang.tr(LOADING_LABEL).to_string()
+    } else if let Some(entry) = session_options
+        .iter()
+        .find(|e| e.is_session() && e.id == current_session_id)
+    {
+        if entry.title.is_empty() {
+            entry.id.clone()
+        } else {
+            entry.title.clone()
+        }
     } else {
-        session_dropdown(session_options, current_session_id, running, lang)
+        lang.tr("New session").to_string()
     };
 
-    column![
-        row![
-            text(lang.tr("Session")).size(14).font(bold_font()),
-            picker,
-            button(text(lang.tr("New")).size(13).align_x(Alignment::Center))
-                .on_press(ConversationEvent::NewSession)
-                .style(crate::views::primary_button),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8),
-    ]
-    .spacing(4)
-    .boxed()
+    let open_root = root.clone();
+    let entries = session_options.to_vec();
+    let current_id = current_session_id.to_string();
+    let content_root = root.clone();
+
+    let popover = Popover::new("session-picker-popover")
+        .anchor(Anchor::TopLeft)
+        .open(open)
+        .on_open_change(
+            move |is_open: &bool, window: &mut Window, cx: &mut GpuiApp| {
+                dispatch_deferred(
+                    &open_root,
+                    window,
+                    cx,
+                    vec![Message::Conversation(
+                        ConversationEvent::SessionMenuOpenChanged(*is_open),
+                    )],
+                );
+            },
+        )
+        .trigger(
+            Button::new("session-picker-trigger")
+                .small()
+                .w_full()
+                .label(trigger_label),
+        )
+        .content(move |_, _, _| -> AnyElement {
+            let mut list_col = v_flex().w_full().gap_1();
+            if loading {
+                list_col = list_col.child(
+                    div()
+                        .p_2()
+                        .child(Label::new(lang.tr(LOADING_LABEL).to_string())),
+                );
+            }
+            for entry in &entries {
+                if entry.is_header() {
+                    list_col = list_col.child(
+                        div().px_2().py_1().child(
+                            Label::new(entry.title.clone())
+                                .id(format!("session-month-{}", entry.year_month))
+                                .font_weight(FontWeight::BOLD),
+                        ),
+                    );
+                } else if entry.is_session() {
+                    let label = if entry.title.is_empty() {
+                        entry.id.clone()
+                    } else {
+                        format!("{} — {}", entry.id, entry.title)
+                    };
+                    list_col = list_col.child(
+                        ListItem::new(format!("session-item-{}", entry.id))
+                            .selected(entry.id == current_id)
+                            .child(Label::new(label))
+                            .on_click(session_click(
+                                &content_root,
+                                vec![
+                                    Message::Conversation(ConversationEvent::LoadSession(
+                                        entry.clone(),
+                                    )),
+                                    Message::Conversation(
+                                        ConversationEvent::SessionMenuOpenChanged(false),
+                                    ),
+                                ],
+                            )),
+                    );
+                }
+            }
+
+            let scroll_body = div()
+                .id("session-popover-scroll")
+                .max_h(px(360.0))
+                .min_w(px(340.0))
+                .w_full()
+                .child(list_col)
+                .overflow_y_scroll();
+
+            let cutoff = entries
+                .iter()
+                .find_map(|e| e.action_before())
+                .map(str::to_string);
+            let loading_earlier = entries.iter().any(SessionEntry::is_loading_earlier);
+
+            let mut outer = v_flex().min_w(px(340.0)).gap_1().child(scroll_body);
+            if let Some(before) = cutoff {
+                outer = outer.child(
+                    Button::new("load-earlier-btn")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .label(if loading_earlier {
+                            lang.tr(LOADING_LABEL).to_string()
+                        } else {
+                            lang.tr(LOAD_EARLIER_LABEL).to_string()
+                        })
+                        .disabled(loading_earlier)
+                        .on_click(session_click(
+                            &content_root,
+                            vec![Message::Conversation(
+                                ConversationEvent::LoadEarlierSessions(before),
+                            )],
+                        )),
+                );
+            }
+            outer.into_any_element()
+        });
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(Label::new(lang.tr("Session").to_string()).font_weight(FontWeight::BOLD))
+        .child(div().flex_1().min_w_0().child(popover))
+        .child(
+            Button::new("session-new-btn")
+                .primary()
+                .small()
+                .label(lang.tr("New").to_string())
+                .on_click(session_click(
+                    root,
+                    vec![Message::Conversation(ConversationEvent::NewSession)],
+                )),
+        )
+        .into_any_element()
 }
 
 /// Only the fields needed for the dropdown; serde skips the rest.

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use crate::app::task::AppTask;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification, ContentBlock,
@@ -31,7 +32,6 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, Handled, Stdio};
 use agent_client_protocol_http::AcpHttpServer;
 use futures::stream::BoxStream;
-use iced::Task;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -260,10 +260,14 @@ fn stdio_mode() -> bool {
 
 /// Start the ACP agent over stdin/stdout; cancelled on toggle-off or exit.
 /// Commands flow through the same queue as the HTTP server.
-pub(crate) fn start_stdio(app: &mut App) -> Task<Message> {
+pub(crate) fn start_stdio(app: &mut App) -> AppTask {
     let token = CancellationToken::new();
     app.acp.shutdown = Some(token.clone());
-    Task::future(async move {
+    if let Some(old) = app.acp.stdio_handle.take() {
+        old.abort();
+    }
+    let handle = crate::app::task::tokio_handle();
+    let join = handle.spawn(async move {
         tokio::select! {
             result = build_agent_connection().connect_to(Stdio::new()) => {
                 if let Err(error) = result {
@@ -272,8 +276,9 @@ pub(crate) fn start_stdio(app: &mut App) -> Task<Message> {
             }
             _ = token.cancelled() => tracing::info!("acp stdio connection closed"),
         }
-    })
-    .discard()
+    });
+    app.acp.stdio_handle = Some(join);
+    AppTask::none()
 }
 
 // ── Server lifecycle ──────────────────────────────────────────────
@@ -294,6 +299,7 @@ pub(crate) struct AcpState {
     /// Cancels the active transport (HTTP server or stdio connection);
     /// dropping the HTTP serve future releases the port promptly.
     shutdown: Option<CancellationToken>,
+    stdio_handle: Option<JoinHandle<()>>,
     /// Bumped on every start/stop; stale bind results from superseded cycles
     /// carry an older generation and are ignored.
     generation: u64,
@@ -322,7 +328,7 @@ pub(crate) enum AcpMessage {
     ServerStarted(u64, Result<String, String>),
 }
 
-pub(crate) fn update(app: &mut App, event: AcpMessage) -> Task<Message> {
+pub(crate) fn update(app: &mut App, event: AcpMessage) -> AppTask {
     match event {
         AcpMessage::Toggle(enabled) => toggle(app, enabled),
         AcpMessage::CommandTick => drain_commands(app),
@@ -330,7 +336,7 @@ pub(crate) fn update(app: &mut App, event: AcpMessage) -> Task<Message> {
             // Ignore bind results from a superseded start/stop cycle (e.g.
             // toggled off while the bind was in flight).
             if generation != app.acp.generation {
-                return Task::none();
+                return AppTask::none();
             }
             match result {
                 Ok(addr) => {
@@ -342,14 +348,14 @@ pub(crate) fn update(app: &mut App, event: AcpMessage) -> Task<Message> {
                     app.acp.shutdown = None;
                 }
             }
-            Task::none()
+            AppTask::none()
         }
     }
 }
 
-pub(crate) fn toggle(app: &mut App, enabled: bool) -> Task<Message> {
+pub(crate) fn toggle(app: &mut App, enabled: bool) -> AppTask {
     if app.acp.enabled == enabled {
-        return Task::none();
+        return AppTask::none();
     }
     app.acp.enabled = enabled;
     // stdio mode is host-driven: no HTTP listener, nothing persisted.
@@ -358,22 +364,22 @@ pub(crate) fn toggle(app: &mut App, enabled: bool) -> Task<Message> {
             start_stdio(app)
         } else {
             stop(app);
-            Task::none()
+            AppTask::none()
         };
     }
     app.settings.acp_server_enabled = enabled;
-    // Persisted on exit via `App::save_settings`, like the theme toggle.
+    // Persisted on exit via `App::save_settings`.
     if enabled {
         start_http(app)
     } else {
         stop(app);
-        Task::none()
+        AppTask::none()
     }
 }
 
 /// Bind the loopback-only ACP HTTP server in the background. The address is
 /// reported through [`AcpMessage::ServerStarted`].
-pub(crate) fn start_http(app: &mut App) -> Task<Message> {
+pub(crate) fn start_http(app: &mut App) -> AppTask {
     app.acp.running = false;
     app.acp.error = None;
     app.acp.generation += 1;
@@ -381,7 +387,7 @@ pub(crate) fn start_http(app: &mut App) -> Task<Message> {
     let port = app.settings.acp_server_port.max(1);
     let shutdown = CancellationToken::new();
     app.acp.shutdown = Some(shutdown.clone());
-    Task::perform(
+    AppTask::perform(
         async move {
             // Await the previous server task so a rapid off→on toggle never
             // binds while the old listener still holds the port. `stop` drops
@@ -425,6 +431,9 @@ pub(crate) fn stop(app: &mut App) {
     if let Some(token) = app.acp.shutdown.take() {
         token.cancel();
     }
+    if let Some(join) = app.acp.stdio_handle.take() {
+        join.abort();
+    }
     app.acp.running = false;
     app.acp.error = None;
     // Invalidate bind results still in flight from the stopped server.
@@ -440,17 +449,17 @@ pub(crate) fn stop(app: &mut App) {
 // ── Command processing (UI thread) ────────────────────────────────
 
 /// Pop and handle every queued command; batch any spawned tasks.
-pub(crate) fn drain_commands(app: &mut App) -> Task<Message> {
+pub(crate) fn drain_commands(app: &mut App) -> AppTask {
     let mut tasks = Vec::new();
     while let Some(command) = lock(&COMMAND_QUEUE).pop_front() {
         if let Some(task) = handle_command(app, command) {
             tasks.push(task);
         }
     }
-    Task::batch(tasks)
+    AppTask::batch(tasks)
 }
 
-fn handle_command(app: &mut App, command: AcpCommand) -> Option<Task<Message>> {
+fn handle_command(app: &mut App, command: AcpCommand) -> Option<AppTask> {
     match command {
         AcpCommand::NewSession { cwd, reply } => new_session(app, cwd, reply),
         AcpCommand::Prompt {
@@ -486,7 +495,7 @@ fn new_session(
     app: &mut App,
     cwd: PathBuf,
     reply: oneshot::Sender<Result<String, String>>,
-) -> Option<Task<Message>> {
+) -> Option<AppTask> {
     let workspace = app.prompt.workspace.1.clone();
     let adopt_task = if cwd.as_os_str().is_empty() || same_dir(&cwd, &workspace) {
         None
@@ -530,7 +539,7 @@ fn prompt(
     session_id: String,
     text: String,
     feed: mpsc::UnboundedSender<AcpEvent>,
-) -> Option<Task<Message>> {
+) -> Option<AppTask> {
     let Some(pos) = app
         .conversation
         .session_tabs

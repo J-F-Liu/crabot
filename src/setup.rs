@@ -69,7 +69,7 @@ fn install_panic_hook(log_dir: &Path) {
 pub use crabot_tools::setup::install_crypto_provider;
 
 /// Collapses consecutive identical records (same level, target, and fields);
-/// `iced_winit` repeats its surface error every frame while minimized.
+/// Renderers or async subscribers can repeat an identical warning every frame.
 #[derive(Default)]
 struct DedupeFormat {
     inner: Format,
@@ -154,9 +154,7 @@ pub fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(
-            "info,iced_winit=error,iced_wgpu=error,genai::adapter::adapters::openai::streamer=error,iced_futures::subscription::tracker=error",
-        )
+        tracing_subscriber::EnvFilter::new("info,genai::adapter::adapters::openai::streamer=error")
     });
 
     let file_layer = tracing_subscriber::fmt::layer()

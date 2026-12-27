@@ -7,7 +7,7 @@ use crate::Tool;
 
 /// Difficulty tiers for the `task` tool; the host maps each to a configured
 /// sub-agent model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskTier {
     Easy,
     Hard,

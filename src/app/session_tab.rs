@@ -48,7 +48,11 @@ pub(crate) fn prune_stale_markdown_sources(
 /// Decoded inline preview content.
 #[derive(Debug, Clone)]
 pub(crate) enum PreviewContent {
-    Image(iced::widget::image::Handle),
+    Image {
+        image: Arc<gpui_kit::Image>,
+        width: u32,
+        height: u32,
+    },
     /// Shared to keep event clones cheap.
     Text(Arc<str>),
 }
@@ -78,6 +82,8 @@ pub(crate) enum SessionEndStatus {
 pub(crate) struct SessionTab {
     /// 1-based monotonic label number — never reused within a run, resets on restart.
     pub(crate) number: usize,
+    /// Identity of the `SessionTab` instance; increments when a tab slot is replaced.
+    pub(crate) session_epoch: u64,
     /// The session proper (provides the implicit `number → session.id` mapping).
     pub(crate) session: Session,
     /// Dialog title of the most recent send in this run (see [`Self::header_title`]).
@@ -98,8 +104,6 @@ pub(crate) struct SessionTab {
     pub(crate) search: SearchState,
     /// Shared per-tab todo list — the `todo` tool writes to it during this tab's running.
     pub(crate) todo_items: TodoList,
-    /// Saved scroll position (absolute y-offset) to restore when switching back to this tab.
-    pub(crate) scroll_offset: Option<f32>,
     /// End status indicator — set when a stream finishes, cleared when a new dialog starts.
     pub(crate) end_status: Option<SessionEndStatus>,
     /// Hierarchical label path, e.g. `Some([1, 2])` → "Session 1-2" (task
@@ -119,8 +123,10 @@ pub(crate) struct SessionTab {
 impl SessionTab {
     /// Shared body of [`Self::new`] and [`Self::from_session`].
     fn from_parts(number: usize, session: Session, todo_items: TodoList) -> Self {
+        static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             number,
+            session_epoch: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             session,
             dialog_title: String::new(),
             session_state: SessionState::new(),
@@ -131,7 +137,6 @@ impl SessionTab {
             preview_generation: 0,
             search: SearchState::default(),
             todo_items,
-            scroll_offset: None,
             end_status: None,
             task_path: None,
             task_call_id: None,

@@ -1,22 +1,28 @@
 use std::collections::HashSet;
 
-use super::icons;
-use super::styles::{primary_checkbox, secondary_button, styled_pick_list};
-use super::theme::{color_border, color_muted, color_text_strong, thin_vertical};
-use crate::widgets::scoped_scrollable::scrollable;
 use crabot::i18n::Lang;
 use crabot::model::{Model, ModelConfig, ModelList};
-use iced::{
-    Alignment, Border, Element, Fill, Length, Widget as _,
-    border::Radius,
-    widget::{Space, button, checkbox, column, container, row, svg, text, text::Wrapping},
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
+use gpui_kit::{
+    AnyElement, ElementId, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, div, px,
 };
 
+use crate::app::{Message, ModelSettingsEvent};
+use crate::app_view::{AppView, Bindings, SelectKey};
+use crate::widgets::{on_bool_message, on_message};
+use gpui_kit::InteractiveElement as _;
+
 /// Pick-list value that turns thinking off, replacing the old toggle.
-const THINKING_NONE: &str = "none";
+pub(crate) const THINKING_NONE: &str = "none";
 
 /// Pick-list value keeping thinking on for a model that offers no levels.
-const THINKING_DEFAULT: &str = "default";
+pub(crate) const THINKING_DEFAULT: &str = "default";
 
 /// Label of the virtual multi-model tab (never a `ModelList.models` key).
 const MULTI_TAB_TITLE: &str = "Multi";
@@ -48,6 +54,10 @@ impl MultiModelState {
         multi_sources(models).filter(|(label, _)| self.checked.contains(*label))
     }
 
+    pub(crate) fn is_checked(&self, label: &str) -> bool {
+        self.checked.contains(label)
+    }
+
     /// Drop unavailable selections and deactivate when fewer than two sources remain.
     pub(crate) fn prune(&mut self, models: &ModelList) {
         self.checked.retain(|label| {
@@ -74,21 +84,8 @@ fn multi_sources(models: &ModelList) -> impl Iterator<Item = (&str, &ModelConfig
 }
 
 /// Whether at least two model-config tabs have a selectable model.
-fn multi_tab_visible(models: &ModelList) -> bool {
+pub(crate) fn multi_tab_visible(models: &ModelList) -> bool {
     multi_sources(models).nth(1).is_some()
-}
-
-/// Pick-list entry pairing a provider id with its display name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProviderEntry {
-    pub id: String,
-    pub name: String,
-}
-
-impl std::fmt::Display for ProviderEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name)
-    }
 }
 
 /// Events emitted by the model config UI.
@@ -104,136 +101,135 @@ pub(crate) enum Event {
     OpenSettings,
 }
 
-pub(crate) fn model_config_view<'a>(
-    provided_models: &'a ModelList,
+fn model_cfg_message(event: Event) -> Message {
+    Message::ModelSettings(ModelSettingsEvent::ModelConfig(event))
+}
+
+pub(crate) fn model_config_view(
+    provided_models: &ModelList,
     selected: &str,
     multi: &MultiModelState,
     lang: Lang,
-) -> Element<'a, Event> {
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
     let multi_active = multi.is_active(provided_models);
-    // Place the virtual Multi tab directly to the right of the last model tab when visible.
-    let model_tabs = crate::views::scrollable_tab_bar(
-        provided_models
-            .models
-            .keys()
-            .map(|name| {
-                (
-                    name.clone(),
-                    !multi_active && name.as_str() == selected,
-                    Event::SelectModelConfig(name.clone()),
-                )
-            })
-            .chain(multi_tab_visible(provided_models).then(|| {
-                (
-                    lang.tr(MULTI_TAB_TITLE).to_string(),
-                    multi_active,
-                    Event::SelectMultiModelTab,
-                )
-            })),
-    );
+    let mut tabs = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1();
+    for name in provided_models.models.keys() {
+        let is_selected = !multi_active && name.as_str() == selected;
+        tabs = tabs.child(
+            Button::new(ElementId::from(format!("model-tab-{name}")))
+                .small()
+                .ghost()
+                .label(name.clone())
+                .selected(is_selected)
+                .on_click(on_message(
+                    root,
+                    model_cfg_message(Event::SelectModelConfig(name.clone())),
+                )),
+        );
+    }
+    if multi_tab_visible(provided_models) {
+        tabs = tabs.child(
+            Button::new("model-tab-multi")
+                .small()
+                .ghost()
+                .label(lang.tr(MULTI_TAB_TITLE).to_string())
+                .selected(multi_active)
+                .on_click(on_message(
+                    root,
+                    model_cfg_message(Event::SelectMultiModelTab),
+                )),
+        );
+    }
 
-    let gear_icon = svg(svg::Handle::from_memory(icons::SETTINGS))
-        .width(16)
-        .height(16)
-        .style(|_theme: &iced::Theme, _status| svg::Style {
-            color: Some(color_text_strong()),
-        });
+    let gear_tip = lang.tr("Open Settings").to_string();
+    let gear_button = Button::new("model-config-settings")
+        .icon(IconName::Settings)
+        .ghost()
+        .xsmall()
+        .accessibility_label(gear_tip.clone())
+        .tooltip(gear_tip)
+        .on_click(on_message(root, model_cfg_message(Event::OpenSettings)));
 
-    let gear_button = icons::with_tooltip(
-        button(gear_icon)
-            .padding([2, 6])
-            .style(secondary_button)
-            .on_press(Event::OpenSettings)
-            .boxed(),
-        lang.tr("Open Settings"),
-    );
-
-    let header_row = row![model_tabs, gear_button].align_y(Alignment::Center);
+    let header_row = h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .child(tabs)
+        .child(gear_button);
     let body = if multi_active {
-        multi_model_body(provided_models, multi, lang)
+        multi_model_body(provided_models, multi, lang, root)
     } else {
-        single_model_body(provided_models, selected, lang)
+        single_model_body(lang, bindings)
     };
 
-    column![
-        header_row,
-        container(body)
-            .padding(8)
-            .style(|_theme: &iced::Theme| iced::widget::container::Style {
-                background: None,
-                border: Border {
-                    color: color_border(),
-                    radius: Radius {
-                        top_left: 0.0,
-                        top_right: 0.0,
-                        bottom_right: 4.0,
-                        bottom_left: 4.0,
-                    },
-                    width: 2.0,
-                },
-                ..iced::widget::container::Style::default()
-            }),
-    ]
-    .spacing(0)
-    .boxed()
+    v_flex()
+        .w_full()
+        .child(header_row)
+        .child(div().w_full().p_2().child(body))
+        .into_any_element()
 }
 
-fn single_model_body<'a>(
-    provided_models: &'a ModelList,
-    selected: &str,
-    lang: Lang,
-) -> Element<'a, Event> {
-    let providers: Vec<ProviderEntry> = provided_models
-        .providers
-        .iter()
-        .map(|(id, p)| ProviderEntry {
-            id: id.clone(),
-            name: p.name.clone(),
-        })
-        .collect();
-    let selected_config = provided_models.get_config(selected);
-    let selected_entry: Option<ProviderEntry> = selected_config
-        .and_then(|cfg| providers.iter().find(|e| e.id == cfg.provider_id))
-        .cloned();
-    let selected_provider =
-        selected_config.and_then(|cfg| provided_models.providers.get(&cfg.provider_id));
+fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
+    let provider = bindings.select(&SelectKey::ModelProvider);
+    let model = bindings.select(&SelectKey::ModelId);
+    let thinking = bindings.select(&SelectKey::ThinkingLevel);
 
-    let models: Vec<&Model> = selected_provider
-        .map(|p| p.models.iter().collect())
-        .unwrap_or_default();
-    let selected_model = selected_config.and_then(|cfg| provided_models.get_model(cfg));
-    let (level_options, selected_level) = thinking_picker(selected_config, selected_model);
+    let mut picker_row = h_flex().w_full().items_center().gap_1();
+    if let Some(e) = provider {
+        picker_row = picker_row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Select::new(&e).small().w_full()),
+        );
+    }
+    if let Some(e) = model {
+        picker_row = picker_row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Select::new(&e).small().w_full()),
+        );
+    }
 
-    let thinking_row: Element<_> = row![
-        text(lang.tr("Thinking Level")).size(14),
-        styled_pick_list(level_options, Some(selected_level), |level| {
-            Event::SelectThinkingLevel(level.to_string())
-        })
-        .width(Fill),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .boxed();
+    let mut thinking_row = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(Label::new(lang.tr("Thinking Level").to_string()));
+    if let Some(e) = thinking {
+        thinking_row = thinking_row.child(
+            div().flex_1().min_w_0().child(
+                Select::new(&e)
+                    .small()
+                    .w_full()
+                    .accessibility_label(lang.tr("Thinking Level").to_string()),
+            ),
+        );
+    }
 
-    column![
-        row![
-            styled_pick_list(providers, selected_entry, |e| Event::SelectProvider(e.id))
-                .width(Fill),
-            styled_pick_list(models, selected_model, |m| Event::SelectModel(m.id.clone())),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-        thinking_row,
-    ]
-    .spacing(8)
-    .boxed()
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(picker_row)
+        .child(thinking_row)
+        .into_any_element()
 }
 
-fn multi_model_body<'a>(
-    provided_models: &'a ModelList,
+fn multi_model_body(
+    provided_models: &ModelList,
     multi: &MultiModelState,
     lang: Lang,
-) -> Element<'a, Event> {
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
     let sources: Vec<_> = multi_sources(provided_models).collect();
     let selected_count = multi.selected_count(provided_models);
     let all_selected = selected_count == sources.len();
@@ -242,54 +238,63 @@ fn multi_model_body<'a>(
     } else {
         "Select All"
     };
-    let bulk_button = button(text(lang.tr(bulk_label)).size(12))
-        .padding([2, 8])
-        .style(secondary_button)
-        .on_press(Event::SetAllMultiModels(!all_selected));
-    let header = row![
-        text(
-            lang.tr("{} selected")
-                .replacen("{}", &selected_count.to_string(), 1)
-        )
-        .size(12)
-        .color(color_muted()),
-        Space::new().width(Fill),
-        bulk_button,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let bulk_button = Button::new("multi-model-bulk")
+        .small()
+        .ghost()
+        .label(lang.tr(bulk_label).to_string())
+        .on_click(on_message(
+            root,
+            model_cfg_message(Event::SetAllMultiModels(!all_selected)),
+        ));
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(Label::new(lang.tr("{} selected").replacen(
+            "{}",
+            &selected_count.to_string(),
+            1,
+        )))
+        .child(bulk_button);
 
-    let rows: Vec<Element<'a, Event>> = sources
-        .into_iter()
-        .map(|(source_label, cfg)| {
-            let row_label = format!(
-                "{} {}",
-                cfg.model_id,
-                thinking_level_label(Some(cfg), provided_models.get_model(cfg))
-            );
-            let checked = multi.checked.contains(source_label);
-            let provider_name = provided_models
-                .providers
-                .get(&cfg.provider_id)
-                .map_or(cfg.provider_id.as_str(), |p| p.name.as_str());
-            let tip = format!("{row_label} · {source_label} · {provider_name}");
-
-            let toggle_label = source_label.to_string();
-            let cb = checkbox(checked)
+    let mut rows = v_flex().w_full().gap_1();
+    for (source_label, cfg) in sources {
+        let row_label = format!(
+            "{} {}",
+            cfg.model_id,
+            thinking_level_label(Some(cfg), provided_models.get_model(cfg))
+        );
+        let provider_name = provided_models
+            .providers
+            .get(&cfg.provider_id)
+            .map_or(cfg.provider_id.as_str(), |p| p.name.as_str());
+        let tip = format!("{row_label} · {source_label} · {provider_name}");
+        let toggle_label = source_label.to_string();
+        rows = rows.child(
+            Checkbox::new(ElementId::from(format!("multi-cb-{source_label}")))
                 .label(row_label)
-                .style(primary_checkbox)
-                .wrapping(Wrapping::None)
-                .on_toggle(move |on| Event::ToggleMultiModel(toggle_label.clone(), on));
-            icons::with_tooltip(container(cb).width(Fill).clip(true).boxed(), tip)
-        })
-        .collect();
+                .tooltip(tip)
+                .checked(multi.is_checked(source_label))
+                .on_change(on_bool_message(root, move |on| {
+                    model_cfg_message(Event::ToggleMultiModel(toggle_label.clone(), on))
+                })),
+        );
+    }
 
-    let list = scrollable(column(rows).spacing(2).width(Fill))
-        .direction(thin_vertical())
-        .width(Fill)
-        .height(Length::Fit.max(MULTI_LIST_MAX_HEIGHT));
+    let list = div()
+        .id("multi-model-list")
+        .max_h(px(MULTI_LIST_MAX_HEIGHT))
+        .w_full()
+        .child(rows)
+        .overflow_y_scroll();
 
-    column![header, list].spacing(6).boxed()
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(header)
+        .child(list)
+        .into_any_element()
 }
 
 pub(crate) fn update(
@@ -394,7 +399,7 @@ fn switch_model(cfg: &mut ModelConfig, model: &Model) {
 
 /// Pick-list entries and current value for the thinking row: `none` is off, a
 /// level keeps thinking on, `default` is on for a model without levels.
-fn thinking_picker<'a>(
+pub(crate) fn thinking_picker<'a>(
     config: Option<&'a ModelConfig>,
     model: Option<&'a Model>,
 ) -> (Vec<&'a str>, &'a str) {

@@ -1,13 +1,21 @@
-use iced::{
-    Alignment, Element, Length, Widget as _,
-    widget::{button, column, container, row, text, text_input},
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::{
+    AnyElement, App as GpuiApp, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    Styled as _, WeakEntity, Window, div, px,
 };
 
 use super::{
-    SettingsEvent, SettingsState, SettingsTab, card_rule, collapsible_header, count_label,
-    delete_button_style, empty_hint, form_card_style, section_header, toggle_expanded,
+    SettingsEvent, SettingsState, SettingsTab, count_label, settings_event_message,
+    settings_heading, toggle_expanded,
 };
-use crate::views::theme::color_muted;
+use crate::app_view::{AppView, Bindings, FieldKey};
+use crate::widgets::on_message;
 use crabot::i18n::Lang;
 use crabot::user::WorkMode;
 
@@ -30,163 +38,168 @@ pub(crate) enum RecipesEvent {
 
 // ── Page ───────────────────────────────────────────────────────────
 
-pub(super) fn prompt_recipes_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+pub(super) fn prompt_recipes_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    let header = section_header(lang.tr("Prompt Recipes"));
+    let mut body = v_flex().w_full().gap_2();
 
     let work_modes = WorkMode::all();
-    let body: Element<'a, SettingsEvent> = if work_modes.is_empty() {
-        empty_hint(lang.tr("No work modes found. Ensure workmode.md is configured."))
+    if work_modes.is_empty() {
+        body = body.child(lang.tr("No work modes found. Ensure workmode.md is configured."));
     } else {
-        let cards: Vec<Element<'a, SettingsEvent>> = work_modes
-            .iter()
-            .enumerate()
-            .map(|(i, mode)| {
-                let mode_key = mode.name.to_lowercase();
-                let recipes: &[String] = state
-                    .working_prompt_recipes
-                    .get(&mode_key)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let expanded = state.expanded_recipe_mode == Some(i);
-                mode_card(
-                    i,
-                    mode.label(lang).to_string(),
-                    mode_key,
-                    recipes,
-                    expanded,
-                    lang,
-                )
-            })
-            .collect();
-        column(cards).spacing(8).boxed()
-    };
+        for (i, mode) in work_modes.iter().enumerate() {
+            let mode_key = mode.name.to_lowercase();
+            let recipes: &[String] = state
+                .working_prompt_recipes
+                .get(&mode_key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            body = body.child(mode_card(
+                state,
+                i,
+                mode.label(lang).to_string(),
+                mode_key,
+                recipes,
+                state.expanded_recipe_mode == Some(i),
+                lang,
+                root,
+                bindings,
+                cx,
+            ));
+        }
+    }
 
-    let action_row = super::save_action_row(
-        state,
-        SettingsTab::PromptRecipes,
-        SettingsEvent::Recipes(RecipesEvent::SavePromptRecipes),
-    );
-
-    column![header, body, action_row].spacing(12).boxed()
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(settings_heading(lang.tr("Prompt Recipes")))
+        .child(body)
+        .child(super::save_action_row(
+            state,
+            SettingsTab::PromptRecipes,
+            SettingsEvent::Recipes(RecipesEvent::SavePromptRecipes),
+            root,
+        ))
+        .into_any_element()
 }
 
-// ── Mode card ─────────────────────────────────────────────────────
-
-/// A collapsible card: header with the work mode name and recipe count;
-/// the edit form appears below when expanded.
-fn mode_card<'a>(
+#[allow(clippy::too_many_arguments)]
+fn mode_card(
+    state: &SettingsState,
     index: usize,
     display_name: String,
     mode_key: String,
-    recipes: &'a [String],
+    recipes: &[String],
     expanded: bool,
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let title = collapsible_header(
-        expanded,
-        display_name,
-        count_label(lang, recipes.len(), lang.tr("recipe")),
-        SettingsEvent::Recipes(RecipesEvent::ToggleRecipeMode(index)),
-    );
-
-    let header_row = row![title].spacing(4).align_y(Alignment::Center);
-
-    container(if expanded {
-        column![
-            header_row,
-            card_rule(),
-            recipe_list(&mode_key, recipes, lang)
-        ]
-        .spacing(10)
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> AnyElement {
+    let chevron = if expanded {
+        IconName::ChevronDown
     } else {
-        column![header_row]
-    })
-    .padding([10, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
-}
+        IconName::ChevronRight
+    };
+    let toggle_btn = Button::new(("recipe-mode-toggle", index))
+        .ghost()
+        .small()
+        .icon(chevron)
+        .label(count_label(lang, recipes.len(), lang.tr("recipe")))
+        .accessibility_label(display_name.clone())
+        .on_click(on_message(
+            root,
+            settings_event_message(SettingsEvent::Recipes(RecipesEvent::ToggleRecipeMode(
+                index,
+            ))),
+        ));
 
-// ── Recipe list within an expanded mode ────────────────────────────
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(toggle_btn)
+        .child(add_recipe_button(&mode_key, lang, root, 1));
 
-fn recipe_list<'a>(
-    mode_key: &str,
-    recipes: &'a [String],
-    lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let mk = mode_key.to_string();
-
-    if recipes.is_empty() {
-        return column![
-            text(lang.tr("No recipes for this mode. Click + Add Recipe to create one."))
-                .size(12)
-                .color(color_muted()),
-            add_recipe_button(mk, lang),
-        ]
-        .spacing(8)
-        .boxed();
+    let mut card = GroupBox::new()
+        .id(("recipe-card", index))
+        .title(display_name)
+        .outline()
+        .w_full()
+        .child(header);
+    if expanded {
+        let mut list = v_flex().w_full().gap_1().pt_2();
+        if recipes.is_empty() {
+            list = list.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(lang.tr("No recipes for this mode. Click + Add Recipe to create one.")),
+            );
+        }
+        for (idx, _) in recipes.iter().enumerate() {
+            let input = state
+                .recipe_row_uid(&mode_key, idx)
+                .map(FieldKey::Recipe)
+                .and_then(|key| super::settings_textarea(&key, bindings, lang.tr("Recipe")));
+            let row = h_flex()
+                .id(format!("recipe-row-{index}-{idx}"))
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(70.0)).flex_shrink_0().child(Label::new(format!(
+                    "{} {}",
+                    lang.tr("Recipe"),
+                    idx + 1
+                ))))
+                .child(div().flex_1().min_w_0().children(input))
+                .child(
+                    Button::new(("recipe-delete", (index * 1024) + idx))
+                        .danger()
+                        .small()
+                        .label("×")
+                        .accessibility_label(lang.tr("Delete"))
+                        .on_click(on_message(
+                            root,
+                            settings_event_message(SettingsEvent::Recipes(
+                                RecipesEvent::DeleteRecipe(mode_key.clone(), idx),
+                            )),
+                        )),
+                );
+            list = list.child(row);
+        }
+        card = card
+            .child(list)
+            .child(add_recipe_button(&mode_key, lang, root, 2));
     }
 
-    let items: Vec<Element<'a, SettingsEvent>> = recipes
-        .iter()
-        .enumerate()
-        .map(|(i, recipe)| recipe_row(mk.clone(), i, recipe.as_str(), lang))
-        .collect();
-
-    column![column(items).spacing(8), add_recipe_button(mk, lang),]
-        .spacing(8)
-        .boxed()
+    card.into_any_element()
 }
 
-fn add_recipe_button(mode_key: String, lang: Lang) -> Element<'static, SettingsEvent> {
-    button(text(lang.tr("+ Add Recipe")).size(12))
-        .padding([4, 10])
-        .style(crate::views::styles::primary_button)
-        .on_press(SettingsEvent::Recipes(RecipesEvent::NewRecipe(mode_key)))
-        .boxed()
-}
-
-// ── Recipe row ────────────────────────────────────────────────────
-
-fn recipe_row<'a>(
-    mode_key: String,
-    index: usize,
-    recipe: &'a str,
+fn add_recipe_button(
+    mode_key: &str,
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let label_text = format!("{} {}", lang.tr("Recipe"), index + 1);
-    let label = container(text(label_text).size(12).color(color_muted()))
-        .width(Length::Fixed(70.0))
-        .align_x(Alignment::End)
-        .align_y(Alignment::Center);
-
-    let mk_del = mode_key.clone();
-    let mk_edit = mode_key;
-
-    let delete = button(text("✕").size(11))
-        .padding([2, 6])
-        .style(delete_button_style)
-        .on_press(SettingsEvent::Recipes(RecipesEvent::DeleteRecipe(
-            mk_del, index,
-        )));
-
-    let input: Element<'a, SettingsEvent> = text_input(lang.tr("Enter recipe prompt..."), recipe)
-        .on_input(move |v| {
-            SettingsEvent::Recipes(RecipesEvent::EditRecipe(mk_edit.clone(), index, v))
-        })
-        .width(Length::Fill)
-        .padding(4)
-        .size(13)
-        .boxed();
-
-    container(
-        row![label, input, delete]
-            .spacing(8)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .boxed()
+    root: &WeakEntity<AppView>,
+    slot: usize,
+) -> Button {
+    Button::new(gpui_kit::ElementId::named_usize(
+        format!("recipe-add-{mode_key}"),
+        slot,
+    ))
+    .secondary()
+    .small()
+    .label(lang.tr("+ Add Recipe"))
+    .on_click(on_message(
+        root,
+        settings_event_message(SettingsEvent::Recipes(RecipesEvent::NewRecipe(
+            mode_key.to_string(),
+        ))),
+    ))
 }
 
 // ── Update ─────────────────────────────────────────────────────────
@@ -209,6 +222,7 @@ pub(super) fn update(state: &mut SettingsState, event: RecipesEvent) {
                 && index < recipes.len()
             {
                 recipes.remove(index);
+                super::fields::remove_row_uid(&mut state.recipe_row_uids, &mode_key, index);
             }
         }
         RecipesEvent::EditRecipe(mode_key, index, v) => {
@@ -220,11 +234,16 @@ pub(super) fn update(state: &mut SettingsState, event: RecipesEvent) {
         }
         RecipesEvent::SavePromptRecipes => {
             // Trim leading/trailing whitespace from recipes.
-            for recipes in state.working_prompt_recipes.values_mut() {
+            let row_uids = &mut state.recipe_row_uids;
+            for (mode_key, recipes) in state.working_prompt_recipes.iter_mut() {
                 for recipe in recipes.iter_mut() {
                     *recipe = recipe.trim().to_string();
                 }
-                recipes.retain(|r| !r.is_empty());
+                if let Some(ids) = row_uids.get_mut(mode_key) {
+                    super::fields::retain_row_uids(recipes, ids, |r| !r.is_empty());
+                } else {
+                    recipes.retain(|r| !r.is_empty());
+                }
             }
             // Remove work modes with zero recipes.
             state

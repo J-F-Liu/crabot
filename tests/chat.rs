@@ -1,11 +1,10 @@
 //! Integration tests for the markdown, URL and emoji helpers in `crabot::chat`.
 
 use crabot::chat::{
-    MarkdownContent, attachment_marker_items, attachment_marker_message, is_plain_text,
-    markdown_options, markdown_source, markdown_to_plain, replace_emoji,
+    attachment_marker_items, attachment_marker_message, is_plain_text, markdown_options,
+    markdown_source, markdown_to_plain, replace_emoji,
 };
 use crabot::user::{AttachmentKind, UserAttachment};
-use iced::widget::markdown;
 use pulldown_cmark::{Event, Parser};
 
 #[test]
@@ -303,12 +302,31 @@ fn code_bar_no_longer_truncates_a_table_row() {
     );
 }
 
+struct ExtractedFormula {
+    source: String,
+    display: bool,
+}
+
+fn extracted_math(prepared_source: &str) -> Vec<ExtractedFormula> {
+    Parser::new_ext(prepared_source, markdown_options())
+        .filter_map(|event| match event {
+            Event::InlineMath(text) => Some(ExtractedFormula {
+                source: text.into_string(),
+                display: false,
+            }),
+            Event::DisplayMath(text) => Some(ExtractedFormula {
+                source: text.into_string(),
+                display: true,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn extracts_inline_and_display_math() {
-    let content = MarkdownContent::from_markdown(
-        "Energy $E = mc^2$ and then\n\n$$\\int_0^1 x\\,dx$$\n\nEnd.",
-    );
-    let math = content.math();
+    let source = markdown_source("Energy $E = mc^2$ and then\n\n$$\\int_0^1 x\\,dx$$\n\nEnd.");
+    let math = extracted_math(&source);
     assert_eq!(math.len(), 2);
     assert_eq!(math[0].source, "E = mc^2");
     assert!(!math[0].display);
@@ -325,8 +343,8 @@ fn leaves_currency_escapes_and_code_alone() {
         "code `$y$`",
         "```tex\n$z$\n```",
     ] {
-        let content = MarkdownContent::from_markdown(source);
-        assert!(content.math().is_empty(), "unexpected math in {source:?}");
+        let math = extracted_math(&markdown_source(source));
+        assert!(math.is_empty(), "unexpected math in {source:?}");
     }
     assert!(is_plain_text("just text"));
     assert!(!is_plain_text("just $x$"));
@@ -336,12 +354,14 @@ fn leaves_currency_escapes_and_code_alone() {
 fn markdown_source_preserves_formula_pipes() {
     assert_eq!(markdown_source("$|x|$"), "$|x|$");
 
-    let inline = MarkdownContent::from_markdown("$|x| + |y|$");
-    assert_eq!(inline.math()[0].source, "|x| + |y|");
+    let inline = extracted_math(&markdown_source("$|x| + |y|$"));
+    assert_eq!(inline[0].source, "|x| + |y|");
 
-    let table = MarkdownContent::from_markdown("| formula | value |\n|---|---|\n| $|x|$ | 1 |");
-    assert_eq!(table.math().len(), 1);
-    assert_eq!(table.math()[0].source, "|x|");
+    let table = extracted_math(&markdown_source(
+        "| formula | value |\n|---|---|\n| $|x|$ | 1 |",
+    ));
+    assert_eq!(table.len(), 1);
+    assert_eq!(table[0].source, "|x|");
 }
 
 #[test]
@@ -349,9 +369,9 @@ fn short_table_rows_still_escape_formula_pipes() {
     let source = markdown_source("| formula | value |\n|---|---|\n| $a|b$ |");
     assert_eq!(source, "| formula | value |\n|---|---|\n| $a\\|b$ |");
 
-    let table = MarkdownContent::from_markdown("| formula | value |\n|---|---|\n| $a|b$ |");
-    assert_eq!(table.math().len(), 1);
-    assert_eq!(table.math()[0].source, "a|b");
+    let table = extracted_math(&source);
+    assert_eq!(table.len(), 1);
+    assert_eq!(table[0].source, "a|b");
 }
 
 #[test]
@@ -375,51 +395,22 @@ fn table_rows_do_not_pair_inline_spans_across_rows() {
 }
 
 #[test]
-fn math_markers_survive_iced_markdown_parsing() {
-    let content = MarkdownContent::from_markdown(
-        "Inline $x$.\n\n$$y^2$$\n\n# Heading $z$\n\n| $w$ |\n|---|\n| cell |",
-    );
-    let theme = iced::Theme::Light;
-    let highlighter = <iced::Theme as markdown::Catalog>::highlighter(&theme);
-    let settings = markdown::Settings::with_text_size(14.0);
-    let mut found = 0;
-    let mut check_text = |text: &markdown::Text| {
-        let spans = text.spans(settings, &theme, highlighter);
-        for styled in spans.iter() {
-            let mut from = 0;
-            while let Some(hit) = content.find_marker(&styled.text, from) {
-                found += 1;
-                from = hit.end;
-            }
-        }
-    };
-    for item in content.items() {
-        match item {
-            markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
-                check_text(text);
-            }
-            markdown::Item::Table { columns, .. } => {
-                for column in columns {
-                    for item in &column.header {
-                        if let markdown::Item::Paragraph(text) = item {
-                            check_text(text);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+fn formulas_remain_inline_in_prepared_markdown_source() {
+    let source =
+        markdown_source("Inline $x$.\n\n$$y^2$$\n\n# Heading $z$\n\n| $w$ |\n|---|\n| cell |");
+    for formula in ["$x$", "$$y^2$$", "$z$", "$w$"] {
+        assert!(source.contains(formula), "missing {formula} in source");
     }
-    assert_eq!(found, content.math().len());
-    assert_eq!(found, 4);
+    assert!(!source.contains('\u{E000}'));
+    assert_eq!(extracted_math(&source).len(), 4);
 }
 
 #[test]
 fn malformed_math_is_still_extracted_for_fallback() {
-    let content = MarkdownContent::from_markdown("broken $\\nope{x}$");
-    assert_eq!(content.math().len(), 1);
-    assert_eq!(content.math()[0].source, "\\nope{x}");
-    assert!(!content.math()[0].display);
+    let math = extracted_math(&markdown_source("broken $\\nope{x}$"));
+    assert_eq!(math.len(), 1);
+    assert_eq!(math[0].source, "\\nope{x}");
+    assert!(!math[0].display);
 }
 
 // ── image markers ───────────────────────────────────────────────────

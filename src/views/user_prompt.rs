@@ -1,272 +1,309 @@
-use iced::{
-    Alignment, Element, Fill, Length, Padding, Widget, padding,
-    widget::{button, checkbox, column, container, rich_text, row, span, text, text::Wrapping},
+//! User-prompt composer, work-mode, recipe/attachment menus, and files tree.
+
+use crabot::user::{AttachmentKind, WorkMode};
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Textarea;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
+use gpui_kit::{
+    Anchor, AnyElement, App as GpuiApp, ClipboardEntry, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 
-use crate::views::theme::{color_accent, color_muted};
-
-use super::styles::{
-    chip_style, drop_target_editor_style, icon_button_style, menu_container_style, menu_item_style,
-    sel_default,
-};
-use super::system_prompt::expandable_header;
-use crate::app::FileTreePane;
+use crate::app::{App, Message, PromptEvent, PromptMenu};
+use crate::app_view::{AppView, Bindings};
 use crate::system::WORKSPACE_TREE;
-use crate::widgets::popup_menu::PopupMenu;
-use crate::widgets::scoped_scrollable::scrollable;
-use crate::widgets::textarea::TextArea;
-use crate::{FocusedTarget, PromptEvent};
-use crabot::i18n::Lang;
-use crabot::user::{AttachmentKind, UserAttachment, WorkMode};
+use crate::widgets::{dispatch_deferred, on_bool_message, on_message};
+use gpui_kit::InteractiveElement as _;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn user_prompt_view<'a>(
-    user_prompt: &'a TextArea,
-    workmode: WorkMode,
-    workmode_enabled: bool,
-    prompt_recipes: &'a [String],
-    recipe_dropdown_expanded: bool,
-    attachments: &'a [UserAttachment],
-    attachment_menu_expanded: bool,
-    drop_hover: bool,
-    files: &'a FileTreePane,
-    workspace_set: bool,
-    has_model_target: bool,
-    lang: Lang,
-) -> Element<'a, PromptEvent> {
-    let can_send = has_model_target && (!user_prompt.is_blank() || !attachments.is_empty());
+pub(crate) fn user_prompt_view(
+    app: &App,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let prompt = &app.prompt;
+    let lang = app.settings.language;
+    let has_model_target = !prompt.multi_model.is_active(&app.models)
+        || prompt.multi_model.selected_count(&app.models) > 0;
+    let can_send = has_model_target
+        && (!prompt.user_prompt.trim().is_empty() || !prompt.attachments.is_empty());
 
-    let workmode_bar = crate::views::segmented_tab_bar(WorkMode::all().iter().map(|mode| {
-        (
-            mode.label(lang).to_string(),
-            *mode == workmode,
-            PromptEvent::SelectWorkMode(*mode),
+    // Work mode toggle + mode tabs.
+    let current_idx = WorkMode::all()
+        .iter()
+        .position(|m| *m == prompt.workmode)
+        .unwrap_or(0);
+    let tab_root = root.clone();
+    let mut workmode_tabs = TabBar::new("workmode-tabs")
+        .small()
+        .segmented()
+        .selected_index(current_idx)
+        .on_click(move |ix: &usize, window: &mut Window, cx: &mut GpuiApp| {
+            if let Some(mode) = WorkMode::all().get(*ix) {
+                dispatch_deferred(
+                    &tab_root,
+                    window,
+                    cx,
+                    vec![Message::Prompt(PromptEvent::SelectWorkMode(*mode))],
+                );
+            }
+        });
+    for mode in WorkMode::all() {
+        workmode_tabs = workmode_tabs.child(Tab::new().label(mode.label(lang).to_string()));
+    }
+
+    let workmode_row = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            Checkbox::new("workmode-enable")
+                .label(lang.tr("Work mode").to_string())
+                .checked(prompt.workmode_enabled)
+                .on_change(on_bool_message(root, |v| {
+                    Message::Prompt(PromptEvent::ToggleWorkMode(v))
+                })),
         )
-    }));
+        .child(div().flex_1().min_w_0().child(workmode_tabs));
 
-    // ── Recipe dropdown ──────────────────────────────────────────
-    let overlay: Element<'_, PromptEvent> = container(
-        scrollable(
-            column(prompt_recipes.iter().enumerate().map(|(i, recipe)| {
-                button(text(recipe.clone()).size(13))
-                    .on_press(PromptEvent::SelectRecipe(i))
-                    .padding([4, 10])
-                    .width(Length::Fill)
-                    .style(menu_item_style)
-                    .boxed()
-            }))
-            .padding([4, 0]),
-        )
-        .height(Length::Shrink),
-    )
-    .style(menu_container_style)
-    .boxed();
-
-    let recipe_dropdown = dropdown(
-        lang.tr("Recipes ▾"),
-        recipe_dropdown_expanded,
-        PromptEvent::ToggleRecipeDropdown,
-        PromptEvent::DismissRecipeDropdown,
-        overlay,
-        360.0,
-        Length::Fit.max(240.0),
+    let files = files_field_view(
+        &prompt.files,
+        !prompt.workspace.1.as_os_str().is_empty(),
+        lang,
+        root,
+        cx,
     );
 
-    // ── Attachment dropdown ───────────────────────────────────────
-    let overlay: Element<'_, PromptEvent> = container(
-        column![
-            button(text(lang.tr("Attach text file")).size(13))
-                .on_press(PromptEvent::AttachFile(AttachmentKind::Text))
-                .padding([4, 10])
-                .width(Length::Fill)
-                .style(menu_item_style),
-            button(text(lang.tr("Attach image file")).size(13))
-                .on_press(PromptEvent::AttachFile(AttachmentKind::Image))
-                .padding([4, 10])
-                .width(Length::Fill)
-                .style(menu_item_style),
-        ]
-        .padding([4, 0]),
-    )
-    .style(menu_container_style)
-    .boxed();
+    // Composer textarea with image-paste interception.
+    let composer = bindings.composer();
+    let paste_root = root.clone();
+    let editor = Textarea::new(&composer)
+        .w_full()
+        .aria_label(lang.tr("User Prompt").to_string())
+        .on_paste(
+            move |item: &gpui_kit::ClipboardItem, window: &mut Window, cx: &mut GpuiApp| -> bool {
+                let mut images = Vec::new();
+                for entry in item.entries() {
+                    if let ClipboardEntry::Image(img) = entry {
+                        images.push(std::sync::Arc::new(img.clone()));
+                    }
+                }
+                if images.is_empty() {
+                    false
+                } else {
+                    dispatch_deferred(
+                        &paste_root,
+                        window,
+                        cx,
+                        vec![Message::Prompt(PromptEvent::PasteImages(images))],
+                    );
+                    true
+                }
+            },
+        );
 
-    let attachment_dropdown = dropdown(
-        lang.tr("Attachment ▾"),
-        attachment_menu_expanded,
-        PromptEvent::ToggleAttachmentMenu,
-        PromptEvent::DismissAttachmentMenu,
-        overlay,
-        190.0,
-        Length::Shrink,
-    );
+    let recipe_popover = recipe_popover_view(app, root, lang);
+    let attach_menu = Button::new("attach-menu-btn")
+        .small()
+        .label(lang.tr("Attachment ▾").to_string())
+        .dropdown_menu({
+            let menu_root = root.clone();
+            move |menu, _, _| {
+                menu.item(
+                    PopupMenuItem::new(lang.tr("Attach text file").to_string()).on_click(
+                        on_message(
+                            &menu_root,
+                            Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Text)),
+                        ),
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(lang.tr("Attach image file").to_string()).on_click(
+                        on_message(
+                            &menu_root,
+                            Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Image)),
+                        ),
+                    ),
+                )
+            }
+        });
 
-    let editor = user_prompt
-        .view_with_paste(
-            |msg| PromptEvent::EditTextArea(FocusedTarget::UserPrompt, msg),
-            PromptEvent::PasteClipboard,
-        )
-        .scrollbar(true)
-        .height(120);
-    let editor = if drop_hover {
-        editor.style(drop_target_editor_style)
-    } else {
-        editor
-    };
-
-    let mut prompt_column = column![
-        row![
-            checkbox(workmode_enabled)
-                .label(lang.tr("Work mode"))
-                .width(Length::Fill)
-                .on_toggle(PromptEvent::ToggleWorkMode)
-                .style(crate::views::primary_checkbox)
-                .wrapping(Wrapping::None),
-            workmode_bar,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        files_field_view(files, workspace_set, lang),
-        editor,
-    ];
-    if drop_hover {
-        prompt_column = prompt_column.push(
-            text(lang.tr("Drop files to attach"))
-                .size(11)
-                .color(color_accent())
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .boxed(),
+    let mut col = v_flex().w_full().gap_2().child(workmode_row).child(files);
+    if prompt.drop_hover {
+        col = col.child(
+            Alert::info(
+                "drop-hover-alert",
+                lang.tr("Drop files to attach").to_string(),
+            )
+            .banner(),
         );
     }
-    if !attachments.is_empty() {
-        prompt_column = prompt_column.push(attachment_row(attachments));
-    }
-    prompt_column
-        .push(
-            row![
-                recipe_dropdown,
-                attachment_dropdown,
-                iced::widget::Space::new().width(Length::Fill),
-                button(text(lang.tr("Send")).size(13).align_x(Alignment::Center))
-                    .width(80)
-                    .on_press_maybe(can_send.then_some(PromptEvent::SendPrompt))
-                    .style(crate::views::primary_button),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .boxed(),
-        )
-        .spacing(4)
-        .padding(padding::bottom(4))
-        .boxed()
-}
+    col = col.child(div().w_full().child(editor));
 
-/// A labeled button that opens a fixed-width popup menu of items.
-fn dropdown<'a>(
-    label: &'a str,
-    expanded: bool,
-    on_toggle: PromptEvent,
-    on_dismiss: PromptEvent,
-    overlay: Element<'a, PromptEvent>,
-    width: f32,
-    height: Length,
-) -> Element<'a, PromptEvent> {
-    let underlay = button(text(label).size(14))
-        .on_press(on_toggle)
-        .padding([4, 8])
-        .style(crate::views::secondary_button);
-    PopupMenu::new(underlay, overlay, expanded)
-        .width(Length::Fixed(width))
-        .height(height)
-        .gap(2.0)
-        .on_dismiss(on_dismiss)
-        .boxed()
-}
-
-/// One horizontally scrollable row of selected-file chips below the textarea.
-fn attachment_row<'a>(attachments: &'a [UserAttachment]) -> Element<'a, PromptEvent> {
-    use iced::widget::scrollable::{Direction, Scrollbar};
-
-    let mut chips = row![].spacing(6).align_y(Alignment::Center);
-    for (index, attachment) in attachments.iter().enumerate() {
-        let chip: Element<'a, PromptEvent> = container(
-            row![
-                text(attachment.kind.icon()).size(12),
-                text(attachment.display_name()).size(11),
-                button(text("✕").size(10))
-                    .on_press(PromptEvent::RemoveAttachment(index))
-                    .padding([0, 2])
-                    .style(icon_button_style),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([2, 6])
-        .style(chip_style)
-        .boxed();
-        chips = chips.push(chip);
+    if !prompt.attachments.is_empty() {
+        let mut chips = div().w_full().flex().flex_row().flex_wrap().gap_1();
+        for (index, item) in prompt.attachments.iter().enumerate() {
+            let tip = lang.tr("Remove attachment").to_string();
+            chips = chips.child(
+                h_flex()
+                    .id(("attachment-chip", index))
+                    .items_center()
+                    .gap_1()
+                    .child(Label::new(format!(
+                        "{} {}",
+                        item.kind.icon(),
+                        item.display_name()
+                    )))
+                    .child(
+                        Button::new(("remove-attachment", index))
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .accessibility_label(tip.clone())
+                            .tooltip(tip)
+                            .on_click(on_message(
+                                root,
+                                Message::Prompt(PromptEvent::RemoveAttachment(index)),
+                            )),
+                    ),
+            );
+        }
+        col = col.child(chips);
     }
 
-    scrollable(chips)
-        .direction(Direction::Horizontal(
-            Scrollbar::new().width(4).scroller_width(4),
-        ))
-        .width(Fill)
-        .height(Length::Fixed(30.0))
-        .boxed()
+    col.child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(recipe_popover)
+            .child(attach_menu)
+            .child(div().flex_1())
+            .child(
+                Button::new("send-prompt-btn")
+                    .primary()
+                    .label(lang.tr("Send").to_string())
+                    .w(px(80.0))
+                    .disabled(!can_send)
+                    .on_click(on_message(root, Message::Prompt(PromptEvent::SendPrompt))),
+            ),
+    )
+    .into_any_element()
 }
 
-// ── Workspace tree view ──────────────────────────────────────────
+fn recipe_popover_view(
+    app: &App,
+    root: &WeakEntity<AppView>,
+    lang: crabot::i18n::Lang,
+) -> impl IntoElement {
+    let prompt = &app.prompt;
+    let mode_key = prompt.workmode.name.to_lowercase();
+    let recipes: Vec<String> = app
+        .settings
+        .prompt_recipes
+        .get(&mode_key)
+        .cloned()
+        .unwrap_or_default();
+    let open_root = root.clone();
+    let content_root = root.clone();
 
-fn files_field_view<'a>(
-    files: &'a FileTreePane,
+    Popover::new("recipe-popover")
+        .anchor(Anchor::TopLeft)
+        .open(prompt.recipe_dropdown_expanded)
+        .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
+            dispatch_deferred(
+                &open_root,
+                window,
+                cx,
+                vec![Message::Prompt(PromptEvent::MenuOpenChanged(
+                    PromptMenu::Recipe,
+                    *open,
+                ))],
+            );
+        })
+        .trigger(
+            Button::new("recipe-trigger")
+                .small()
+                .label(lang.tr("Recipes ▾").to_string()),
+        )
+        .content(move |_, _, _| -> AnyElement {
+            let mut col = v_flex().w_full().gap_1();
+            for (i, recipe) in recipes.iter().enumerate() {
+                col = col.child(
+                    Button::new(("recipe-item", i))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .label(recipe.clone())
+                        .on_click(on_message(
+                            &content_root,
+                            Message::Prompt(PromptEvent::SelectRecipe(i)),
+                        )),
+                );
+            }
+            div()
+                .id("recipe-popover-scroll")
+                .max_h(px(260.0))
+                .min_w(px(280.0))
+                .child(col)
+                .overflow_y_scroll()
+                .into_any_element()
+        })
+}
+
+fn files_field_view(
+    files: &crate::app::FileTreePane,
     workspace_set: bool,
-    lang: Lang,
-) -> Element<'a, PromptEvent> {
-    let name = WORKSPACE_TREE;
-    let header = expandable_header(name, files.enabled, files.expanded, lang);
-
-    use iced::widget::scrollable::{Direction, Scrollbar};
-
-    if files.expanded {
-        let body: Element<'_, PromptEvent> = if files.tree.is_empty() {
-            text(if workspace_set {
-                lang.tr("Loading…")
-            } else {
-                lang.tr("No workspace selected.")
-            })
-            .size(12)
-            .style(|_| text::Style {
-                color: Some(color_muted()),
-                selection: None,
-            })
-            .boxed()
-        } else {
-            scrollable(
-                container(
-                    rich_text([span::<()>(&files.tree)])
-                        .font(iced::Font::MONOSPACE)
-                        .wrapping(Wrapping::None)
-                        .selectable(true)
-                        .style(sel_default),
-                )
-                .padding(Padding::new(0.0).bottom(12.0)),
-            )
-            .direction(Direction::Both {
-                vertical: Scrollbar::new().width(4).scroller_width(4),
-                horizontal: Scrollbar::new().width(4).scroller_width(4),
-            })
-            .width(Fill)
-            .height(Length::Fixed(200.0))
-            .boxed()
-        };
-        column![header, body]
-            .spacing(4)
-            .padding(Padding::new(0.0).top(4.0))
-            .width(Fill)
-            .boxed()
-    } else {
-        header
+    lang: crabot::i18n::Lang,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let header = super::system_prompt::expandable_header(
+        WORKSPACE_TREE,
+        files.enabled,
+        files.expanded,
+        lang,
+        root,
+    );
+    if !files.expanded {
+        return v_flex().w_full().child(header).into_any_element();
     }
+
+    let body: AnyElement = if files.tree.is_empty() {
+        let text = if workspace_set {
+            lang.tr("Loading…")
+        } else {
+            lang.tr("No workspace selected.")
+        };
+        div()
+            .text_color(cx.theme().muted_foreground)
+            .child(Label::new(text.to_string()))
+            .into_any_element()
+    } else {
+        div()
+            .id("workspace-tree-scroll")
+            .max_h(px(200.0))
+            .w_full()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(Label::new(files.tree.clone())),
+            )
+            .overflow_y_scroll()
+            .into_any_element()
+    };
+
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(header)
+        .child(body)
+        .into_any_element()
 }

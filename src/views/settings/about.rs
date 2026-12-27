@@ -1,29 +1,24 @@
 //! About page: logo, version, homepage link, and update check.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, OnceLock};
 
-use iced::{
-    Alignment, Element, Length, Widget as _, padding,
-    widget::{Space, button, column, image, row, text, toggler},
+use gpui_kit::base::v_flex;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::{
+    AnyElement, App as GpuiApp, FontWeight, Image, ImageFormat, IntoElement as _, ObjectFit,
+    ParentElement as _, Styled as _, WeakEntity, Window, div, img, px,
 };
 
-use super::{BOLD, SettingsEvent, SettingsState};
-use crate::views::styles;
-use crate::views::theme::{color_accent, color_muted, color_success, color_text_strong};
-use crate::widgets::scoped_scrollable::scrollable;
-
-/// Image handle for the embedded logo, loaded once from the compiled-in assets.
-fn logo_handle() -> image::Handle {
-    static LOGO: LazyLock<image::Handle> = LazyLock::new(|| {
-        image::Handle::from_bytes(
-            crate::setup::ASSETS
-                .get_file("images/logo.png")
-                .map(|f| f.contents())
-                .unwrap_or(b""),
-        )
-    });
-    LOGO.clone()
-}
+use super::{SettingsEvent, SettingsState, settings_event_message, settings_heading};
+use crate::app_view::{AppView, Bindings};
+use crate::widgets::{on_bool_message, on_message};
+use gpui_kit::StyledImage as _;
+use gpui_kit::component::Disableable as _;
 
 /// The heading/display name of the application.
 const APP_NAME: &str = "Crabot";
@@ -31,6 +26,19 @@ const APP_NAME: &str = "Crabot";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// GitHub repository URL.
 pub(crate) const HOMEPAGE: &str = "https://github.com/J-F-Liu/crabot";
+
+/// Embedded logo decoded once from the compiled-in assets.
+fn logo_image() -> Option<Arc<Image>> {
+    static LOGO: OnceLock<Option<Arc<Image>>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let file = crate::setup::ASSETS.get_file("images/logo.png")?;
+        Some(Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            file.contents().to_vec(),
+        )))
+    })
+    .clone()
+}
 
 // ── Events ──────────────────────────────────────────────────────────
 
@@ -62,102 +70,108 @@ pub(crate) enum AboutEvent {
 
 /// Renders the About page with logo, version info, homepage link,
 /// update check button, and auto-check toggle.
-pub(crate) fn about_page<'a>(state: &'a super::SettingsState) -> Element<'a, SettingsEvent> {
+pub(super) fn about_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    _bindings: &Bindings,
+    _window: &mut Window,
+    cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    let logo = image(logo_handle())
-        .width(80)
-        .height(80)
-        .content_fit(iced::ContentFit::Contain);
 
-    let name = text(APP_NAME).size(24).font(BOLD).color(color_accent());
-
-    let version = text(format!("{} {VERSION}", lang.tr("Version")))
-        .size(16)
-        .color(color_text_strong());
-
-    // Homepage link button.
-    let homepage_btn = button(text(HOMEPAGE).size(13))
-        .style(link_button_style)
-        .on_press(SettingsEvent::About(AboutEvent::OpenHomepage));
-
-    // Update check section.
-    let check_update_btn = button(text(lang.tr("Check for Updates")).size(13))
-        .style(styles::secondary_button)
-        .on_press_maybe(if matches!(state.update_check, UpdateCheck::Checking) {
-            None
-        } else {
-            Some(SettingsEvent::About(AboutEvent::CheckForUpdate))
-        });
-
-    let update_status = match &state.update_check {
-        UpdateCheck::Checking => text(lang.tr("Checking…")).size(13).color(color_muted()),
-        UpdateCheck::UpToDate => text(lang.tr("You're up to date!"))
-            .size(13)
-            .color(color_muted()),
-        UpdateCheck::Available(version) => text(
-            lang.tr("v{version} available")
-                .replace("{version}", version),
+    let mut header_col = v_flex().items_center().gap_2();
+    if let Some(logo) = logo_image() {
+        header_col = header_col.child(
+            img(logo)
+                .w(px(80.0))
+                .h(px(80.0))
+                .object_fit(ObjectFit::Contain),
+        );
+    }
+    header_col = header_col
+        .child(
+            Label::new(APP_NAME)
+                .font_weight(FontWeight::BOLD)
+                .text_color(cx.theme().primary),
         )
-        .size(13)
-        .color(color_success()),
-        UpdateCheck::Idle => text(""),
+        .child(Label::new(format!("{} {VERSION}", lang.tr("Version"))))
+        .child(
+            Button::new("about-homepage")
+                .ghost()
+                .small()
+                .label(HOMEPAGE)
+                .on_click(on_message(
+                    root,
+                    settings_event_message(SettingsEvent::About(AboutEvent::OpenHomepage)),
+                )),
+        );
+
+    let checking = matches!(state.update_check, UpdateCheck::Checking);
+    let check_btn = Button::new("about-check-updates")
+        .outline()
+        .small()
+        .label(lang.tr("Check for Updates"))
+        .loading(checking)
+        .disabled(checking)
+        .on_click(on_message(
+            root,
+            settings_event_message(SettingsEvent::About(AboutEvent::CheckForUpdate)),
+        ));
+
+    let update_status: AnyElement = match &state.update_check {
+        UpdateCheck::Checking => div()
+            .text_color(cx.theme().muted_foreground)
+            .child(lang.tr("Checking…"))
+            .into_any_element(),
+        UpdateCheck::UpToDate => div()
+            .text_color(cx.theme().muted_foreground)
+            .child(lang.tr("You're up to date!"))
+            .into_any_element(),
+        UpdateCheck::Available(version) => div()
+            .text_color(cx.theme().success)
+            .child(
+                lang.tr("v{version} available")
+                    .replace("{version}", version),
+            )
+            .into_any_element(),
+        UpdateCheck::Idle => div().into_any_element(),
     };
 
-    let update_row =
-        row![check_update_btn, Space::new().width(12), update_status,].align_y(Alignment::Center);
+    let auto_check = Switch::new("about-auto-check")
+        .label(lang.tr("Automatically check for new versions on startup"))
+        .checked(state.auto_check_updates)
+        .on_change(on_bool_message(root, |v| {
+            settings_event_message(SettingsEvent::About(AboutEvent::ToggleAutoCheckUpdates(v)))
+        }));
 
-    // Auto-check toggle.
-    let auto_check = toggler(state.auto_check_updates)
-        .on_toggle(move |v| SettingsEvent::About(AboutEvent::ToggleAutoCheckUpdates(v)))
-        .size(18);
-
-    let auto_check_label = text(lang.tr("Automatically check for new versions on startup"))
-        .size(13)
-        .color(color_text_strong());
-
-    let auto_check_row =
-        row![auto_check, Space::new().width(8), auto_check_label].align_y(Alignment::Center);
-
-    // ── Layout ─────────────────────────────────────────────────────
-    scrollable(
-        column![
-            logo,
-            Space::new().height(16),
-            name,
-            Space::new().height(8),
-            version,
-            Space::new().height(8),
-            homepage_btn,
-            Space::new().height(24),
-            update_row,
-            Space::new().height(16),
-            auto_check_row,
-        ]
-        .align_x(Alignment::Center)
-        .width(Length::Fill)
-        .spacing(0)
-        .padding(padding::right(24)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .boxed()
-}
-
-/// Link button style: muted by default, primary color on hover.
-fn link_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered);
-    button::Style {
-        text_color: if hovered {
-            color_accent()
-        } else {
-            color_muted()
-        },
-        border: iced::Border {
-            radius: 0.0.into(),
-            ..iced::Border::default()
-        },
-        ..button::Style::default()
-    }
+    v_flex()
+        .w_full()
+        .gap_4()
+        .child(settings_heading(lang.tr("About")))
+        .child(div().w_full().flex().justify_center().child(header_col))
+        .child(
+            GroupBox::new()
+                .id("settings-about-updates")
+                .title(lang.tr("Updates"))
+                .outline()
+                .w_full()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(check_btn)
+                                .child(update_status),
+                        )
+                        .child(auto_check),
+                ),
+        )
+        .into_any_element()
 }
 
 // ── Update ─────────────────────────────────────────────────────────

@@ -6,14 +6,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use iced::Task;
-
 use crabot::HashSetExt;
 use crabot::model::ModelList;
 use crabot::session::{Session, SessionOptions};
 use crabot::user::WorkMode;
 
-use crate::app::{App, Message, PromptWorkspaceState, ToolState};
+use crate::app::task::AppTask;
+use crate::app::{App, PromptWorkspaceState, ToolState};
 
 /// Left-pane options for one session request.
 #[derive(Debug, Clone)]
@@ -236,16 +235,13 @@ impl App {
     }
 
     /// Make `pos` the viewing tab and restore its session's options.
-    pub(crate) fn set_viewing(&mut self, pos: usize) -> Task<Message> {
-        if self.conversation.viewing != pos {
-            self.conversation.hovered_dialog = None;
-        }
+    pub(crate) fn set_viewing(&mut self, pos: usize) -> AppTask {
         self.conversation.viewing = pos;
         self.apply_prompt_options()
     }
 
     /// Load the viewing tab's recorded options into the live left-pane state.
-    fn apply_prompt_options(&mut self) -> Task<Message> {
+    fn apply_prompt_options(&mut self) -> AppTask {
         let options = self.committed_options(self.conversation.viewing);
         let workspace = options.workspace.clone();
         // Switch first, then apply the toggles so the scans cannot win.
@@ -256,7 +252,7 @@ impl App {
             // Refresh AGENTS.md without changing its toggle.
             crate::system::scan_workspace_content(workspace, None)
         } else {
-            Task::none()
+            AppTask::none()
         };
 
         self.prompt.restore(&options);
@@ -267,7 +263,7 @@ impl App {
         let tree_task = if self.prompt.files.expanded && self.prompt.files.tree.is_empty() {
             crate::app::prompt::request_files_tree(self)
         } else {
-            Task::none()
+            AppTask::none()
         };
         workspace_task
             .chain(tree_task)
@@ -296,14 +292,13 @@ impl PromptWorkspaceState {
         // Dropdowns never stay open across tabs.
         self.skills_menu_expanded = false;
         self.recipe_dropdown_expanded = false;
-        self.attachment_menu_expanded = false;
     }
 }
 
 /// Start discovery for enabled MCP servers that lack a live connection.
-fn connect_missing_mcp_servers(app: &mut App) -> Task<Message> {
+fn connect_missing_mcp_servers(app: &mut App) -> AppTask {
     let servers: Vec<String> = app.tools.enabled_mcp_servers.iter().cloned().collect();
-    Task::batch(
+    AppTask::batch(
         servers
             .into_iter()
             .map(|server| app.tools.ensure_connection(&server, false)),

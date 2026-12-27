@@ -80,4 +80,7 @@ pub static TABLE: &[(&str, &str)] = &[
         "无可对比内容——快照或文件已不存在",
     ),
     ("Diff task failed: {e}", "对比任务失败：{e}"),
+    // ── right pane labels ──
+    ("Context:", "上下文："),
+    ("Session Info", "会话信息"),
 ];

@@ -1,17 +1,22 @@
-use iced::{
-    Alignment, Element, Length, Widget as _,
-    widget::{column, container, row, text, text_input, toggler},
-};
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::form::{Field, Form};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::{AnyElement, App as GpuiApp, Styled as _, WeakEntity, Window, div, px};
 
 use super::{
-    SettingsEvent, SettingsState, SettingsTab, form_card_style, hint, section_header, section_title,
+    SettingsEvent, SettingsState, SettingsTab, hint_label, settings_event_message, settings_input,
 };
-use crate::views::model_config::ProviderEntry;
-use crate::views::styles::styled_pick_list;
-use crate::views::theme::color_muted;
+use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
+use crate::widgets::on_bool_message;
 use crabot::i18n::Lang;
-use crabot::model::{Model, ModelConfig, TaskTier};
+use crabot::model::{ModelConfig, TaskTier};
 use crabot::tools::ToolLimits;
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::IntoElement as _;
+use gpui_kit::ParentElement as _;
 
 // ── Events ──────────────────────────────────────────────────────────
 
@@ -45,7 +50,7 @@ pub(crate) enum BuiltinToolsEvent {
 // ── Tool-limit fields ──────────────────────────────────────────────
 
 /// Identifies one numeric field of [`ToolLimits`] being edited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ToolLimitField {
     CommandTimeoutMs,
     MaxCommandTimeoutMs,
@@ -83,7 +88,7 @@ impl ToolLimitField {
         ToolLimitField::McpCallTimeoutMs,
     ];
 
-    fn label(self, lang: Lang) -> &'static str {
+    pub(crate) fn label(self, lang: Lang) -> &'static str {
         match self {
             ToolLimitField::CommandTimeoutMs => lang.tr("bash timeout (ms)"),
             ToolLimitField::MaxCommandTimeoutMs => lang.tr("bash max timeout (ms)"),
@@ -246,293 +251,256 @@ where
 
 // ── Page ───────────────────────────────────────────────────────────
 
-pub(super) fn builtin_tools_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+pub(super) fn builtin_tools_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    _cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    let header = section_header(lang.tr("Builtin Tools"));
-
-    column![
-        header,
-        agent_card(state),
-        network_card(state),
-        tool_limits_card(state),
-        task_models_card(state),
-        super::save_action_row(
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(super::settings_heading(lang.tr("Builtin Tools")))
+        .child(agent_card(state, bindings))
+        .child(network_card(state, root))
+        .child(tool_limits_card(state, bindings))
+        .child(task_models_card(state, root, bindings, lang))
+        .child(super::save_action_row(
             state,
             SettingsTab::BuiltinTools,
             SettingsEvent::BuiltinTools(BuiltinToolsEvent::SaveBuiltinTools),
-        ),
-    ]
-    .spacing(6)
-    .boxed()
+            root,
+        ))
+        .into_any_element()
 }
 
-// ── Agent card ─────────────────────────────────────────────────────
-
-/// Labeled numeric-setting row: label + input + muted hint.
-fn setting_row<'a>(
-    label: &'static str,
-    input: Element<'a, SettingsEvent>,
-    hint: &'static str,
-) -> Element<'a, SettingsEvent> {
-    row![text(label).size(13).width(180.0), input, super::hint(hint),]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .boxed()
-}
-
-/// Numeric text input bound to a settings field.
-fn num_input<'a>(
-    placeholder: &'static str,
-    value: &'a str,
-    on_input: impl Fn(String) -> SettingsEvent + 'a,
-) -> Element<'a, SettingsEvent> {
-    text_input(placeholder, value)
-        .on_input(on_input)
-        .width(Length::Fixed(110.0))
-        .padding(2)
-        .size(13)
-        .boxed()
-}
-
-fn agent_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
+fn agent_card(state: &SettingsState, bindings: &Bindings) -> GroupBox {
     let lang = state.language;
-    container(
-        column![
-            section_title(lang.tr("Agent")),
-            setting_row(
+    GroupBox::new()
+        .id("settings-builtin-agent")
+        .outline()
+        .title(lang.tr("Agent"))
+        .child(
+        Form::vertical()
+            .child(numeric_field(
+                FieldKey::MaxIterations,
                 lang.tr("Max iterations"),
-                num_input("100", &state.working_max_iterations, move |v| {
-                    SettingsEvent::BuiltinTools(BuiltinToolsEvent::EditMaxIterations(v))
-                },),
                 lang.tr("Tool-calling rounds before the agent gives up."),
-            ),
-            setting_row(
+                bindings,
+            ))
+            .child(numeric_field(
+                FieldKey::TaskMaxConcurrency,
                 lang.tr("Max concurrent sub-agents"),
-                num_input("5", &state.working_task_max_concurrency, move |v| {
-                    SettingsEvent::BuiltinTools(BuiltinToolsEvent::EditTaskMaxConcurrency(v))
-                },),
                 lang.tr(
-                    "Sub-agents the task tool runs at once; extra spawns wait in the Task Queue."
+                    "Sub-agents the task tool runs at once; extra spawns wait in the Task Queue.",
                 ),
-            ),
-            setting_row(
+                bindings,
+            ))
+            .child(numeric_field(
+                FieldKey::FillRatioThreshold,
                 lang.tr("Renew threshold (%)"),
-                num_input("25", &state.working_fill_ratio_threshold, move |v| {
-                    SettingsEvent::BuiltinTools(BuiltinToolsEvent::EditFillRatioThreshold(v))
-                },),
                 lang.tr("Context fill ratio that triggers a renew reminder."),
-            ),
-            setting_row(
+                bindings,
+            ))
+            .child(numeric_field(
+                FieldKey::StreamStallTimeout,
                 lang.tr("Stream stall timeout (s)"),
-                num_input("120", &state.working_stream_stall_timeout, move |v| {
-                    SettingsEvent::BuiltinTools(BuiltinToolsEvent::EditStreamStallTimeout(v))
-                },),
                 lang.tr(
-                    "Seconds with no stream data or response headers before giving up. 0 = off."
+                    "Seconds with no stream data or response headers before giving up. 0 = off.",
                 ),
-            ),
-        ]
-        .spacing(4),
+                bindings,
+            )),
     )
-    .padding([8, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
 }
 
-// ── Network card ──────────────────────────────────────────────────
+#[track_caller]
+fn numeric_field(key: FieldKey, label: &str, hint: &str, bindings: &Bindings) -> Field {
+    Field::new().label(label.to_string()).child(
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(160.0))
+                    .children(settings_input(&key, bindings, label)),
+            )
+            .child(hint_label(hint)),
+    )
+}
 
-/// One proxy toggle row: toggler + muted hint.
-fn proxy_toggle_row(
+fn network_card(state: &SettingsState, root: &WeakEntity<AppView>) -> GroupBox {
+    let lang = state.language;
+    GroupBox::new()
+        .id("settings-builtin-network")
+        .outline()
+        .title(lang.tr("Network"))
+        .child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(hint_label(lang.tr("Takes effect on restart.")))
+                .child(proxy_toggle(
+                    "proxy-llm",
+                    state.working_use_system_proxy_llm,
+                    lang.tr("LLM traffic via system proxy"),
+                    lang.tr("Windows system proxy; HTTP(S)_PROXY env elsewhere."),
+                    root,
+                    BuiltinToolsEvent::ToggleUseSystemProxyLlm,
+                ))
+                .child(proxy_toggle(
+                    "proxy-tools",
+                    state.working_use_system_proxy_tools,
+                    lang.tr("Tools traffic via system proxy"),
+                    lang.tr("Fetch, custom HTTP tools, bash curl/wget, and child processes."),
+                    root,
+                    BuiltinToolsEvent::ToggleUseSystemProxyTools,
+                )),
+        )
+}
+
+#[track_caller]
+fn proxy_toggle(
+    id: &'static str,
     enabled: bool,
     label: &'static str,
     hint: &'static str,
-    on_toggle: fn(bool) -> BuiltinToolsEvent,
-) -> Element<'static, SettingsEvent> {
-    row![
-        toggler(enabled)
-            .label(label)
-            .text_size(12)
-            .on_toggle(move |v| SettingsEvent::BuiltinTools(on_toggle(v)))
-            .style(crate::views::primary_toggler),
-        super::hint(hint),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .boxed()
+    root: &WeakEntity<AppView>,
+    make: fn(bool) -> BuiltinToolsEvent,
+) -> impl gpui_kit::IntoElement {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .items_center()
+        .child(
+            Switch::new(id)
+                .checked(enabled)
+                .label(label)
+                .accessibility_label(label)
+                .on_change(on_bool_message(root, move |v| {
+                    settings_event_message(make(v))
+                })),
+        )
+        .child(hint_label(hint))
 }
 
-fn network_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
+fn limit_row(state: &SettingsState, field: ToolLimitField, bindings: &Bindings) -> Field {
     let lang = state.language;
-    container(
-        column![
-            row![
-                section_title(lang.tr("Network")),
-                iced::widget::Space::new().width(Length::Fill),
-                hint(lang.tr("Takes effect on restart.")),
-            ]
-            .align_y(Alignment::Center),
-            proxy_toggle_row(
-                state.working_use_system_proxy_llm,
-                lang.tr("LLM traffic via system proxy"),
-                lang.tr("Windows system proxy; HTTP(S)_PROXY env elsewhere."),
-                BuiltinToolsEvent::ToggleUseSystemProxyLlm,
-            ),
-            proxy_toggle_row(
-                state.working_use_system_proxy_tools,
-                lang.tr("Tools traffic via system proxy"),
-                lang.tr("Fetch, custom HTTP tools, bash curl/wget, and child processes."),
-                BuiltinToolsEvent::ToggleUseSystemProxyTools,
-            ),
-        ]
-        .spacing(6),
-    )
-    .padding([8, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
+    let key = FieldKey::ToolLimit(field);
+    Field::new()
+        .label(field.label(lang))
+        .child(
+            div()
+                .w(px(110.0))
+                .children(settings_input(&key, bindings, field.label(lang))),
+        )
 }
 
-// ── Tool limits card ───────────────────────────────────────────────
-
-fn limit_row(state: &SettingsState, field: ToolLimitField) -> Element<'_, SettingsEvent> {
-    let lang = state.language;
-    let value = state.working_tool_limits.get(field);
-    let input = num_input("", value, move |v| {
-        SettingsEvent::BuiltinTools(BuiltinToolsEvent::EditToolLimit(field, v))
-    });
-    row![text(field.label(lang)).size(13).width(180.0), input,]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .boxed()
-}
-
-fn tool_limits_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
-    // Two columns, each holding one related group stacked vertically:
-    // left = bash / truncation / read, right = find+search / fetch / mcp.
+fn tool_limits_card(state: &SettingsState, bindings: &Bindings) -> GroupBox {
     let lang = state.language;
     let (left_fields, right_fields) = ToolLimitField::ALL.split_at(8);
     let column_rows = |fields: &[ToolLimitField]| {
-        column(fields.iter().copied().map(|f| limit_row(state, f)))
-            .spacing(3)
-            .width(Length::FillPortion(1))
+        fields
+            .iter()
+            .copied()
+            .fold(v_flex().flex_1().min_w_0().gap_1(), |col, f| {
+                col.child(limit_row(state, f, bindings))
+            })
     };
-
-    container(
-        column![
-            section_title(lang.tr("Tool Limits")),
-            row![column_rows(left_fields), column_rows(right_fields)].spacing(12),
-        ]
-        .spacing(4),
-    )
-    .padding([8, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
+    GroupBox::new()
+        .id("settings-builtin-tool-limits")
+        .outline()
+        .title(lang.tr("Tool Limits"))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(column_rows(left_fields))
+                .child(column_rows(right_fields)),
+        )
 }
 
-// ── Sub-agent task models card ─────────────────────────────────────
-
-fn task_models_card<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let providers: Vec<ProviderEntry> = state
-        .working_models
-        .providers
-        .iter()
-        .map(|(id, p)| ProviderEntry {
-            id: id.clone(),
-            name: p.name.clone(),
-        })
-        .collect();
-
-    let rows: Vec<Element<'a, SettingsEvent>> = TaskTier::ALL
+fn task_models_card(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    lang: Lang,
+) -> GroupBox {
+    let no_providers = state.working_models.providers.is_empty();
+    let rows = TaskTier::ALL
         .into_iter()
-        .map(|tier| tier_row(state, tier, providers.clone()))
-        .collect();
-
-    container(
-        column![
-            section_title(lang.tr("Sub-agent Models")),
-            text(lang.tr(
-                "Models used by the task tool per difficulty tier. Inherit uses the parent session's model."
-            ))
-            .size(11)
-            .color(color_muted()),
-            column(rows).spacing(3),
-        ]
-        .spacing(4),
-    )
-    .padding([8, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
+        .fold(v_flex().w_full().gap_2(), |col, tier| {
+            col.child(
+                div()
+                    .id(("task-tier-row", tier as usize))
+                    .w_full()
+                    .child(tier_row(state, tier, root, bindings, no_providers)),
+            )
+        });
+    GroupBox::new()
+        .id("settings-builtin-task-models")
+        .outline()
+        .title(lang.tr("Sub-agent Models"))
+        .child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(hint_label(lang.tr(
+                    "Models used by the task tool per difficulty tier. Inherit uses the parent session's model.",
+                )))
+                .child(rows),
+        )
 }
 
-fn tier_row<'a>(
-    state: &'a SettingsState,
+fn tier_row(
+    state: &SettingsState,
     tier: TaskTier,
-    providers: Vec<ProviderEntry>,
-) -> Element<'a, SettingsEvent> {
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    no_providers: bool,
+) -> impl gpui_kit::IntoElement {
+    let lang = state.language;
     let cfg = state.working_task_models.get_config(tier);
     let inherit = cfg.is_empty();
-    let no_providers = providers.is_empty();
-    let lang = state.language;
-
-    let pickers: Element<'a, SettingsEvent> = if inherit {
-        text(lang.tr("Inherit parent model"))
-            .size(12)
-            .color(color_muted())
-            .boxed()
+    let mut toggle = Switch::new(("task-inherit", tier as usize))
+        .checked(if no_providers { true } else { inherit })
+        .label(lang.tr("Inherit"))
+        .accessibility_label(lang.tr("Inherit"));
+    if no_providers {
+        toggle = toggle.disabled(true);
     } else {
-        let selected_provider = providers.iter().find(|e| e.id == cfg.provider_id).cloned();
-        let models: Vec<Model> = state
-            .working_models
-            .providers
-            .get(&cfg.provider_id)
-            .map(|p| p.models.clone())
-            .unwrap_or_default();
-        let selected_model = state.working_models.get_model(cfg).cloned();
-        row![
-            styled_pick_list(providers, selected_provider, move |e| {
-                SettingsEvent::BuiltinTools(BuiltinToolsEvent::TaskModelSelectProvider(tier, e.id))
-            })
-            .width(Length::Fill),
-            styled_pick_list(models, selected_model, move |m: Model| {
-                SettingsEvent::BuiltinTools(BuiltinToolsEvent::TaskModelSelectModel(tier, m.id))
-            })
-            .width(Length::Fill),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .boxed()
+        toggle = toggle.on_change(on_bool_message(root, move |v| {
+            settings_event_message(BuiltinToolsEvent::TaskModelInherit(tier, v))
+        }));
+    }
+
+    let pickers: AnyElement = if inherit || no_providers {
+        hint_label(lang.tr("Inherit parent model")).into_any_element()
+    } else {
+        let mut row = h_flex().flex_1().min_w_0().gap_2();
+        if let Some(select) = super::settings_select(&SelectKey::TaskProvider(tier), bindings) {
+            row = row.child(div().flex_1().min_w_0().child(select));
+        }
+        if let Some(select) = super::settings_select(&SelectKey::TaskModel(tier), bindings) {
+            row = row.child(div().flex_1().min_w_0().child(select));
+        }
+        row.into_any_element()
     };
 
-    let toggle: Element<'a, SettingsEvent> = if no_providers {
-        // Nothing to pick without a provider — lock the toggle ON.
-        toggler(true)
-            .label(lang.tr("Inherit"))
-            .text_size(12)
-            .style(crate::views::primary_toggler)
-            .boxed()
-    } else {
-        toggler(inherit)
-            .label(lang.tr("Inherit"))
-            .text_size(12)
-            .on_toggle(move |v| {
-                SettingsEvent::BuiltinTools(BuiltinToolsEvent::TaskModelInherit(tier, v))
-            })
-            .style(crate::views::primary_toggler)
-            .boxed()
-    };
-
-    row![
-        text(lang.tr(tier.label())).size(13).width(60.0),
-        toggle,
-        container(pickers).width(Length::Fill),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .boxed()
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .w(px(64.0))
+                .flex_shrink_0()
+                .child(Label::new(lang.tr(tier.label()))),
+        )
+        .child(toggle)
+        .child(div().flex_1().min_w_0().child(pickers))
 }
 
 // ── Update ─────────────────────────────────────────────────────────

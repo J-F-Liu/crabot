@@ -191,7 +191,7 @@ pub fn show(frames: Vec<Frame>, cancel: &CancellationToken) -> Result<Option<Not
     }
 }
 
-/// A monitor in native screen units and `iced` logical pixels.
+/// A monitor in native screen units and window-manager logical pixels.
 struct Screen {
     native: Rect,
     logical: Rect,
@@ -218,7 +218,7 @@ fn screen(monitor: &Monitor) -> Option<Screen> {
     if !native.is_usable() {
         return None;
     }
-    // `iced` places windows in logical pixels; macOS points already are.
+    // GPUI places windows in logical pixels; macOS points already are.
     let logical_scale = if cfg!(target_os = "macos") {
         1.0
     } else {

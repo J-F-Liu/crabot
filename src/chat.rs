@@ -16,194 +16,18 @@ use crate::user::{AttachmentKind, UserAttachment, WorkMode};
 // ── TextContent ──────────────────────────────────────────────────────
 
 /// Plain-text message content (User or Assistant role).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TextContent {
     pub content: String,
     pub reasoning: Option<String>,
-    /// Cached parsed Markdown for the text content.
-    pub content_md: Option<Box<MarkdownContent>>,
-    /// Cached parsed Markdown for the reasoning text (if any).
-    pub reasoning_md: Option<Box<MarkdownContent>>,
+    /// Prepared Markdown source when `content` renders as Markdown, else `None`.
+    pub content_md: Option<String>,
+    /// Prepared Markdown source for `reasoning` when it renders as Markdown.
+    pub reasoning_md: Option<String>,
     /// Whether `content` renders verbatim; see [`is_plain_text`].
     pub content_plain: bool,
     /// Whether `reasoning` renders verbatim.
     pub reasoning_plain: bool,
-}
-
-impl Clone for TextContent {
-    fn clone(&self) -> Self {
-        let mut cloned = Self {
-            content: self.content.clone(),
-            reasoning: self.reasoning.clone(),
-            ..Default::default()
-        };
-        cloned.refresh_md_cache();
-        cloned
-    }
-}
-
-/// One math formula extracted before iced parses the Markdown.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MathFormula {
-    /// TeX source without the surrounding `$` delimiters.
-    pub source: String,
-    /// Whether the formula used `$$...$$` display delimiters.
-    pub display: bool,
-    marker: String,
-}
-
-/// Match of an internal math marker in a styled Markdown text span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MarkerMatch {
-    /// Byte start of the marker in the searched text.
-    pub start: usize,
-    /// Byte end of the marker in the searched text.
-    pub end: usize,
-    /// Index into [`MarkdownContent::math`].
-    pub formula: usize,
-}
-
-const MATH_MARKER_END: &str = "\u{E002}";
-const MATH_MARKER_START: char = '\u{E000}';
-const MATH_MARKER_VERSION: char = '\u{E010}';
-const MATH_MARKER_SEP: char = '\u{E011}';
-const MATH_MARKER_PREFIX_END: char = '\u{E001}';
-const MATH_MARKER_DIGIT_START: u32 = 0xE100;
-
-fn marker_prefix(number: usize) -> String {
-    let mut prefix = String::from_iter([MATH_MARKER_START, MATH_MARKER_VERSION]);
-    encode_marker_number(number, &mut prefix);
-    prefix.push(MATH_MARKER_SEP);
-    prefix.push(MATH_MARKER_PREFIX_END);
-    prefix
-}
-
-fn marker_for(prefix: &str, index: usize) -> String {
-    let mut marker = prefix.to_owned();
-    encode_marker_number(index, &mut marker);
-    marker.push_str(MATH_MARKER_END);
-    marker
-}
-
-/// Encode digits as private-use characters so search queries cannot match markers.
-fn encode_marker_number(number: usize, out: &mut String) {
-    out.extend(number.to_string().bytes().map(|digit| {
-        char::from_u32(MATH_MARKER_DIGIT_START + u32::from(digit - b'0'))
-            .expect("private-use digit is a valid scalar")
-    }));
-}
-
-fn decode_marker_number(text: &str) -> Option<usize> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut value = 0usize;
-    for ch in text.chars() {
-        let code = ch as u32;
-        if !(MATH_MARKER_DIGIT_START..=MATH_MARKER_DIGIT_START + 9).contains(&code) {
-            return None;
-        }
-        value = value
-            .checked_mul(10)?
-            .checked_add((code - MATH_MARKER_DIGIT_START) as usize)?;
-    }
-    Some(value)
-}
-
-/// Parsed Markdown with math formulas replaced by private markers for iced.
-///
-/// iced's Markdown widget does not preserve pulldown-cmark math events, so the
-/// formulas are swapped for text markers here and rendered by the viewer.
-#[derive(Debug)]
-pub struct MarkdownContent {
-    content: iced::widget::markdown::Content,
-    formulas: Vec<MathFormula>,
-    marker_prefix: String,
-}
-
-impl MarkdownContent {
-    /// Prepare raw Markdown for the viewer and extract its math formulas.
-    pub fn from_markdown(text: &str) -> Self {
-        Self::parse(&markdown_source(text))
-    }
-
-    /// Parse already-prepared viewer Markdown and extract its formulas.
-    ///
-    /// Prefer [`from_markdown`](Self::from_markdown) for raw message text.
-    pub fn parse(source: &str) -> Self {
-        let marker_prefix = (0usize..)
-            .map(marker_prefix)
-            .find(|prefix| !source.contains(prefix.as_str()))
-            .expect("a finite source has an unused marker prefix");
-
-        let mut formulas = Vec::new();
-        let mut marked = String::with_capacity(source.len());
-        let mut cursor = 0usize;
-        for (event, range) in Parser::new_ext(source, markdown_options()).into_offset_iter() {
-            let (formula_source, display) = match event {
-                Event::InlineMath(formula) => (formula, false),
-                Event::DisplayMath(formula) => (formula, true),
-                _ => continue,
-            };
-            if range.start < cursor {
-                continue;
-            }
-            let marker = marker_for(&marker_prefix, formulas.len());
-            marked.push_str(&source[cursor..range.start]);
-            marked.push_str(&marker);
-            formulas.push(MathFormula {
-                source: formula_source.into_string(),
-                display,
-                marker,
-            });
-            cursor = range.end;
-        }
-        marked.push_str(&source[cursor..]);
-        Self {
-            content: iced::widget::markdown::Content::parse(&marked),
-            formulas,
-            marker_prefix,
-        }
-    }
-
-    /// Parsed iced Markdown items.
-    pub fn items(&self) -> &[iced::widget::markdown::Item] {
-        self.content.items()
-    }
-
-    /// Formulas extracted from the Markdown source, in document order.
-    pub fn math(&self) -> &[MathFormula] {
-        &self.formulas
-    }
-
-    /// Locate the next internal math marker in `text` at or after `from`.
-    pub fn find_marker(&self, text: &str, from: usize) -> Option<MarkerMatch> {
-        let mut search = from;
-        while let Some(relative) = text.get(search..)?.find(&self.marker_prefix) {
-            let start = search + relative;
-            let digits_start = start + self.marker_prefix.len();
-            let digits_len = text.get(digits_start..)?.find(MATH_MARKER_END)?;
-            let end = digits_start + digits_len + MATH_MARKER_END.len();
-            if let Some(digits) = text.get(digits_start..digits_start + digits_len)
-                && let Some(index) = decode_marker_number(digits)
-                && let Some(formula) = self.formulas.get(index)
-                && formula.marker == text[start..end]
-            {
-                return Some(MarkerMatch {
-                    start,
-                    end,
-                    formula: index,
-                });
-            }
-            search = start + self.marker_prefix.len();
-        }
-        None
-    }
-}
-
-/// Linkify URLs and parse the result as math-aware Markdown.
-fn markdown_content(text: &str) -> Box<MarkdownContent> {
-    Box::new(MarkdownContent::from_markdown(text))
 }
 
 /// Byte ranges of the GFM table source lines in `text`.
@@ -339,37 +163,37 @@ fn is_escaped(text: &str, pos: usize) -> bool {
 }
 
 impl TextContent {
-    /// Create a new text content, parsing markdown caches immediately.
+    /// Create a new text content, preparing its Markdown source immediately.
     pub fn new(content: String, reasoning: Option<String>) -> Self {
         let mut tc = Self {
             content,
             reasoning,
             ..Default::default()
         };
-        if !tc.content.is_empty() || tc.reasoning.is_some() {
-            tc.refresh_md_cache();
-        }
+        tc.refresh_md_cache();
         tc
     }
 
-    /// Refresh the Markdown and plain-text caches from the raw text.
+    /// Refresh the prepared Markdown source and plain-text flags from the raw text.
     pub fn refresh_md_cache(&mut self) {
         self.content_plain = is_plain_text(&self.content);
-        self.content_md = Some(markdown_content(&self.content));
+        self.content_md = (!self.content_plain).then(|| markdown_source(&self.content));
         self.reasoning_plain = self.reasoning.as_deref().is_some_and(is_plain_text);
-        self.reasoning_md = self.reasoning.as_deref().map(markdown_content);
-    }
-
-    /// Parsed Markdown for the content when it renders as Markdown, not plain text.
-    pub fn content_markdown(&self) -> Option<&MarkdownContent> {
-        self.content_md.as_deref().filter(|_| !self.content_plain)
-    }
-
-    /// Parsed Markdown for the reasoning when it renders as Markdown, not plain text.
-    pub fn reasoning_markdown(&self) -> Option<&MarkdownContent> {
-        self.reasoning_md
+        self.reasoning_md = self
+            .reasoning
             .as_deref()
             .filter(|_| !self.reasoning_plain)
+            .map(markdown_source);
+    }
+
+    /// Prepared Markdown source when it renders as Markdown, not plain text.
+    pub fn content_markdown(&self) -> Option<&str> {
+        self.content_md.as_deref()
+    }
+
+    /// Prepared Markdown source for reasoning when it renders as Markdown.
+    pub fn reasoning_markdown(&self) -> Option<&str> {
+        self.reasoning_md.as_deref()
     }
 }
 
@@ -762,7 +586,7 @@ static LINK_FINDER: LazyLock<LinkFinder> = LazyLock::new(|| {
     finder
 });
 
-/// Markdown parser options matching the iced renderer.
+/// Markdown parser options for preprocessing, plain-text and export helpers.
 pub fn markdown_options() -> Options {
     Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS

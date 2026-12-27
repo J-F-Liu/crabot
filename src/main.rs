@@ -2,55 +2,47 @@
 // for `println!`/`eprintln!` output during development.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use gpui_kit::{AppContext as _, AsyncApp};
 mod acp;
 mod app;
-mod fonts;
+mod app_view;
 mod llm;
+mod notice;
 mod system;
 mod views;
 mod widgets;
 
-use app::App;
-use crabot::{model, setup, tools};
-use iced::{Point, Size};
+use std::sync::Arc;
+use std::time::Duration;
 
-// Re-export items that view modules access via `crate::*`.
-pub(crate) use app::session_state::{AskAction, AskRequest};
-pub(crate) use app::{
-    CenterPaneEvent, ConversationEvent, FocusedTarget, LeftPaneEvent, OverlayEvent, PromptEvent,
-    RightPaneEvent, ToolEvent,
-};
+use gpui_kit::WindowOptions;
+use gpui_kit::{Bounds, WindowBounds, point, px, size};
 
-use crate::views::theme::MIN_W;
+use app::task;
+use app_view::AppView;
+use crabot::setup;
+pub(crate) use crabot::{model, tools};
 
-/// Map a stored backend name to an iced [`Backend`], keeping legacy names working.
-fn parse_backend(backend: &str) -> iced::Backend {
-    let value = backend.trim();
-    match value.to_ascii_lowercase().as_str() {
-        "" | "auto" => iced::Backend::Best,
-        "wgpu" => iced::Backend::Hardware(iced::backend::Api::Best),
-        // Legacy software renderer names.
-        "tiny_skia" | "tiny-skia" | "software" | "vello-cpu" | "vello_cpu" => {
-            iced::Backend::Software
-        }
-        _ => iced::Backend::Custom(value.to_owned()),
-    }
-}
+use views::icons::AppAssets;
 
-pub fn main() -> iced::Result {
+/// Open GPUI platform application with default component theme.
+pub fn main() {
     let _log_guard = setup::init_logging();
     // Must precede any HTTP client: reqwest is built with `rustls-no-provider`.
     setup::install_crypto_provider();
     // Seed defaults before loading settings, or the first launch misses them.
     setup::ensure_default_files();
+
+    // Multi-thread Tokio runtime lives on `main` stack across GPUI's event loop.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    task::set_tokio_handle(runtime.handle().clone());
+
     let saved = crabot::settings::Settings::load();
-    let backend = parse_backend(&saved.iced_backend);
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        iced_backend = %saved.iced_backend,
-        "crabot starting"
-    );
-    fonts::load_system_fonts();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "crabot starting");
+
     // Name the app in tool HTTP User-Agents before any client is built.
     tools::set_app_title(crabot::app_title());
     // Apply system-proxy settings before any HTTP client is built.
@@ -58,46 +50,67 @@ pub fn main() -> iced::Result {
         saved.use_system_proxy_for_llm,
         saved.use_system_proxy_for_tools,
     );
-    let size = Size::new(
-        saved.window_size.0.max(MIN_W),
-        saved.window_size.1.max(200.0),
-    );
-    let position =
-        iced::window::Position::Specific(Point::new(saved.window_pos.0, saved.window_pos.1));
+
     let icon = setup::ASSETS.get_file("images/icon.ico").and_then(|f| {
-        // iced's `image` feature is off, so decode the ICO with our own `image` crate.
-        let rgba = image::load_from_memory_with_format(f.contents(), image::ImageFormat::Ico)
-            .ok()?
-            .to_rgba8();
-        let (width, height) = (rgba.width(), rgba.height());
-        iced::window::icon::from_rgba(rgba.into_raw(), width, height).ok()
+        image::load_from_memory_with_format(f.contents(), image::ImageFormat::Ico)
+            .ok()
+            .map(|img| Arc::new(img.to_rgba8()))
     });
-    let window = iced::window::Settings {
-        size,
-        position,
-        exit_on_close_request: false,
+
+    let min_w = app::MIN_PANE_WIDTH * 2.0 + 320.0;
+    let min_h = 520.0;
+    let w = saved.window_size.0.max(min_w);
+    let h = saved.window_size.1.max(min_h);
+    let x = saved.window_pos.0;
+    let y = saved.window_pos.1;
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(x), px(y)),
+            size(px(w), px(h)),
+        ))),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some(crabot::app_title().into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(min_w), px(min_h))),
+        app_id: Some("crabot".to_string()),
         icon,
         ..Default::default()
     };
-    iced::daemon(
-        move || App::boot(saved.clone(), window.clone()),
-        App::update,
-        App::view,
-    )
-    .settings(iced::Settings {
-        backend,
-        ..Default::default()
-    })
-    .subscription(App::subscription)
-    .theme(|state: &App, _window| Some(state.layout.theme.clone()))
-    .style(App::style)
-    .title(|state: &App, window| {
-        if window == state.main_window {
-            crabot::app_title().to_string()
-        } else {
-            String::new()
-        }
-    })
-    .antialiasing(true)
-    .run()
+
+    gpui_kit::application()
+        .with_assets(AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            app_view::bind_workspace_keys(cx);
+
+            let saved_for_view = saved.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let open_task = cx.update(|cx| {
+                    gpui_kit::open_window(options, cx, move |window, cx| {
+                        // Probe real backend (X11/XWayland vs Wayland) for screen notice support.
+                        let supported = app::notice::supports_overlay(window);
+                        crabot::tools::notice::set_overlay_supported(supported);
+                        window.set_window_title(crabot::app_title());
+                        cx.new(|cx| AppView::new(saved_for_view, window, cx))
+                    })
+                });
+                if let Err(error) = open_task.await {
+                    // `open_window` failure neither removes any window nor quits the app;
+                    // report it and quit so the event loop does not run with no window.
+                    tracing::error!(error = %error, "failed to open main window");
+                    let _ = rfd::AsyncMessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title(crabot::app_title())
+                        .set_description(format!("Failed to open the main window:\n{error}"))
+                        .show()
+                        .await;
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
+
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }

@@ -112,22 +112,17 @@ impl AttachmentKind {
         }
     }
 
-    /// Open the native file picker filtered to this attachment kind.
-    pub async fn pick_files(self, title: String) -> Option<Vec<PathBuf>> {
+    /// Native async file picker filtered to this attachment kind.
+    ///
+    /// Callers attach the parent window before `.pick_files()`.
+    pub fn file_dialog(self, title: &str) -> rfd::AsyncFileDialog {
         let dialog = rfd::AsyncFileDialog::new().set_title(title);
-        let dialog = match self {
+        match self {
             Self::Text => dialog
                 .add_filter("Text files", TEXT_EXTENSIONS)
                 .add_filter("All files", &["*"]),
             Self::Image => dialog.add_filter("Image files", &crate::tools::IMAGE_EXTENSIONS),
-        };
-        let files = dialog.pick_files().await?;
-        Some(
-            files
-                .into_iter()
-                .map(|file| file.path().to_path_buf())
-                .collect(),
-        )
+        }
     }
 }
 

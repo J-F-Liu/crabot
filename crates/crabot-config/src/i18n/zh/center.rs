@@ -96,4 +96,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("client setup failed", "客户端初始化失败"),
     ("max iterations reached", "达到最大迭代次数"),
     ("request failed", "请求失败"),
+    // ── tool result / details labels ──
+    ("Options", "选项"),
+    ("Toggle tool details", "展开/收起工具详情"),
 ];

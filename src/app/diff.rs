@@ -4,9 +4,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use iced::Task;
-
 use super::snapshot::{diff_root, diff_sides};
+use super::task::AppTask;
 use super::{App, Message, spawn_detached};
 use crabot::i18n::Lang;
 
@@ -89,24 +88,24 @@ async fn diff_one(workspace: PathBuf, session_id: String, raw: String, lang: Lan
 }
 
 /// Diff a modified file against its snapshot (right-pane row click).
-pub(crate) fn open_diff(app: &mut App, raw: String) -> Task<Message> {
+pub(crate) fn open_diff(app: &mut App, raw: String) -> AppTask {
     let lang = app.settings.language;
     let number = app.conversation.viewing_tab_number();
     let workspace = app.conversation.viewing().session.workspace.clone();
     let session_id = app.conversation.viewing().session.id.clone();
     if workspace.as_os_str().is_empty() {
         tracing::debug!(path = %raw, "no workspace set, skipping diff");
-        return Task::none();
+        return AppTask::none();
     }
-    Task::perform(diff_one(workspace, session_id, raw, lang), move |outcome| {
+    AppTask::perform(diff_one(workspace, session_id, raw, lang), move |outcome| {
         Message::DiffDone(number, outcome)
     })
 }
 
 /// Surface a diff failure on the owning tab; a success leaves any revert error alone.
-pub(crate) fn diff_done(app: &mut App, number: usize, outcome: DiffOutcome) -> Task<Message> {
+pub(crate) fn diff_done(app: &mut App, number: usize, outcome: DiffOutcome) -> AppTask {
     if let (Some(pos), Err(e)) = (app.conversation.tab_pos(number), outcome) {
         app.conversation.session_tabs[pos].modified_files_error = Some(e);
     }
-    Task::none()
+    AppTask::none()
 }

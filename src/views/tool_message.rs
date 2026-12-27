@@ -1,610 +1,32 @@
-use iced::widget::text::Style as SelectionStyle;
-use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Theme, Widget as _, font, padding,
-    widget::text::IntoFragment,
-    widget::{Space, column, container, rich_text, row, text, text::Wrapping},
-};
+//! GPUI rendering of tool calls, tool results, and the `ask` tool UI.
 
-use super::ASK_INPUT;
-use super::search_highlight::{SearchRef, highlighted_spans};
-use super::styles::{primary_button, secondary_button};
-use super::styles::{sel_default, sel_muted, sel_primary};
-use super::theme::{
-    color_danger_text, color_diff_bg_add, color_diff_bg_del, color_info, color_muted,
-    color_success, color_text_strong, color_tool_accent, color_tool_content_bg,
-    color_tool_content_border,
-};
-use super::tool_view::{self, ArgRow, EditRow, TodoRow, TodoState};
-use crate::app::session_state::ASK_EXTEND_SECS;
-use crate::{AskAction, AskRequest, ConversationEvent};
+use crabot::chat::{Turn, streaming_tool_ids, tool_items};
 use crabot::i18n::Lang;
-use iced::widget::{button, text_input};
+use crabot::user::AttachmentKind;
+use gpui_kit::base::{SelectableText, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::{
+    AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ObjectFit,
+    ParentElement as _, Styled as _, WeakEntity, div, img, px,
+};
 
-/// Rounded box for tool argument rows and result bodies: optional fill plus border.
-fn tool_box_style(background: Option<Color>, border: Color, radius: f32) -> container::Style {
-    container::Style {
-        background: background.map(Into::into),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: radius.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-/// Boxed tool content (ask views, argument rows): fill plus thin border.
-fn tool_content_box(_theme: &Theme) -> container::Style {
-    tool_box_style(
-        Some(color_tool_content_bg()),
-        color_tool_content_border(),
-        4.0,
-    )
-}
-
-/// Boxed tool result body: `background` fill plus a thin border.
-fn tool_result_box(background: Color, border: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| tool_box_style(Some(background), border, 6.0)
-}
-
-/// Shared container style for ask tool views (active and completed).
-fn ask_tool_container<'a>(
-    content: impl iced::Widget<ConversationEvent, iced::Theme, iced::Renderer> + 'a,
-) -> Element<'a, ConversationEvent> {
-    container(content)
-        .padding([10, 14])
-        .style(tool_content_box)
-        .width(Fill)
-        .boxed()
-}
-
-/// Render a list of options with checkmarks.
-/// In interactive mode each option is a clickable `button`; otherwise
-/// options are rendered as read-only selectable text.
-fn ask_option_list<'a>(
-    options: impl IntoIterator<Item = &'a str>,
-    selected: &str,
-    font_scale: f32,
-    interactive: bool,
-) -> Vec<Element<'a, ConversationEvent>> {
-    options
-        .into_iter()
-        .map(|option| {
-            let is_selected = option == selected;
-            let check = if is_selected { "✓" } else { " " };
-            let label: Element<'a, ConversationEvent> = if interactive {
-                button(text(option).size(13.0 * font_scale))
-                    .style(secondary_button)
-                    .on_press(ConversationEvent::AskAction(AskAction::OptionSelected(
-                        option.to_owned(),
-                    )))
-                    .boxed()
-            } else {
-                selectable(option, None)
-                    .size(13.0 * font_scale)
-                    .style(sel_default)
-                    .boxed()
-            };
-            row![
-                text(check).width(16.0 * font_scale).size(13.0 * font_scale),
-                label,
-            ]
-            .align_y(Alignment::Center)
-            .boxed()
-        })
-        .collect()
-}
-
-/// Free-text answer input shared by both ask layouts.
-fn ask_answer_input(input: &str, lang: Lang) -> Element<'static, ConversationEvent> {
-    text_input(lang.tr("Type your answer…"), input.to_string())
-        .id(ASK_INPUT.clone())
-        .on_input(ConversationEvent::AskInputChanged)
-        .on_submit_maybe((!input.is_empty()).then_some(ConversationEvent::AskAction(AskAction::Ok)))
-        .boxed()
-}
-
-/// Interactive response controls for the builtin ask tool.
-pub(crate) fn ask_view<'a>(
-    request: &'a AskRequest,
-    input: &str,
-    custom_input: bool,
-    seconds_left: u64,
-    font_scale: f32,
-    lang: Lang,
-) -> Element<'a, ConversationEvent> {
-    let countdown: Element<'static, ConversationEvent> = row![
-        text(lang.tr("⏳ {seconds_left}s left").replacen(
-            "{seconds_left}",
-            &seconds_left.to_string(),
-            1
-        ),)
-        .size(12.0 * font_scale)
-        .color(color_muted()),
-        button(text(lang.tr("Extend +{} min").replacen(
-            "{}",
-            &(ASK_EXTEND_SECS / 60).to_string(),
-            1
-        ),))
-        .style(secondary_button)
-        // Dead at 0s — the timeout result is already in flight.
-        .on_press_maybe(
-            (seconds_left > 0).then_some(ConversationEvent::AskAction(AskAction::Extend))
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .boxed();
-    let header = row![
-        text(lang.tr("🤖 LLM asks:"))
-            .size(13.0)
-            .color(color_tool_accent()),
-        Space::new().width(Fill),
-        countdown
-    ];
-    let question: Element<'a, ConversationEvent> = selectable(&request.question, None)
-        .style(sel_default)
-        .boxed();
-    let enter_answer = button(text(lang.tr("Enter my answer")))
-        .style(secondary_button)
-        .on_press(ConversationEvent::AskAction(AskAction::EnterAnswer));
-    let you_decide = button(text(lang.tr("You decide")))
-        .style(secondary_button)
-        .on_press(ConversationEvent::AskAction(AskAction::YouDecide));
-    let ok = button(text(lang.tr("Ok")))
-        .style(primary_button)
-        .on_press_maybe((!input.is_empty()).then_some(ConversationEvent::AskAction(AskAction::Ok)));
-    let controls: Element<'a, ConversationEvent> = if request.options.is_empty() {
-        row![ask_answer_input(input, lang), ok, you_decide]
-            .spacing(8)
-            .boxed()
-    } else {
-        let mut options_col = column(ask_option_list(
-            request.options.iter().map(String::as_str),
-            input,
-            font_scale,
-            true,
-        ))
-        .spacing(8);
-        if custom_input {
-            options_col = options_col.push(ask_answer_input(input, lang));
-        }
-        let action_row = row![ok, enter_answer, you_decide]
-            .spacing(8)
-            .padding([4, 16]);
-        column![options_col, action_row].spacing(8).boxed()
-    };
-    ask_tool_container(column![header, question, controls].spacing(8))
-}
-
-/// Completed ask tool result view — shows the question, all options
-/// (with the selected one marked ✓), and the answer without interactive
-/// controls (those only appear during active asking via [`ask_view`]).
-pub(crate) fn ask_result_view<'a>(
-    args: &'a serde_json::Value,
-    result: &'a Result<String, String>,
-    font_scale: f32,
-    lang: Lang,
-) -> Element<'a, ConversationEvent> {
-    let question = args
-        .get("question")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let options: Vec<&str> = args
-        .get("options")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-
-    let (answer, is_ok) = match result {
-        Ok(s) => (s.as_str(), true),
-        Err(e) => (e.as_str(), false),
-    };
-
-    let question_text: Element<'a, ConversationEvent> =
-        selectable(question, None).style(sel_default).boxed();
-
-    let answer_label = lang.tr(if is_ok { "Answer" } else { "Error" });
-    let answer_color = if is_ok {
-        color_success()
-    } else {
-        color_danger_text()
-    };
-
-    let mut answer_col: iced::widget::Column<Element<'a, ConversationEvent>> = column![];
-
-    if !options.is_empty() {
-        let matched = options.contains(&answer);
-        let option_rows = ask_option_list(options, answer, font_scale, false);
-
-        if matched {
-            answer_col = answer_col
-                .push(
-                    text(format!("{answer_label}:"))
-                        .size(12.0 * font_scale)
-                        .color(answer_color)
-                        .font(bold_font())
-                        .boxed(),
-                )
-                .push(column(option_rows).spacing(2).boxed());
-        } else {
-            // When the answer doesn't match any option (e.g. the user skipped),
-            // show the actual answer text so it isn't lost.
-            answer_col = answer_col
-                .push(
-                    text(lang.tr("Options:"))
-                        .size(12.0 * font_scale)
-                        .color(answer_color)
-                        .font(bold_font())
-                        .boxed(),
-                )
-                .push(column(option_rows).spacing(2).boxed())
-                .push(
-                    row![
-                        text(format!("{answer_label}: "))
-                            .size(12.0 * font_scale)
-                            .color(answer_color)
-                            .font(bold_font()),
-                        selectable(answer, None)
-                            .size(13.0 * font_scale)
-                            .style(sel_default),
-                    ]
-                    .spacing(4)
-                    .padding(padding::top(4))
-                    .boxed(),
-                );
-        }
-    } else {
-        let answer_element: Element<'a, ConversationEvent> = selectable(answer, None)
-            .size(13.0 * font_scale)
-            .style(sel_default)
-            .boxed();
-        answer_col = answer_col.push(
-            row![
-                text(format!("{answer_label}: "))
-                    .size(12.0 * font_scale)
-                    .color(answer_color)
-                    .font(bold_font()),
-                answer_element,
-            ]
-            .spacing(4)
-            .boxed(),
-        );
-    }
-
-    ask_tool_container(column![question_text, answer_col].spacing(8))
-}
-
-/// Text with inline search keyword highlighting.
-pub(super) fn highlighted_text<'a, M: Clone + 'static>(
-    content: impl IntoFragment<'a>,
-    search: SearchRef<'_>,
-    size: f32,
-    font: Font,
-) -> Element<'a, M> {
-    rich_text(highlighted_spans(content, search))
-        .size(size)
-        .font(font)
-        .boxed()
-}
-
-/// Selectable rich text with search matches highlighted.
-/// Uses `rich_text` so tabs stay tab stops rather than `.notdef` boxes.
-pub(super) fn selectable<'a, M: Clone + 'static>(
-    content: impl IntoFragment<'a>,
-    search: SearchRef<'_>,
-) -> iced::widget::text::Rich<'a, (), M> {
-    rich_text(highlighted_spans(content, search)).selectable(true)
-}
-
-/// Small monospace selectable text for tool arguments, matches highlighted.
-fn mono_selectable<'a, M: Clone + 'static>(
-    content: impl IntoFragment<'a>,
-    search: SearchRef<'_>,
-    font_scale: f32,
-    style: fn(&Theme) -> SelectionStyle,
-) -> Element<'a, M> {
-    selectable(content, search)
-        .size(12.0 * font_scale)
-        .font(mono_font())
-        .style(style)
-        .boxed()
-}
-
-/// Monospace font stack for paths and code snippets.
-fn mono_font() -> Font {
-    Font {
-        family: font::Family::Monospace,
-        ..Font::DEFAULT
-    }
-}
-
-/// Bold weight version of the default font.
-pub(super) fn bold_font() -> Font {
-    Font {
-        weight: font::Weight::Bold,
-        ..Font::DEFAULT
-    }
-}
-
-/// A labelled, colour-coded row used inside the edits table.
-///
-/// `marker` is the leading glyph (e.g. "−", "+", "⚠"), coloured with
-/// `marker_color`. `content` is rendered as selectable monospace text using
-/// `sel_style`, all on a `bg` background with rounded corners.
-fn diff_row<'a, M: Clone + 'static>(
-    marker: &'static str,
-    marker_color: Color,
-    content: impl IntoFragment<'a>,
-    sel_style: fn(&Theme) -> SelectionStyle,
-    bg: Color,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'a, M> {
-    container(
-        row![
-            text(marker)
-                .size(13.0 * font_scale)
-                .color(marker_color)
-                .font(bold_font()),
-            Space::new().width(6),
-            mono_selectable(content, search, font_scale, sel_style),
-        ]
-        .spacing(0),
-    )
-    .padding([4, 8])
-    .width(Fill)
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(bg.into()),
-        border: Border {
-            radius: 4.0.into(),
-            ..Default::default()
-        },
-        ..container::Style::default()
-    })
-    .boxed()
-}
-
-/// A plain `key: value` argument row.
-fn arg_row<'a, M: Clone + 'static>(
-    key: &str,
-    value: impl IntoFragment<'a>,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'a, M> {
-    container(
-        row![
-            text(format!("{}:", key))
-                .size(12.0 * font_scale)
-                .color(color_tool_accent())
-                .font(bold_font()),
-            Space::new().width(8),
-            mono_selectable(value, search, font_scale, sel_default),
-        ]
-        .spacing(0),
-    )
-    .padding([0, 10])
-    .width(Fill)
-    .boxed()
-}
-
-/// Embedded table for the `edits` argument — each edit becomes a labelled block.
-fn edits_table<M: Clone + 'static>(
-    edits: Vec<EditRow>,
-    font_scale: f32,
-    search: SearchRef<'_>,
-    lang: Lang,
-) -> Element<'static, M> {
-    let header = row![
-        text(format!("{}:", tool_view::EDITS_ARG))
-            .size(12.0 * font_scale)
-            .color(color_muted())
-            .font(bold_font()),
-        Space::new().width(8),
-        text(
-            lang.tr("{} edit(s)")
-                .replacen("{}", &edits.len().to_string(), 1),
-        )
-        .size(12.0 * font_scale)
-        .color(color_muted()),
-    ]
-    .spacing(0);
-
-    let rows: Vec<Element<'static, M>> = edits
-        .into_iter()
-        .enumerate()
-        .flat_map(|(i, edit)| {
-            let idx: Element<'static, M> = container(
-                text(lang.tr("Edit #{}").replacen("{}", &(i + 1).to_string(), 1))
-                    .size(11.0 * font_scale)
-                    .color(color_muted()),
-            )
-            .padding([2, 0])
-            .boxed();
-
-            match edit {
-                EditRow::Edit { old_text, new_text } => vec![
-                    idx,
-                    diff_row(
-                        "−",
-                        color_danger_text(),
-                        old_text,
-                        sel_muted,
-                        color_diff_bg_del(),
-                        font_scale,
-                        search,
-                    ),
-                    diff_row(
-                        "+",
-                        color_success(),
-                        new_text,
-                        sel_primary,
-                        color_diff_bg_add(),
-                        font_scale,
-                        search,
-                    ),
-                ],
-                EditRow::Invalid(raw) => vec![
-                    idx,
-                    diff_row(
-                        "⚠",
-                        color_danger_text(),
-                        raw,
-                        sel_muted,
-                        color_diff_bg_del(),
-                        font_scale,
-                        search,
-                    ),
-                ],
-            }
-        })
-        .collect();
-
-    column![header.width(Fill), column(rows).spacing(4).width(Fill)]
-        .spacing(6)
-        .width(Fill)
-        .boxed()
-}
-
-/// Status colours for todo items.
-const TODO_STATUS_WIDTH: f32 = 96.0;
-
-fn todo_row<'a, M: Clone + 'static>(
-    content: impl IntoFragment<'a>,
-    status: &'static str,
-    status_color: Color,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'a, M> {
-    row![
-        container(mono_selectable(content, search, font_scale, sel_default))
-            .width(Fill)
-            .padding(2),
-        container(
-            text(status)
-                .size(12.0 * font_scale)
-                .color(status_color)
-                .font(bold_font())
-                .wrapping(Wrapping::None),
-        )
-        .width(TODO_STATUS_WIDTH)
-        .padding(2),
-    ]
-    .spacing(8)
-    .boxed()
-}
-
-fn todo_item_row<M: Clone + 'static>(
-    row: TodoRow,
-    font_scale: f32,
-    search: SearchRef<'_>,
-    lang: Lang,
-) -> Element<'static, M> {
-    let color = match row.state {
-        TodoState::Pending => color_muted(),
-        TodoState::InProgress => color_info(),
-        TodoState::Completed => color_success(),
-        TodoState::Invalid => color_danger_text(),
-    };
-    let status = lang.tr(row.state.label_key());
-    todo_row(row.content, status, color, font_scale, search)
-}
-
-/// Embedded table for the `items` argument of the `todo` tool.
-fn todo_table<M: Clone + 'static>(
-    items: Vec<TodoRow>,
-    font_scale: f32,
-    search: SearchRef<'_>,
-    lang: Lang,
-) -> Element<'static, M> {
-    let col_header = row![
-        container(
-            text(lang.tr("Text"))
-                .size(11.0 * font_scale)
-                .color(color_muted())
-                .font(bold_font()),
-        )
-        .width(Fill)
-        .padding(2),
-        container(
-            text(lang.tr("Status"))
-                .size(11.0 * font_scale)
-                .color(color_muted())
-                .font(bold_font())
-                .wrapping(Wrapping::None),
-        )
-        .width(TODO_STATUS_WIDTH)
-        .padding(2),
-    ]
-    .spacing(8);
-
-    let mut elements: Vec<Element<'static, M>> = vec![col_header.boxed()];
-    for (index, item) in items.into_iter().enumerate() {
-        if index > 0 {
-            elements.push(
-                container(Space::new().width(Fill).height(1.0))
-                    .style(|_theme: &Theme| container::Style {
-                        background: Some(color_tool_content_border().into()),
-                        ..container::Style::default()
-                    })
-                    .boxed(),
-            );
-        }
-        elements.push(todo_item_row(item, font_scale, search, lang));
-    }
-
-    container(column(elements).spacing(0).width(Fill))
-        .padding(4)
-        .style(|_theme: &Theme| tool_box_style(None, color_tool_content_border(), 4.0))
-        .width(Fill)
-        .boxed()
-}
-
-/// Render [`tool_view`] argument rows as elements for the live view.
-pub(super) fn arg_rows<M: Clone + 'static>(
-    rows: Vec<ArgRow>,
-    font_scale: f32,
-    search: SearchRef<'_>,
-    lang: Lang,
-) -> Vec<Element<'static, M>> {
-    rows.into_iter()
-        .map(|row| arg_row_element(row, font_scale, search, lang))
-        .collect()
-}
-
-/// Render one [`ArgRow`] as an iced element.
-fn arg_row_element<M: Clone + 'static>(
-    row: ArgRow,
-    font_scale: f32,
-    search: SearchRef<'_>,
-    lang: Lang,
-) -> Element<'static, M> {
-    match row {
-        ArgRow::Text { key, value } => arg_row(&key, value, font_scale, search),
-        ArgRow::OffsetLimit { offset, limit } => {
-            offset_limit_row(&offset, &limit, font_scale, search)
-        }
-        ArgRow::Edits(edits) => edits_table(edits, font_scale, search, lang),
-        ArgRow::Todo(rows) => todo_table(rows, font_scale, search, lang),
-    }
-}
-
-/// The combined `offset`/`limit` row (e.g. the `read` tool).
-fn offset_limit_row<M: Clone + 'static>(
-    offset: &str,
-    limit: &str,
-    font_scale: f32,
-    search: SearchRef<'_>,
-) -> Element<'static, M> {
-    let combined = format!("offset: {offset}  limit: {limit}");
-    container(mono_selectable(combined, search, font_scale, sel_muted))
-        .padding([4, 10])
-        .style(tool_content_box)
-        .boxed()
-}
+use super::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
+use super::search_highlight::{SearchRef, highlighted_text};
+use super::tool_view::{self, ArgRow, EditRow, TodoState};
+use crate::app::session_state::{ASK_EXTEND_SECS, AskAction, AskRequest};
+use crate::app::{AttachmentPreview, ConversationEvent, Message, PreviewContent, SessionTab};
+use crate::app_view::{AppView, Bindings, FieldKey};
+use crate::widgets::on_message;
+use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::StyledImage as _;
 
 /// Live-render window; the final result replaces this view on finish.
 const STREAMING_RENDER_WINDOW: usize = 16 * 1024;
+const TEXT_PREVIEW_MAX_HEIGHT: f32 = 260.0;
 
 /// Last `window` bytes of `s` on a UTF-8 boundary, plus the bytes skipped.
 fn tail_window(s: &str, window: usize) -> (&str, usize) {
@@ -615,98 +37,750 @@ fn tail_window(s: &str, window: usize) -> (&str, usize) {
     (&s[start..], start)
 }
 
-/// Live view of a running tool's output buffer (tail window only, mono text).
-pub(super) fn streaming_result_text<'a, M: Clone + 'static>(
-    buffer: &'a str,
-    font_scale: f32,
-    lang: Lang,
-) -> Element<'a, M> {
-    let (shown, skipped) = tail_window(buffer, STREAMING_RENDER_WINDOW);
-    let mut body: iced::widget::Column<Element<'a, M>> = column![
-        text(lang.tr("Running…"))
-            .size(11.0 * font_scale)
-            .color(color_tool_accent())
-            .font(bold_font())
-            .boxed()
-    ]
-    .spacing(4)
-    .width(Fill);
-    if skipped > 0 {
-        body = body.push(
-            text(
-                lang.tr("… {skipped} bytes of earlier output hidden …")
-                    .replacen("{skipped}", &skipped.to_string(), 1),
-            )
-            .size(11.0 * font_scale)
-            .color(color_muted())
-            .font(mono_font())
-            .boxed(),
-        );
+/// Selectable text with optional search highlighting and optional monospace font.
+pub(crate) fn selectable_text(
+    id: impl Into<ElementId>,
+    text: impl Into<gpui_kit::SharedString>,
+    size: f32,
+    mono: bool,
+    search: SearchRef<'_>,
+    cx: &App,
+) -> AnyElement {
+    let text: gpui_kit::SharedString = text.into();
+    let mut selectable = SelectableText::new(id, text.clone()).in_paint_order();
+    if let Some(matcher) = search {
+        selectable = selectable
+            .highlights(matcher.text_highlights(text.as_str(), cx.theme().warning.opacity(0.35)));
     }
-    body = body.push(
-        text(shown)
-            .size(13.0 * font_scale)
-            .font(mono_font())
-            .boxed(),
-    );
-    container(body)
-        .padding([8, 10])
-        .style(tool_result_box(
-            color_tool_content_bg(),
-            color_tool_content_border(),
-        ))
-        .boxed()
+    let mut wrapper = div().w_full().text_size(px(size)).child(selectable);
+    if mono {
+        wrapper = wrapper.font_family(cx.theme().mono_font_family.clone());
+    }
+    wrapper.into_any_element()
 }
 
-/// Tool result text (success or error).
-pub(super) fn result_text<'a, M: Clone + 'static>(
-    result: &'a Result<String, String>,
+fn ask_button(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    event: AskAction,
+    root: &WeakEntity<AppView>,
+) -> Button {
+    Button::new(id)
+        .label(label.into())
+        .small()
+        .on_click(on_message(
+            root,
+            Message::Conversation(ConversationEvent::AskAction(event)),
+        ))
+}
+
+/// Interactive response controls for the builtin ask tool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_view(
+    request: &AskRequest,
+    input: &str,
+    custom_input: bool,
+    seconds_left: u64,
+    font_scale: f32,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let extend_label =
+        lang.tr("Extend +{} min")
+            .replacen("{}", &(ASK_EXTEND_SECS / 60).to_string(), 1);
+    let countdown = h_flex()
+        .gap_2()
+        .items_center()
+        .child(
+            Label::new(lang.tr("⏳ {seconds_left}s left").replacen(
+                "{seconds_left}",
+                &seconds_left.to_string(),
+                1,
+            ))
+            .text_color(muted),
+        )
+        .child(
+            ask_button("ask-extend", extend_label, AskAction::Extend, root)
+                .disabled(seconds_left == 0),
+        );
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(Label::new(lang.tr("🤖 LLM asks:")))
+        .child(countdown);
+
+    let input_widget = || {
+        if let Some(entity) = bindings.input(&FieldKey::AskAnswer) {
+            Input::new(&entity).w_full().into_any_element()
+        } else {
+            div().into_any_element()
+        }
+    };
+
+    let controls: AnyElement = if request.options.is_empty() {
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().min_w_0().child(input_widget()))
+            .child(
+                ask_button("ask-ok", lang.tr("Ok"), AskAction::Ok, root)
+                    .primary()
+                    .disabled(input.is_empty()),
+            )
+            .child(ask_button(
+                "ask-you-decide",
+                lang.tr("You decide"),
+                AskAction::YouDecide,
+                root,
+            ))
+            .into_any_element()
+    } else {
+        let mut options_col = v_flex().w_full().gap_1();
+        for (index, option) in request.options.iter().enumerate() {
+            let check = if option == input { "✓" } else { " " };
+            let label = format!("{check}  {option}");
+            options_col = options_col.child(
+                Button::new(("ask-option", index))
+                    .label(label)
+                    .ghost()
+                    .small()
+                    .on_click(on_message(
+                        root,
+                        Message::Conversation(ConversationEvent::AskAction(
+                            AskAction::OptionSelected(option.clone()),
+                        )),
+                    )),
+            );
+        }
+        if custom_input {
+            options_col = options_col.child(
+                h_flex()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(input_widget())),
+            );
+        }
+        let action_row = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .justify_end()
+            .child(
+                ask_button("ask-ok", lang.tr("Ok"), AskAction::Ok, root)
+                    .primary()
+                    .disabled(input.is_empty()),
+            )
+            .child(ask_button(
+                "ask-enter-answer",
+                lang.tr("Enter my answer"),
+                AskAction::EnterAnswer,
+                root,
+            ))
+            .child(ask_button(
+                "ask-you-decide",
+                lang.tr("You decide"),
+                AskAction::YouDecide,
+                root,
+            ));
+        options_col.child(action_row).into_any_element()
+    };
+
+    v_flex()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .child(header)
+        .child(selectable_text(
+            "ask-question",
+            &request.question,
+            14.0 * font_scale,
+            false,
+            None,
+            cx,
+        ))
+        .child(controls)
+        .into_any_element()
+}
+
+/// Completed ask tool result: question, read-only options, and the answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_result_view(
+    args: &serde_json::Value,
+    result: &Result<String, String>,
     font_scale: f32,
     search: SearchRef<'_>,
     lang: Lang,
-) -> Element<'a, M> {
-    let display: &str = result
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or_else(|e| e.as_str());
-    let is_ok = result.is_ok();
-    let accent = if is_ok {
-        color_tool_accent()
-    } else {
-        color_danger_text()
+    row_key: u64,
+    item_index: usize,
+    cx: &App,
+) -> AnyElement {
+    let question = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let options: Vec<&str> = args
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let (answer, is_ok) = match result {
+        Ok(s) => (s.as_str(), true),
+        Err(e) => (e.as_str(), false),
     };
-    let fill = if is_ok {
-        color_tool_content_bg()
+    let answer_label = lang.tr(if is_ok { "Answer" } else { "Error" });
+    let answer_color = if is_ok {
+        cx.theme().success
     } else {
-        color_diff_bg_del()
-    };
-    let border = if is_ok {
-        color_tool_content_border()
-    } else {
-        accent.scale_alpha(0.4)
+        cx.theme().danger
     };
 
-    let body: Element<'a, M> = selectable(display, search)
-        .size(13.0 * font_scale)
-        .font(mono_font())
-        .style(move |_theme: &Theme| SelectionStyle {
-            color: Some(color_text_strong()),
-            selection: Some(accent),
-        })
-        .boxed();
+    let answer_row = |label: &str| {
+        h_flex()
+            .w_full()
+            .gap_1()
+            .child(Label::new(format!("{label}:")).text_color(answer_color))
+            .child(selectable_text(
+                format!("ask-res-a-{row_key}-{item_index}"),
+                answer,
+                13.0 * font_scale,
+                false,
+                search,
+                cx,
+            ))
+    };
 
-    container(
-        column![
-            text(lang.tr(if is_ok { "Result" } else { "Error" }))
-                .size(11.0 * font_scale)
-                .color(accent)
-                .font(bold_font()),
-            body,
-        ]
-        .spacing(4)
-        .width(Fill),
-    )
-    .padding([8, 10])
-    .style(tool_result_box(fill, border))
-    .boxed()
+    let mut col = v_flex().w_full().gap_2().child(selectable_text(
+        format!("ask-res-q-{row_key}-{item_index}"),
+        question,
+        14.0 * font_scale,
+        false,
+        search,
+        cx,
+    ));
+
+    if !options.is_empty() {
+        col = col.child(Label::new(if options.contains(&answer) {
+            format!("{answer_label}:")
+        } else {
+            format!("{}:", lang.tr("Options"))
+        }));
+        for (i, option) in options.iter().enumerate() {
+            let check = if *option == answer { "✓" } else { " " };
+            col = col.child(selectable_text(
+                format!("ask-res-opt-{row_key}-{item_index}-{i}"),
+                format!("{check}  {option}"),
+                13.0 * font_scale,
+                false,
+                search,
+                cx,
+            ));
+        }
+        if !options.contains(&answer) {
+            col = col.child(answer_row(answer_label));
+        }
+    } else {
+        col = col.child(answer_row(answer_label));
+    }
+
+    col.into_any_element()
+}
+
+fn diff_line(
+    marker: &str,
+    content: &str,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    id: String,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .w_full()
+        .font_family(cx.theme().mono_font_family.clone())
+        .child(selectable_text(
+            id,
+            format!("{marker} {content}"),
+            12.0 * font_scale,
+            true,
+            search,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// Muted, search-highlighted timestamp for turn and tool headers.
+pub(crate) fn timestamp_text(
+    timestamp: &str,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .text_size(px(11.0 * font_scale))
+        .text_color(cx.theme().muted_foreground)
+        .child(highlighted_text(timestamp.to_owned(), search, cx))
+        .into_any_element()
+}
+
+fn arg_row_element(
+    row: ArgRow,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    lang: Lang,
+    uid: &mut u64,
+    cx: &App,
+) -> AnyElement {
+    match row {
+        ArgRow::Text { key, value } => h_flex()
+            .w_full()
+            .gap_2()
+            .items_start()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(highlighted_text(format!("{key}:"), search, cx)),
+            )
+            .child(div().flex_1().min_w_0().child(selectable_text(
+                next_uid(uid),
+                &value,
+                12.0 * font_scale,
+                true,
+                search,
+                cx,
+            )))
+            .into_any_element(),
+        ArgRow::OffsetLimit { offset, limit } => selectable_text(
+            next_uid(uid),
+            format!("offset: {offset}  limit: {limit}"),
+            12.0 * font_scale,
+            true,
+            search,
+            cx,
+        ),
+        ArgRow::Edits(edits) => {
+            let mut col = v_flex().w_full().gap_1().child(
+                Label::new(
+                    lang.tr("{} edit(s)")
+                        .replacen("{}", &edits.len().to_string(), 1),
+                )
+                .text_color(cx.theme().muted_foreground),
+            );
+            for (i, edit) in edits.into_iter().enumerate() {
+                col = col.child(
+                    Label::new(lang.tr("Edit #{}").replacen("{}", &(i + 1).to_string(), 1))
+                        .id(("edit-row", i))
+                        .text_color(cx.theme().muted_foreground),
+                );
+                match edit {
+                    EditRow::Edit { old_text, new_text } => {
+                        col = col
+                            .child(diff_line(
+                                "−",
+                                &old_text,
+                                font_scale,
+                                search,
+                                format!("diff-{}", next_uid(uid)),
+                                cx,
+                            ))
+                            .child(diff_line(
+                                "+",
+                                &new_text,
+                                font_scale,
+                                search,
+                                format!("diff-{}", next_uid(uid)),
+                                cx,
+                            ));
+                    }
+                    EditRow::Invalid(raw) => {
+                        col = col.child(diff_line(
+                            "⚠",
+                            &raw,
+                            font_scale,
+                            search,
+                            format!("diff-{}", next_uid(uid)),
+                            cx,
+                        ));
+                    }
+                }
+            }
+            col.into_any_element()
+        }
+        ArgRow::Todo(rows) => {
+            let mut col = v_flex().w_full().gap_1();
+            for row in rows {
+                let tag = match row.state {
+                    TodoState::Pending => Tag::secondary(),
+                    TodoState::InProgress => Tag::info(),
+                    TodoState::Completed => Tag::success(),
+                    TodoState::Invalid => Tag::danger(),
+                }
+                .xsmall()
+                .child(lang.tr(row.state.label_key()));
+                col = col.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(div().flex_1().min_w_0().child(selectable_text(
+                            next_uid(uid),
+                            &row.content,
+                            12.0 * font_scale,
+                            true,
+                            search,
+                            cx,
+                        )))
+                        .child(tag),
+                );
+            }
+            col.into_any_element()
+        }
+    }
+}
+
+fn arg_rows_view(
+    rows: Vec<ArgRow>,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    lang: Lang,
+    uid: &mut u64,
+    cx: &App,
+) -> AnyElement {
+    let mut col = v_flex().w_full().gap_1();
+    for row in rows {
+        let row_id = next_uid(uid);
+        col = col.child(
+            div()
+                .id(format!("arg-row-{row_id}"))
+                .w_full()
+                .child(arg_row_element(row, font_scale, search, lang, uid, cx)),
+        );
+    }
+    col.into_any_element()
+}
+
+/// Live view of a running tool's output buffer (tail window only, mono text).
+fn streaming_result_text(
+    buffer: &str,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    lang: Lang,
+    uid: &mut u64,
+    cx: &App,
+) -> AnyElement {
+    let (shown, skipped) = tail_window(buffer, STREAMING_RENDER_WINDOW);
+    let mut col = v_flex()
+        .w_full()
+        .gap_1()
+        .child(Label::new(lang.tr("Running…")));
+    if skipped > 0 {
+        col = col.child(
+            Label::new(
+                lang.tr("… {skipped} bytes of earlier output hidden …")
+                    .replacen("{skipped}", &skipped.to_string(), 1),
+            )
+            .text_color(cx.theme().muted_foreground),
+        );
+    }
+    col.child(selectable_text(
+        format!("stream-{}", next_uid(uid)),
+        shown,
+        13.0 * font_scale,
+        true,
+        search,
+        cx,
+    ))
+    .into_any_element()
+}
+
+fn next_uid(uid: &mut u64) -> u64 {
+    let value = *uid;
+    *uid += 1;
+    value
+}
+
+/// Tool result text (success or error).
+fn result_text(
+    result: &Result<String, String>,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    lang: Lang,
+    uid: &mut u64,
+    cx: &App,
+) -> AnyElement {
+    let (display, is_ok) = match result {
+        Ok(text) => (text.as_str(), true),
+        Err(text) => (text.as_str(), false),
+    };
+    let mut col = v_flex().w_full().gap_1().child(
+        Label::new(lang.tr(if is_ok { "Result" } else { "Error" })).text_color(if is_ok {
+            cx.theme().primary
+        } else {
+            cx.theme().danger
+        }),
+    );
+    let text = selectable_text(
+        format!("{}-{}", if is_ok { "res" } else { "err" }, next_uid(uid)),
+        display,
+        13.0 * font_scale,
+        true,
+        search,
+        cx,
+    );
+    col = col.child(if is_ok {
+        text
+    } else {
+        div()
+            .w_full()
+            .text_color(cx.theme().danger)
+            .child(text)
+            .into_any_element()
+    });
+    col.into_any_element()
+}
+
+/// Picture path a successful tool result attached, if any.
+fn attached_image_path(result: Option<&Result<String, String>>) -> Option<&str> {
+    crabot::tools::image_result_path(result?.as_ref().ok()?)
+}
+
+/// Body of an expanded attachment or tool-image preview.
+pub(crate) fn preview_body(
+    preview: &AttachmentPreview,
+    row_key: u64,
+    item_index: usize,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    lang: Lang,
+    cx: &App,
+) -> AnyElement {
+    let id_key = format!("{row_key}-{item_index}");
+    match preview {
+        AttachmentPreview::Loading(_) => Label::new(lang.tr("Loading…"))
+            .id(format!("preview-loading-{id_key}"))
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element(),
+        AttachmentPreview::Failed(reason) => div()
+            .w_full()
+            .text_color(cx.theme().danger)
+            .child(selectable_text(
+                format!("preview-err-{id_key}"),
+                lang.tr("Failed to load attachment: {reason}")
+                    .replacen("{reason}", reason, 1),
+                12.0 * font_scale,
+                false,
+                search,
+                cx,
+            ))
+            .into_any_element(),
+        AttachmentPreview::Ready(PreviewContent::Image {
+            image,
+            width,
+            height,
+        }) => {
+            let w = (*width).max(1) as f32;
+            let h = (*height).max(1) as f32;
+            let scale = (PREVIEW_MAX_WIDTH / w).min(PREVIEW_MAX_HEIGHT / h).min(1.0);
+            img(image.clone())
+                .w(px(w * scale))
+                .h(px(h * scale))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        }
+        AttachmentPreview::Ready(PreviewContent::Text(content)) => div()
+            .id(format!("preview-scroll-{id_key}"))
+            .w_full()
+            .max_h(px(TEXT_PREVIEW_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .p_2()
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(selectable_text(
+                format!("preview-text-{id_key}"),
+                content.as_ref(),
+                12.0 * font_scale,
+                true,
+                search,
+                cx,
+            ))
+            .into_any_element(),
+    }
+}
+
+/// Render a Tool or Temp turn's items in the GPUI center pane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tool_turn_block(
+    msg: &Turn,
+    flat_turn: usize,
+    row_key: u64,
+    tab: &SessionTab,
+    lang: Lang,
+    font_scale: f32,
+    root: &WeakEntity<AppView>,
+    cx: &App,
+) -> AnyElement {
+    let search = tab.search.matcher();
+    let dialog_index = super::center_pane::dialog_index_for_flat_turn(&tab.session, flat_turn);
+    let streaming_ids = dialog_index
+        .map(|di| streaming_tool_ids(&tab.session.dialogs[di]))
+        .unwrap_or_default();
+    let items = tool_items(msg, &streaming_ids);
+    let mut outer = v_flex().w_full().gap_2().p_2();
+    if items.is_empty() {
+        return outer.into_any_element();
+    }
+
+    let mut uid = row_key.wrapping_mul(4096);
+    for (idx, (name, args, result, ts, streaming)) in items.into_iter().enumerate() {
+        let badge_label = lang.tr("Tool - {name}").replacen("{name}", name, 1);
+        let badge = Tag::secondary()
+            .small()
+            .child(highlighted_text(badge_label, search, cx));
+        let completed = result.is_some() && !streaming;
+        let (status_label, status_color) = match (result, streaming) {
+            (Some(Ok(_)), false) => ("✓", cx.theme().success),
+            (Some(Err(_)), false) => ("✗", cx.theme().danger),
+            _ => ("⏳", cx.theme().muted_foreground),
+        };
+        let status_icon = Label::new(status_label).text_color(status_color);
+        let tool_header = |badge: Tag, status_icon: Label, ts: &str, expanded: Option<bool>| {
+            let mut header = h_flex().w_full().gap_2().items_center();
+            if let Some(expanded) = expanded {
+                let icon = if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                header = header.child(
+                    Icon::from(icon)
+                        .text_color(cx.theme().muted_foreground)
+                        .size(px(14.0)),
+                );
+            }
+            header
+                .child(badge)
+                .child(status_icon)
+                .child(div().flex_1())
+                .child(timestamp_text(ts, font_scale, search, cx))
+        };
+        let mut item_col = v_flex()
+            .id(format!("tool-item-{row_key}-{idx}"))
+            .w_full()
+            .gap_2();
+
+        if streaming {
+            item_col = item_col
+                .child(tool_header(badge, status_icon, ts, None))
+                .child(arg_rows_view(
+                    tool_view::arg_rows(name, args),
+                    font_scale,
+                    search,
+                    lang,
+                    &mut uid,
+                    cx,
+                ));
+            if let Some(Ok(buffer)) = result {
+                item_col = item_col.child(streaming_result_text(
+                    buffer, font_scale, search, lang, &mut uid, cx,
+                ));
+            }
+            outer = outer.child(item_col);
+            continue;
+        }
+
+        if tool_view::renders_own_view(name) && completed {
+            item_col = item_col
+                .child(tool_header(badge, status_icon, ts, None))
+                .child(ask_result_view(
+                    args,
+                    result.unwrap(),
+                    font_scale,
+                    search,
+                    lang,
+                    row_key,
+                    idx,
+                    cx,
+                ));
+            outer = outer.child(item_col);
+            continue;
+        }
+
+        let expanded = completed && tab.expanded_turns.contains(&(flat_turn, idx));
+        let mut header = tool_header(badge, status_icon, ts, completed.then_some(expanded))
+            .id(format!("tool-header-{row_key}-{idx}"));
+        if completed {
+            header = header
+                .cursor_pointer()
+                .aria_label(lang.tr("Toggle tool details"))
+                .on_click(on_message(
+                    root,
+                    Message::Conversation(ConversationEvent::ToggleTurnExpand(flat_turn, idx)),
+                ));
+        }
+        item_col = item_col.child(header);
+
+        if expanded {
+            item_col = item_col
+                .child(arg_rows_view(
+                    tool_view::arg_rows(name, args),
+                    font_scale,
+                    search,
+                    lang,
+                    &mut uid,
+                    cx,
+                ))
+                .child(result_text(
+                    result.unwrap(),
+                    font_scale,
+                    search,
+                    lang,
+                    &mut uid,
+                    cx,
+                ));
+        } else {
+            item_col = item_col.child(arg_rows_view(
+                tool_view::preview_rows(name, args),
+                font_scale,
+                search,
+                lang,
+                &mut uid,
+                cx,
+            ));
+        }
+
+        if let Some(path) = attached_image_path(result) {
+            let preview = tab.attachment_previews.get(path);
+            let label = lang.tr(if preview.is_some() {
+                "Hide image"
+            } else {
+                "Show image"
+            });
+            let toggle_row = h_flex().w_full().gap_2().items_center().child(
+                Button::new(format!("tool-image-{row_key}-{idx}"))
+                    .label(label)
+                    .icon(IconName::Eye)
+                    .ghost()
+                    .small()
+                    .on_click(on_message(
+                        root,
+                        Message::Conversation(ConversationEvent::ToggleAttachmentPreview(
+                            path.to_string(),
+                            AttachmentKind::Image,
+                        )),
+                    )),
+            );
+            item_col = item_col.child(toggle_row);
+            if let Some(preview) = preview {
+                item_col = item_col.child(preview_body(
+                    preview, row_key, idx, font_scale, search, lang, cx,
+                ));
+            }
+        }
+        outer = outer.child(item_col);
+    }
+
+    outer.into_any_element()
 }

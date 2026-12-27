@@ -1,232 +1,15 @@
-//! UI state for the frames shown before `send_input`.
-//! Frame closure releases the waiting tool, with a timeout fallback.
+//! Native window shaping and click-through for `send_input` screen notice windows.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
-use std::time::Duration;
-
-use iced::window;
-use iced::{Element, Point, Size, Task, Widget as _};
-
-use crabot::tools::notice::{self, Command, Frame};
-
-use super::attention::{self, Attention, Owner};
-use super::{App, Message};
-
-/// Re-place frames after monitor/DPI changes settle.
-const SETTLE_DELAYS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1500)];
-/// Longest wait for the closed frames to report back before the actions start.
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Messages routed to the notice state machine.
-#[derive(Debug, Clone)]
-pub(crate) enum NoticeEvent {
-    /// One tick per queued command, plus one at startup.
-    Tick,
-    /// An overlay window finished opening.
-    Opened(window::Id),
-    /// The visible countdown ended.
-    Countdown(u64),
-    /// Re-apply the frame geometry after the window manager settled it.
-    Settle(u64),
-    /// A frame window finished closing.
-    Closed(window::Id),
-    /// Release the waiting call when a frame never reports closing.
-    ReleaseTimeout(u64),
-}
-
-#[derive(Default)]
-pub(crate) struct NoticeState {
-    /// Open frame windows, with the frame each one shows.
-    frames: HashMap<window::Id, Frame>,
-    /// Frame windows still being created.
-    opening: usize,
-    /// Frame windows the countdown closed, not yet reported as closed.
-    closing: HashSet<window::Id>,
-    /// Invalidates stale countdowns and timeouts.
-    generation: u64,
-    /// Releases the waiting tool call when the countdown ends.
-    go: Option<Sender<()>>,
-}
-
-impl NoticeState {
-    /// The frame `window` shows, when it is one of ours.
-    fn frame(&self, window: window::Id) -> Option<Frame> {
-        self.frames.get(&window).copied()
-    }
-
-    /// Whether `generation` is the notice still waiting for its actions.
-    fn is_live(&self, generation: u64) -> bool {
-        generation == self.generation && self.go.is_some()
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        !self.frames.is_empty()
-    }
-}
-
-fn after(delay: Duration, event: NoticeEvent) -> Task<Message> {
-    Task::perform(tokio::time::sleep(delay), move |()| Message::Notice(event))
-}
-
-/// Apply one notice event.
-pub(crate) fn update(app: &mut App, event: NoticeEvent) -> Task<Message> {
-    match event {
-        NoticeEvent::Tick => {
-            notice::take_commands()
-                .into_iter()
-                .fold(Task::none(), |task, command| {
-                    let next = match command {
-                        Command::Show { frames, go } => show(app, frames, go),
-                        Command::Finish => finish(app),
-                    };
-                    task.chain(next)
-                })
-        }
-        NoticeEvent::Opened(id) => opened(app, id),
-        NoticeEvent::Countdown(generation) => countdown(app, generation),
-        NoticeEvent::Settle(generation) => settle(app, generation),
-        NoticeEvent::Closed(id) => closed(app, id),
-        NoticeEvent::ReleaseTimeout(generation) => release_timeout(app, generation),
-    }
-}
-
-/// Open a frame window per target and hold them for the countdown.
-fn show(app: &mut App, frames: Vec<Frame>, go: Sender<()>) -> Task<Message> {
-    app.notice.generation += 1;
-    app.notice.go = Some(go);
-    let (_, close_task) = close(app);
-    let mut tasks = vec![close_task];
-    for frame in frames {
-        let (id, opened) = window::open(overlay_settings(&frame));
-        app.notice.frames.insert(id, frame);
-        app.notice.opening += 1;
-        tasks.push(opened.map(move |_| Message::Notice(NoticeEvent::Opened(id))));
-    }
-    if app.notice.opening == 0 {
-        // Nothing to frame on this display: run the actions right away.
-        tasks.push(release(app));
-    }
-    Task::batch(tasks)
-}
-
-/// Shape the window and enable click-through before showing it.
-fn opened(app: &mut App, id: window::Id) -> Task<Message> {
-    let Some(frame) = app.notice.frame(id) else {
-        // The notice closed before this window finished opening.
-        tracing::debug!(%id, "closing a notice frame that outlived its notice");
-        return window::close(id);
-    };
-    let mut tasks = vec![present(id, frame)];
-    app.notice.opening = app.notice.opening.saturating_sub(1);
-    if app.notice.opening == 0 {
-        let generation = app.notice.generation;
-        tasks.push(after(notice::COUNTDOWN, NoticeEvent::Countdown(generation)));
-        for delay in SETTLE_DELAYS {
-            tasks.push(after(delay, NoticeEvent::Settle(generation)));
-        }
-    }
-    Task::batch(tasks)
-}
-
-/// Re-place every frame, in case the window manager resized it on a DPI change.
-fn settle(app: &mut App, generation: u64) -> Task<Message> {
-    if !app.notice.is_live(generation) {
-        return Task::none();
-    }
-    Task::batch(
-        app.notice
-            .frames
-            .iter()
-            .map(|(id, frame)| shape(*id, *frame).discard()),
-    )
-}
-
-/// Close the frames and release the waiting actions once they are gone.
-fn countdown(app: &mut App, generation: u64) -> Task<Message> {
-    if !app.notice.is_live(generation) {
-        return Task::none();
-    }
-    let (closing, close_task) = close(app);
-    if closing.is_empty() {
-        return Task::batch([close_task, release(app)]);
-    }
-    app.notice.closing = closing;
-    // A missing `Closed` event must not stall the call.
-    Task::batch([
-        close_task,
-        after(CLOSE_TIMEOUT, NoticeEvent::ReleaseTimeout(generation)),
-    ])
-}
-
-/// A frame window closed: release the actions once every frame is gone.
-fn closed(app: &mut App, id: window::Id) -> Task<Message> {
-    let was_closing = app.notice.closing.remove(&id);
-    if was_closing && app.notice.closing.is_empty() && app.notice.go.is_some() {
-        release(app)
-    } else {
-        Task::none()
-    }
-}
-
-/// The frames did not report back in time; start the actions anyway.
-fn release_timeout(app: &mut App, generation: u64) -> Task<Message> {
-    if !app.notice.is_live(generation) {
-        return Task::none();
-    }
-    app.notice.closing.clear();
-    release(app)
-}
-
-/// Start the taskbar flash and release the waiting call.
-fn release(app: &mut App) -> Task<Message> {
-    if let Some(go) = app.notice.go.take()
-        && go.send(()).is_err()
-    {
-        // The cancelled call's notifier already queued `Finish`.
-        tracing::debug!("the screen notice was released after the call stopped waiting");
-    }
-    // Do not replace a session's outstanding attention request.
-    if attention::owned_by(Owner::Session) {
-        return Task::none();
-    }
-    attention::raise(
-        app.main_window,
-        app.layout.window_focused,
-        Attention::UntilFocused,
-        Owner::Notice,
-    )
-}
-
-/// The actions ended: close the frames and leave one cue, without taking focus.
-fn finish(app: &mut App) -> Task<Message> {
-    // Invalidate a countdown still pending for this call.
-    app.notice.generation += 1;
-    app.notice.go = None;
-    let (_, close_task) = close(app);
-    Task::batch([
-        close_task,
-        attention::clear_and_flash(app.main_window, Owner::Notice, app.layout.window_focused),
-    ])
-}
-
-/// Close every frame window, keeping the state ready for the next notice.
-fn close(app: &mut App) -> (HashSet<window::Id>, Task<Message>) {
-    app.notice.opening = 0;
-    app.notice.closing.clear();
-    let closing: HashSet<_> = std::mem::take(&mut app.notice.frames).into_keys().collect();
-    let task = Task::batch(closing.iter().copied().map(window::close));
-    (closing, task)
-}
+use crabot::tools::notice::Frame;
+use gpui_kit::{App, Window};
 
 /// Native Wayland cannot clip frames; X11/XWayland and other backends can.
-pub(crate) fn supports_overlay(window: &dyn window::Window) -> bool {
+pub(crate) fn supports_overlay(window: &Window) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use iced::window::raw_window_handle::RawWindowHandle;
-
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         matches!(
-            window.window_handle().map(|handle| handle.as_raw()),
+            HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()),
             Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
         )
     }
@@ -237,103 +20,52 @@ pub(crate) fn supports_overlay(window: &dyn window::Window) -> bool {
     }
 }
 
-/// A hidden, borderless, always-on-top window shaped by [`present`].
-fn overlay_settings(frame: &Frame) -> window::Settings {
-    window::Settings {
-        size: Size::new(frame.rect.width.max(1.0), frame.rect.height.max(1.0)),
-        position: window::Position::Specific(Point::new(frame.rect.x, frame.rect.y)),
-        visible: false,
-        resizable: false,
-        closeable: false,
-        minimizable: false,
-        decorations: false,
-        // Only macOS needs per-pixel alpha; Windows and X11 clip the window.
-        transparent: cfg!(target_os = "macos"),
-        level: window::Level::AlwaysOnTop,
-        exit_on_close_request: false,
-        // `shape` also prevents the frame from taking focus.
-        #[cfg(windows)]
-        platform_specific: window::settings::PlatformSpecific {
-            skip_taskbar: true,
-            drag_and_drop: false,
-            ..Default::default()
-        },
-        // An unmanaged frame cannot take the focus from the target window.
-        #[cfg(target_os = "linux")]
-        platform_specific: window::settings::PlatformSpecific {
-            override_redirect: true,
-            ..Default::default()
-        },
-        ..window::Settings::default()
-    }
+/// Place the notice window in native screen coordinates and apply its shape/passthrough.
+pub(crate) fn present_window(window: &Window, cx: &App, frame: Frame) {
+    shape::apply(window, cx, frame);
 }
 
-/// Apply the window region on the window thread.
-fn shape(id: window::Id, frame: Frame) -> Task<()> {
-    window::run(id, move |window| shape::apply(window, frame))
+/// Show a shaped notice window without activating it or stealing focus.
+pub(crate) fn show_window(window: &Window) {
+    shape::show(window);
 }
 
-/// Shape the frame, let clicks through, and show it once it is ready.
-fn present(id: window::Id, frame: Frame) -> Task<Message> {
-    shape(id, frame)
-        .discard::<Message>()
-        .chain(mouse_passthrough(id))
-        // `iced` has no show action; switching back to windowed maps the window.
-        .chain(window::set_mode(id, window::Mode::Windowed))
+/// Hide a notice window synchronously, before input actions are allowed to start.
+pub(crate) fn hide_window(window: &Window) {
+    shape::hide(window);
 }
 
-/// Windows only exposes the clipped ring, so it needs no explicit passthrough.
-fn mouse_passthrough(id: window::Id) -> Task<Message> {
-    #[cfg(not(windows))]
-    {
-        window::enable_mouse_passthrough(id)
-    }
-    #[cfg(windows)]
-    {
-        let _ = id;
-        Task::none()
-    }
-}
-
-/// Render one overlay, or nothing if it is already closing.
-pub(crate) fn view(
-    state: &NoticeState,
-    window: window::Id,
-    lang: crabot::i18n::Lang,
-) -> Element<'static, Message> {
-    match state.frame(window) {
-        Some(frame) => crate::views::screen_notice::frame(frame, lang),
-        None => iced::widget::Space::new().boxed(),
-    }
-}
-
-/// Window clipping, the one place where the notice needs platform code.
 #[cfg(windows)]
 mod shape {
-    use iced::window;
-    use iced::window::raw_window_handle::RawWindowHandle;
+    use gpui_kit::{App, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use crabot::tools::notice::{BORDER, Frame};
 
-    pub(super) fn apply(window: &dyn window::Window, frame: Frame) {
-        let Ok(handle) = window.window_handle() else {
+    /// Native window handle; UFCS avoids GPUI's inherent `window_handle()`.
+    fn hwnd(window: &Window) -> Option<HWND> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply(window: &Window, _cx: &App, frame: Frame) {
+        let Some(hwnd) = hwnd(window) else {
             return;
         };
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = raw.hwnd.get() as HWND;
-        // SAFETY: the handle belongs to this window.
+        // SAFETY: the handle belongs to this live GPUI window; Win32 APIs only style/clip it.
         unsafe {
-            // Use native screen units because the toolkit may assume another DPI.
             let native = frame.native();
             let wanted = (
                 pixel(native.x),
@@ -359,12 +91,21 @@ mod shape {
                     wanted.3,
                     SWP_NOACTIVATE,
                 );
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
             }
-            // Hide from Alt+Tab/taskbar and preserve the target's focus.
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let wanted = style | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize;
-            if wanted != style {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            let wanted_style = style | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize;
+            if wanted_style != style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_style);
             }
 
             let mut client = RECT::default();
@@ -400,11 +141,28 @@ mod shape {
                     DeleteObject(capsule);
                 }
             }
-            // A window owns its region only after a successful call.
             if SetWindowRgn(hwnd, ring, 1) == 0 {
                 DeleteObject(ring);
             }
         }
+    }
+
+    pub(super) fn show(window: &Window) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        // SAFETY: hwnd belongs to this live window on this thread; already positioned and
+        // clipped while hidden. Synchronous ShowWindow keeps show/hide order deterministic.
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
+
+    pub(super) fn hide(window: &Window) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        // SAFETY: hwnd belongs to this live window on this thread. Unlike GPUI's
+        // ShowWindowAsync in Drop, ShowWindow synchronously clears WS_VISIBLE.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
 
     fn pixel(value: f32) -> i32 {
@@ -414,8 +172,10 @@ mod shape {
 
 #[cfg(target_os = "linux")]
 mod shape {
-    use iced::window;
-    use iced::window::raw_window_handle::RawWindowHandle;
+    use std::sync::Mutex;
+
+    use gpui_kit::{App, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use x11rb::connection::Connection;
     use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
     use x11rb::protocol::xproto::{
@@ -425,21 +185,22 @@ mod shape {
 
     use crabot::tools::notice::{BORDER, Frame};
 
-    /// One connection for every frame, instead of one per placement.
-    static CONNECTION: std::sync::Mutex<Option<RustConnection>> = std::sync::Mutex::new(None);
+    static CONNECTION: Mutex<Option<RustConnection>> = Mutex::new(None);
 
-    pub(super) fn apply(window: &dyn window::Window, frame: Frame) {
-        let Ok(handle) = window.window_handle() else {
+    fn window_id(window: &Window) -> Option<u32> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Xlib(raw) => Some(raw.window as u32),
+            RawWindowHandle::Xcb(raw) => Some(raw.window.get()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply(window: &Window, _cx: &App, frame: Frame) {
+        let Some(id) = window_id(window) else {
             return;
         };
-        let id = match handle.as_raw() {
-            RawWindowHandle::Xlib(raw) => raw.window as u32,
-            RawWindowHandle::Xcb(raw) => raw.window.get(),
-            // Wayland cannot shape a window; the notice is skipped there.
-            _ => return,
-        };
         with_connection(|connection| {
-            // Use native screen units because the toolkit may assume another DPI.
             let native = frame.native();
             let _ = connection.configure_window(
                 id,
@@ -493,11 +254,46 @@ mod shape {
                 0,
                 &rects,
             );
+            // Empty INPUT shape makes every mouse click pass through to the target app.
+            let empty: [Rectangle; 0] = [];
+            let _ = connection.shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                id,
+                0,
+                0,
+                &empty,
+            );
             let _ = connection.flush();
         });
     }
 
-    /// Run `f` with the shared X11 connection, opening it on first use.
+    pub(super) fn show(window: &Window) {
+        let Some(id) = window_id(window) else {
+            return;
+        };
+        with_connection(|connection| {
+            let _ = connection.map_window(id);
+            let _ = connection.flush();
+        });
+    }
+
+    pub(super) fn hide(window: &Window) {
+        let Some(id) = window_id(window) else {
+            return;
+        };
+        with_connection(|connection| {
+            let _ = connection.unmap_window(id);
+            // Round-trip so the server has processed the unmap before `go` wakes input actions.
+            if let Ok(cookie) = connection.get_input_focus() {
+                let _ = cookie.reply();
+            } else {
+                let _ = connection.flush();
+            }
+        });
+    }
+
     fn with_connection(f: impl FnOnce(&RustConnection)) {
         let mut connection = crabot::lock(&CONNECTION);
         if connection.is_none() {
@@ -509,12 +305,90 @@ mod shape {
     }
 }
 
-/// macOS has no window region: the transparent frame draws its own border.
+/// macOS has no window region: transparent window draws its own ring and ignores clicks.
 #[cfg(target_os = "macos")]
 mod shape {
-    use iced::window;
+    use gpui_kit::{App, Window};
+    use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindow};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use crabot::tools::notice::Frame;
 
-    pub(super) fn apply(_window: &dyn window::Window, _frame: Frame) {}
+    pub(super) fn apply(window: &Window, cx: &App, frame: Frame) {
+        with_ns_window(window, |ns_window| {
+            // GPUI creates `titlebar: None` panels with a transparent-but-titled style mask and
+            // titlebar container; hide that container and disable the default shadow so only
+            // our ring and label draw on the transparent window.
+            window.set_native_titlebar_visibility(false);
+            ns_window.setHasShadow(false);
+            ns_window.setIgnoresMouseEvents(true);
+            ns_window.setLevel(NSFloatingWindowLevel);
+
+            // `frame.rect` is in points in Quartz's top-left global space (primary top-left
+            // `(0, 0)`); AppKit frames use points with bottom-left origin at the primary
+            // screen's bottom-left corner. `FullSizeContentView` makes frame size == content.
+            let primary_height = cx
+                .primary_display()
+                .map_or(frame.rect.height as f64, |display| {
+                    f64::from(display.bounds().size.height.as_f32())
+                });
+            let x = f64::from(frame.rect.x);
+            let y = primary_height - f64::from(frame.rect.y) - f64::from(frame.rect.height);
+            let w = f64::from(frame.rect.width.max(1.0));
+            let h = f64::from(frame.rect.height.max(1.0));
+            let current = ns_window.frame();
+            if (current.origin.x - x).abs() > 0.5
+                || (current.origin.y - y).abs() > 0.5
+                || (current.size.width - w).abs() > 0.5
+                || (current.size.height - h).abs() > 0.5
+            {
+                let mut target = current;
+                target.origin.x = x;
+                target.origin.y = y;
+                target.size.width = w;
+                target.size.height = h;
+                ns_window.setFrame_display(target, false);
+            }
+        });
+    }
+
+    pub(super) fn show(window: &Window) {
+        with_ns_window(window, |ns_window| {
+            // Same non-key ordering GPUI uses for `focus: false` popups.
+            ns_window.orderFront(None);
+        });
+    }
+
+    pub(super) fn hide(window: &Window) {
+        with_ns_window(window, |ns_window| {
+            // `orderOut:` removes the window from the screen synchronously.
+            ns_window.orderOut(None);
+        });
+    }
+
+    fn with_ns_window(window: &Window, f: impl FnOnce(&NSWindow)) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: `ns_view` is the live NSView backing this GPUI window on the main thread.
+        let view: &NSView = unsafe { &*(raw.ns_view.as_ptr() as *const NSView) };
+        if let Some(ns_window) = view.window() {
+            f(&ns_window);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod shape {
+    use crabot::tools::notice::Frame;
+    use gpui_kit::{App, Window};
+
+    pub(super) fn apply(_window: &Window, _cx: &App, _frame: Frame) {}
+
+    pub(super) fn show(_window: &Window) {}
+
+    pub(super) fn hide(_window: &Window) {}
 }

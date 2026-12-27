@@ -1,11 +1,9 @@
-use iced::{Task, widget, window};
-
 use crabot::HashSetExt;
 use crabot::chat::{Turn, TurnBody, markdown_to_plain};
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
 use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserAttachment, UserPrompt, WorkMode};
-use futures::{SinkExt, future::FutureExt};
+use futures::future::FutureExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -15,32 +13,19 @@ use crate::app::session_state::{
 };
 use crate::app::session_tab::{SessionTab, SourceBody, prune_stale_markdown_sources};
 use crate::app::snapshot;
+use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
-    App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, FocusedTarget, Message,
-    PreviewContent, PromptOptions, TabBarScrollState,
+    App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, Message, PreviewContent,
+    PromptOptions,
 };
 use crate::system;
-use crate::tools::process;
 use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
 use crate::views::export;
 use crate::views::session_list::{
     SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
     mark_loading, relabel_actions, restore_load_earlier,
 };
-use crate::views::session_tabs::TAB_SCROLL_STEP;
-use crate::views::{self, ASK_INPUT, SCROLL_STEP, reveal_ask, scroll_to_end};
-
-/// Direction of tab-bar for scroll.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TabBarDirection {
-    Left,
-    Right,
-}
-
-/// Close the session-header actions popup menu, if open.
-fn close_header_menu(app: &mut App) {
-    app.conversation.header_menu_open = false;
-}
+use crate::views::{self, SCROLL_STEP};
 
 /// Header title for copy/export, with the untitled placeholder localized.
 fn localized_header_title(app: &App) -> String {
@@ -54,53 +39,40 @@ fn localized_header_title(app: &App) -> String {
 
 /// Show an async, main-window-parented message dialog; the result is ignored.
 pub(crate) fn show_message_dialog(
-    main: window::Id,
     level: rfd::MessageLevel,
     title: &str,
     description: &str,
-) -> Task<Message> {
-    let dialog = rfd::AsyncMessageDialog::new()
-        .set_level(level)
-        .set_title(title)
-        .set_description(description);
-    window::run(main, move |window| dialog.set_parent(window)).then(|dialog| {
-        Task::perform(dialog.show(), |_| {
-            Message::Conversation(ConversationEvent::ExportSessionHtmlDone(
-                export::ExportOutcome::Cancelled,
-            ))
-        })
+) -> AppTask {
+    let title = title.to_string();
+    let description = description.to_string();
+    AppTask::perform_window_silent(move |window| {
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_level(level)
+            .set_title(title)
+            .set_description(description)
+            .set_parent(window);
+        async move {
+            dialog.show().await;
+        }
     })
-}
-
-/// Scroll the tab bar by `delta` pixels, clamping to valid range.
-fn scroll_tab_bar(s: &mut TabBarScrollState, delta: f32) -> Task<Message> {
-    let new_x = (s.offset + delta).clamp(0.0, s.max_offset());
-    s.offset = new_x;
-    crate::views::session_tabs::scroll_tab_bar_to(new_x).discard()
-}
-
-/// Pin the viewport, then deliver the event built for the viewing tab's number.
-fn pin_scroll_then(
-    app: &App,
-    event: impl Fn(usize) -> ConversationEvent + Send + 'static,
-) -> Task<Message> {
-    let tab_number = app.conversation.viewing().number;
-    views::pin_scroll()
-        .then(move |()| Task::done(event(tab_number)))
-        .map(Message::Conversation)
 }
 
 /// Set raw source for a `(turn, body)` to `show`, or clear all when `None`.
 pub(crate) fn set_markdown_source(
-    app: &App,
+    app: &mut App,
     change: Option<(usize, SourceBody, bool)>,
-) -> Task<Message> {
-    pin_scroll_then(app, move |tab_number| {
-        ConversationEvent::ApplyMarkdownSource(tab_number, change)
-    })
+) -> AppTask {
+    let tab = app.conversation.viewing_mut();
+    if let Some((turn, body, show)) = change {
+        tab.markdown_source_turns.set((turn, body), show);
+        prune_stale_markdown_sources(&tab.session, &mut tab.markdown_source_turns);
+    } else {
+        tab.markdown_source_turns.clear();
+    }
+    AppTask::none()
 }
 
-pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
+pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
     match event {
         ConversationEvent::NavigateSession(up) => {
             return navigate_session(app, up);
@@ -114,12 +86,11 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
         ConversationEvent::SearchEvent(event) => {
             return search_event(app, event);
         }
-        ConversationEvent::ToggleHeaderActionsMenu => {
-            app.conversation.header_menu_open = !app.conversation.header_menu_open;
+        ConversationEvent::SessionMenuOpenChanged(open) => {
+            app.conversation.session_menu_open = open;
         }
         ConversationEvent::CopySessionTitle => {
-            close_header_menu(app);
-            return iced::clipboard::write(localized_header_title(app)).discard();
+            return AppTask::ui(UiCommand::CopyText(localized_header_title(app)));
         }
         ConversationEvent::Copy { text, markdown } => {
             let text = if markdown {
@@ -127,22 +98,18 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             } else {
                 text
             };
-            return iced::clipboard::write(text).discard();
+            return AppTask::ui(UiCommand::CopyText(text));
         }
         ConversationEvent::ResendSessionHistory => {
-            close_header_menu(app);
             return resend_session(app);
         }
         ConversationEvent::CloneSession => {
-            close_header_menu(app);
             return clone_session(app);
         }
         ConversationEvent::CompactSession => {
-            close_header_menu(app);
             return compact_session(app);
         }
         ConversationEvent::ExportSessionHtml => {
-            close_header_menu(app);
             return export_session_html(app);
         }
         ConversationEvent::ExportSessionHtmlDone(outcome) => match outcome {
@@ -150,7 +117,6 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             export::ExportOutcome::SavedButNotOpened(error) => {
                 let lang = app.settings.language;
                 return show_message_dialog(
-                    app.main_window,
                     rfd::MessageLevel::Warning,
                     lang.tr("Export saved"),
                     &error,
@@ -159,26 +125,32 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             export::ExportOutcome::Failed(error) => {
                 let lang = app.settings.language;
                 return show_message_dialog(
-                    app.main_window,
                     rfd::MessageLevel::Error,
                     lang.tr("Export session failed"),
                     &error,
                 );
             }
         },
-        ConversationEvent::AppClosing => {
-            app.conversation.stop();
-            crate::acp::stop(app);
-            app.save_settings();
-            snapshot::cleanup_snapshots(app);
-            process::shutdown();
-            return iced::exit();
-        }
         ConversationEvent::NewSession => {
+            app.conversation.session_menu_open = false;
             let options = app.new_tab_options();
             return new_session(app, options, String::new());
         }
         ConversationEvent::LoadSession(entry) => return load_session(app, entry),
+        ConversationEvent::LoadEarlierSessions(before) => {
+            return load_earlier_sessions(app, before);
+        }
+        ConversationEvent::FilesDropped(paths) => {
+            app.prompt.clear_drop_hover();
+            if paths.is_empty() {
+                return AppTask::none();
+            }
+            return crate::app::prompt::validate_candidates(
+                paths
+                    .into_iter()
+                    .map(|p| (AttachmentKind::from_path(&p), p)),
+            );
+        }
         ConversationEvent::SwitchTab(number) => return switch_tab(app, number),
         ConversationEvent::SwitchTabByDigit(digit) => return switch_tab_by_digit(app, digit),
         ConversationEvent::CloseTab(number) => return close_tab(app, number),
@@ -226,7 +198,7 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                     app.prompt.agents_md.0 = preferred && scan.agents_md_exists;
                 }
             }
-            return Task::none();
+            return AppTask::none();
         }
         ConversationEvent::TaskSpawnReady(spawn) => return continue_task_spawn(app, *spawn),
         ConversationEvent::RenewSpawnReady(spawn) => return continue_renew_spawn(app, *spawn),
@@ -241,24 +213,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
             let tab = app.conversation.viewing_mut();
             let expanded = tab.expanded_turns.contains(&key);
             tab.expanded_turns.set(key, !expanded);
-            tab.search.invalidate_offsets();
-            app.layout.focused = None;
         }
         ConversationEvent::SetMarkdownSource(turn, body, show) => {
             return set_markdown_source(app, Some((turn, body, show)));
-        }
-        ConversationEvent::ApplyMarkdownSource(tab_number, change) => {
-            if app.conversation.viewing_tab_number() != tab_number {
-                return Task::none();
-            }
-            let tab = app.conversation.viewing_mut();
-            if let Some((turn, body, show)) = change {
-                tab.markdown_source_turns.set((turn, body), show);
-                prune_stale_markdown_sources(&tab.session, &mut tab.markdown_source_turns);
-            } else {
-                tab.markdown_source_turns.clear();
-            }
-            tab.search.invalidate_offsets();
         }
         ConversationEvent::ToggleAttachmentPreview(path, kind) => {
             return toggle_attachment_preview(app, path, kind);
@@ -266,7 +223,7 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
         ConversationEvent::AttachmentPreviewLoaded(number, path, generation, result) => {
             let Some(pos) = app.conversation.tab_pos(number) else {
                 // Tab closed while loading — drop the stale preview.
-                return Task::none();
+                return AppTask::none();
             };
             let tab = &mut app.conversation.session_tabs[pos];
             // A newer request for the same path wins; drop older results.
@@ -277,25 +234,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                 let preview =
                     result.map_or_else(AttachmentPreview::Failed, AttachmentPreview::Ready);
                 tab.attachment_previews.insert(path, preview);
-                tab.search.invalidate_offsets();
             }
         }
         ConversationEvent::ToggleDialogExpand(index) => {
-            let tab = app.conversation.viewing();
-            if !tab.expanded_dialogs.contains(&index) {
-                // Pause following so stream chunks don't re-snap to the end while the dialog is open.
-                tab.session_state.pause_auto_scroll();
-            }
-            app.layout.focused = None;
-            // Pin the current offset before the layout changes, then toggle.
-            return pin_scroll_then(app, move |tab_number| {
-                ConversationEvent::ApplyDialogExpand(tab_number, index)
-            });
-        }
-        ConversationEvent::ApplyDialogExpand(tab_number, index) => {
-            if app.conversation.viewing_tab_number() != tab_number {
-                return Task::none();
-            }
             let tab = app.conversation.viewing_mut();
             let collapsing = tab.expanded_dialogs.contains(&index);
             tab.expanded_dialogs.set(index, !collapsing);
@@ -304,7 +245,6 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                 // re-expanding shows compact headers instead of full results.
                 collapse_tool_turns(tab, Some(index));
             }
-            tab.search.invalidate_offsets();
         }
         ConversationEvent::ToggleAllDialogsExpand => {
             let tab = app.conversation.viewing_mut();
@@ -315,22 +255,13 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                 // Collapsing every dialog also collapses every tool turn.
                 collapse_tool_turns(tab, None);
             }
-            tab.search.invalidate_offsets();
-            app.layout.focused = None;
-        }
-        ConversationEvent::DialogHoverEnter(index) => {
-            app.conversation.hovered_dialog = Some(index);
-        }
-        ConversationEvent::DialogHoverExit(index) => {
-            if app.conversation.hovered_dialog == Some(index) {
-                app.conversation.hovered_dialog = None;
-            }
+            return AppTask::none();
         }
         ConversationEvent::RequestDeleteDialog(index) => {
             let lang = app.settings.language;
             let tab = app.conversation.viewing();
             if tab.running() || index >= tab.session.dialogs.len() {
-                return Task::none();
+                return AppTask::none();
             }
             let dialog = &tab.session.dialogs[index];
             let title = views::dialog_header_title(dialog, index, lang);
@@ -341,65 +272,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> Task<Message> {
                 title,
                 ask,
             });
-            app.conversation.hovered_dialog = None;
-        }
-        ConversationEvent::SessionPickerFocused => {
-            app.layout.focused = Some(FocusedTarget::SessionPicker);
-        }
-        ConversationEvent::DefocusSessionPicker => {
-            app.layout.focused = None;
-        }
-        ConversationEvent::AskInputChanged(input) => {
-            app.conversation.viewing_mut().session_state.ask_input = input;
-        }
-        ConversationEvent::TurnOffsetsMeasured(tab_number, generation, offsets, target_y) => {
-            let Some(pos) = app.conversation.tab_pos(tab_number) else {
-                // Tab was closed while measurement was in flight — discard.
-                return Task::none();
-            };
-            let tab = &mut app.conversation.session_tabs[pos];
-            tab.search.handle_offsets(generation, offsets);
-            // Only scroll if the originating tab is still being viewed;
-            // otherwise store the offsets silently so the next switch-to-tab
-            // can use cached values without disrupting the current view.
-            if pos == app.conversation.viewing {
-                return views::scroll_to(target_y).discard();
-            }
-        }
-        ConversationEvent::TabBarScrollLeftHold => {
-            app.conversation.tab_bar_held_direction = Some(TabBarDirection::Left);
-            return scroll_tab_bar(&mut app.conversation.tab_bar_scroll, -TAB_SCROLL_STEP);
-        }
-        ConversationEvent::TabBarScrollRightHold => {
-            app.conversation.tab_bar_held_direction = Some(TabBarDirection::Right);
-            return scroll_tab_bar(&mut app.conversation.tab_bar_scroll, TAB_SCROLL_STEP);
-        }
-        ConversationEvent::TabBarScrollTick => {
-            let dir = match app.conversation.tab_bar_held_direction {
-                Some(d) => d,
-                None => return Task::none(),
-            };
-            let can_scroll = match dir {
-                TabBarDirection::Left => app.conversation.tab_bar_scroll.can_scroll_left(),
-                TabBarDirection::Right => app.conversation.tab_bar_scroll.can_scroll_right(),
-            };
-            if !can_scroll {
-                return Task::none();
-            }
-            let delta = match dir {
-                TabBarDirection::Left => -TAB_SCROLL_STEP,
-                TabBarDirection::Right => TAB_SCROLL_STEP,
-            };
-            return scroll_tab_bar(&mut app.conversation.tab_bar_scroll, delta);
-        }
-        ConversationEvent::TabBarArrowEnter(dir) => {
-            app.conversation.tab_bar_hovered_direction = Some(dir);
-        }
-        ConversationEvent::TabBarArrowExit => {
-            app.conversation.tab_bar_hovered_direction = None;
         }
     }
-    Task::none()
+    AppTask::none()
 }
 
 /// Decode at twice the on-screen size, keeping previews sharp on HiDPI displays.
@@ -413,14 +288,12 @@ fn preview_decode_budget() -> (u32, u64) {
 }
 
 /// Toggle an attachment preview, loading its content off-thread on first open.
-fn toggle_attachment_preview(app: &mut App, path: String, kind: AttachmentKind) -> Task<Message> {
+fn toggle_attachment_preview(app: &mut App, path: String, kind: AttachmentKind) -> AppTask {
     let workspace = app.prompt.workspace.1.clone();
     let tab = app.conversation.viewing_mut();
     let was_open = tab.attachment_previews.remove(&path).is_some();
-    tab.search.invalidate_offsets();
-    app.layout.focused = None;
     if was_open {
-        return Task::none();
+        return AppTask::none();
     }
 
     tab.preview_generation += 1;
@@ -430,7 +303,7 @@ fn toggle_attachment_preview(app: &mut App, path: String, kind: AttachmentKind) 
     let tab_number = tab.number;
 
     let load_path = path.clone();
-    Task::perform(
+    AppTask::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 load_attachment_preview(&load_path, kind, &workspace)
@@ -459,9 +332,20 @@ fn load_attachment_preview(
         AttachmentKind::Image => {
             let (max_side, max_pixels) = preview_decode_budget();
             let preview = crabot::tools::decode_for_preview(&resolved, max_side, max_pixels)?;
-            Ok(PreviewContent::Image(
-                iced::widget::image::Handle::from_rgba(preview.width, preview.height, preview.rgba),
-            ))
+            let rgba = image::RgbaImage::from_raw(preview.width, preview.height, preview.rgba)
+                .ok_or_else(|| "invalid preview RGBA buffer size".to_string())?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(rgba)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok(PreviewContent::Image {
+                image: Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    png.into_inner(),
+                )),
+                width: preview.width,
+                height: preview.height,
+            })
         }
         AttachmentKind::Text => crabot::tools::read_text_attachment(&resolved).map(|text| {
             PreviewContent::Text(crabot::chat::attachment_text(path, text.as_deref()).into())
@@ -470,7 +354,7 @@ fn load_attachment_preview(
 }
 
 /// Open a save dialog and export the viewing session to an HTML file.
-fn export_session_html(app: &App) -> Task<Message> {
+fn export_session_html(app: &App) -> AppTask {
     let lang = app.settings.language;
     let tab = app.conversation.viewing();
     let title = localized_header_title(app);
@@ -478,26 +362,30 @@ fn export_session_html(app: &App) -> Task<Message> {
     let session = tab.session.clone();
     let expanded_dialogs = tab.expanded_dialogs.clone();
     let expanded_turns = tab.expanded_turns.clone();
+    let theme_preset = app.layout.live_theme;
 
     // Async save dialog (sync blocks the executor); rendering/writing run
     // off-thread via spawn_blocking.
-    Task::perform(
+    AppTask::perform_window(move |window| {
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_file_name(file_name)
+            .set_parent(window);
         async move {
-            let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_file_name(file_name)
-                .save_file()
-                .await
-            else {
-                return export::ExportOutcome::Cancelled;
+            let Some(handle) = dialog.save_file().await else {
+                return Message::Conversation(ConversationEvent::ExportSessionHtmlDone(
+                    export::ExportOutcome::Cancelled,
+                ));
             };
             let path = handle.path().to_path_buf();
-            tokio::task::spawn_blocking(move || {
+            drop(handle);
+            let outcome = tokio::task::spawn_blocking(move || {
                 let html = export::render_session_html(
                     &session,
                     &title,
                     lang,
                     &expanded_dialogs,
                     &expanded_turns,
+                    theme_preset,
                 );
                 if let Err(e) = std::fs::write(&path, html) {
                     return export::ExportOutcome::Failed(
@@ -518,28 +406,35 @@ fn export_session_html(app: &App) -> Task<Message> {
             .await
             .unwrap_or_else(|e| {
                 export::ExportOutcome::Failed(format!("{}: {e}", lang.tr("Export task failed")))
-            })
-        },
-        |result| Message::Conversation(ConversationEvent::ExportSessionHtmlDone(result)),
-    )
+            });
+            Message::Conversation(ConversationEvent::ExportSessionHtmlDone(outcome))
+        }
+    })
 }
 
-/// Push a tab onto the conversation, clear focus, and return its position.
+/// Push a tab onto the conversation and return its position.
 fn push_tab(app: &mut App, tab: SessionTab) -> usize {
     let pos = app.conversation.session_tabs.len();
     app.conversation.session_tabs.push(tab);
-    app.layout.focused = None;
     pos
 }
 
 /// New session tab that becomes the viewing one (user/renew/ACP tabs);
 /// `parent` is the spawning session's id, empty for user tabs.
-pub(crate) fn new_session(app: &mut App, options: PromptOptions, parent: String) -> Task<Message> {
+pub(crate) fn new_session(app: &mut App, options: PromptOptions, parent: String) -> AppTask {
     let pos = spawn_tab(app, &options, parent);
+    let tab_number = app.conversation.session_tabs[pos].number;
     let options_task = app.set_viewing(pos);
 
-    // Fresh tab has no saved scroll offset — scroll to top.
-    views::scroll_to_start().discard().chain(options_task)
+    // Fresh tab — scroll to top and focus immediately, independent of option scans.
+    AppTask::batch([
+        AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::Start)),
+        AppTask::ui(UiCommand::focus(
+            crate::app::InputFocus::Composer,
+            Some(tab_number),
+        )),
+        options_task,
+    ])
 }
 
 /// Create a tab with the next number and `parent`'s session id, then push it.
@@ -552,40 +447,45 @@ fn spawn_tab(app: &mut App, options: &PromptOptions, parent: String) -> usize {
 }
 
 /// Restore app state to match the tab at `pos`.
-fn restore_viewing_tab(app: &mut App, pos: usize) -> Task<Message> {
-    let scroll_offset = app.conversation.session_tabs[pos].scroll_offset;
-    let options_task = app.set_viewing(pos);
-    views::scroll_to(scroll_offset)
-        .discard()
-        .chain(options_task)
+fn restore_viewing_tab(app: &mut App, pos: usize) -> AppTask {
+    app.set_viewing(pos)
 }
 
 /// Show `session` in a new tab, surface it in the picker, and switch to it.
-fn open_session_tab(app: &mut App, session: Session) -> Task<Message> {
+fn open_session_tab(app: &mut App, session: Session) -> AppTask {
     let number = app.conversation.next_tab_number();
     let pos = push_tab(app, SessionTab::from_session(number, session));
     tracing::debug!(tab = number, "session opened in a new tab");
     surface_session_in_list(app, pos);
-    restore_viewing_tab(app, pos)
+    let options_task = restore_viewing_tab(app, pos);
+    AppTask::batch([
+        AppTask::ui(UiCommand::scroll(number, ScrollTarget::Start)),
+        options_task,
+    ])
 }
 
 /// Switch the viewing tab to the one with the given number.
-pub(super) fn switch_tab(app: &mut App, number: usize) -> Task<Message> {
-    close_header_menu(app);
+pub(super) fn switch_tab(app: &mut App, number: usize) -> AppTask {
+    switch_tab_inner(app, number, true)
+}
+
+fn switch_tab_inner(app: &mut App, number: usize, close_menu: bool) -> AppTask {
+    if close_menu {
+        app.conversation.session_menu_open = false;
+    }
     let Some(pos) = app.conversation.tab_pos(number) else {
-        return Task::none();
+        return AppTask::none();
     };
     if pos == app.conversation.viewing {
-        return Task::none();
+        return AppTask::none();
     }
 
-    app.layout.focused = None;
     // Remove from pending-ask queue — the user is now viewing this tab.
     app.conversation.pending_ask_queue.retain(|&n| n != number);
 
-    let restore_task = restore_viewing_tab(app, pos);
+    let options_task = app.set_viewing(pos);
 
-    restore_task.chain(reveal_pending_ask(app, pos))
+    options_task.chain(reveal_pending_ask(app, pos))
 }
 
 /// Whether the tab at `pos` has a pending ask request awaiting an answer.
@@ -597,16 +497,19 @@ fn has_pending_ask(app: &App, pos: usize) -> bool {
 }
 
 /// Scroll to and focus the ask controls of a tab with a pending question.
-fn reveal_pending_ask(app: &App, pos: usize) -> Task<Message> {
+fn reveal_pending_ask(app: &App, pos: usize) -> AppTask {
     if has_pending_ask(app, pos) {
-        reveal_ask().discard()
+        let tab_number = app.conversation.session_tabs[pos].number;
+        AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::RevealAsk)).chain(AppTask::ui(
+            UiCommand::focus(crate::app::InputFocus::AskAnswer, Some(tab_number)),
+        ))
     } else {
-        Task::none()
+        AppTask::none()
     }
 }
 
 /// Switch to the tab at the given 1-based position; digit 0 means the last tab.
-fn switch_tab_by_digit(app: &mut App, digit: usize) -> Task<Message> {
+fn switch_tab_by_digit(app: &mut App, digit: usize) -> AppTask {
     let tabs = &app.conversation.session_tabs;
     let number = if digit == 0 {
         tabs.last().map(|t| t.number)
@@ -615,7 +518,7 @@ fn switch_tab_by_digit(app: &mut App, digit: usize) -> Task<Message> {
     };
     match number {
         Some(n) => switch_tab(app, n),
-        None => Task::none(),
+        None => AppTask::none(),
     }
 }
 
@@ -623,12 +526,12 @@ fn switch_tab_by_digit(app: &mut App, digit: usize) -> Task<Message> {
 ///
 /// Running tabs cannot be closed (the close button is disabled).
 /// The last remaining tab is replaced with a fresh one.
-fn close_tab(app: &mut App, number: usize) -> Task<Message> {
+fn close_tab(app: &mut App, number: usize) -> AppTask {
     let Some(pos) = app.conversation.tab_pos(number) else {
-        return Task::none();
+        return AppTask::none();
     };
     if app.conversation.session_tabs[pos].running() {
-        return Task::none();
+        return AppTask::none();
     }
     let was_viewing = pos == app.conversation.viewing;
     // The last tab is replaced by a fresh one inheriting the closed tab's options.
@@ -653,13 +556,11 @@ fn close_tab(app: &mut App, number: usize) -> Task<Message> {
         app.conversation.viewing = app.conversation.session_tabs.len().saturating_sub(1);
     }
 
-    app.layout.focused = None;
-
     // Restore the newly-viewed tab's state (options + scroll) if the closed tab was viewing.
     if was_viewing {
         return restore_viewing_tab(app, app.conversation.viewing);
     }
-    Task::none()
+    AppTask::none()
 }
 
 /// Remove tool-turn expansion keys from `expanded_turns`.
@@ -680,12 +581,17 @@ fn collapse_tool_turns(tab: &mut SessionTab, dialog_index: Option<usize>) {
     }
 }
 
-fn load_session(app: &mut App, entry: SessionEntry) -> Task<Message> {
+fn load_session(app: &mut App, entry: SessionEntry) -> AppTask {
+    app.conversation.session_menu_open = false;
+    load_session_entry(app, entry)
+}
+
+fn load_session_entry(app: &mut App, entry: SessionEntry) -> AppTask {
     if let Some(before) = entry.load_before() {
         return load_earlier_sessions(app, before.to_owned());
     }
     if !entry.is_session() {
-        return Task::none();
+        return AppTask::none();
     }
     // If the session is already open in a tab, just switch to it.
     if let Some(existing) = app
@@ -696,25 +602,17 @@ fn load_session(app: &mut App, entry: SessionEntry) -> Task<Message> {
     {
         let tab = &mut app.conversation.session_tabs[existing];
         tab.expanded_dialogs.clear();
-        tab.search.invalidate_offsets();
         if existing != app.conversation.viewing {
-            // Keep the picker focused so arrow-key navigation continues to work,
-            // unless the target tab has a pending ask (whose input wins focus).
-            let has_ask = has_pending_ask(app, existing);
-            let task = switch_tab(app, app.conversation.session_tabs[existing].number);
-            if !has_ask {
-                app.layout.focused = Some(FocusedTarget::SessionPicker);
-            }
-            return task;
+            return switch_tab_inner(app, app.conversation.session_tabs[existing].number, false);
         }
-        return Task::none();
+        return AppTask::none();
     }
 
     let mut session = match Session::load(&entry.path) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!("Failed to load session: {error}");
-            return Task::none();
+            return AppTask::none();
         }
     };
     app.seed_session_options(&mut session);
@@ -727,22 +625,23 @@ fn load_session(app: &mut App, entry: SessionEntry) -> Task<Message> {
     // The replaced tab may owe its parent a task result.
     session_state::cancel_pending_task(app, number);
     *app.conversation.viewing_mut() = SessionTab::from_session(number, session);
-    // Refresh the live pane and scroll to the loaded session's start.
-    restore_viewing_tab(app, app.conversation.viewing)
+    // Scroll to the loaded session's start before option scans; options_task must not delay it.
+    let options_task = app.set_viewing(app.conversation.viewing);
+    AppTask::ui(UiCommand::scroll(number, ScrollTarget::Start)).chain(options_task)
 }
 
 /// Load the next batch of older months into the session dropdown.
-fn load_earlier_sessions(app: &mut App, before: String) -> Task<Message> {
+fn load_earlier_sessions(app: &mut App, before: String) -> AppTask {
     let workspace = app.prompt.workspace.1.clone();
     let lang = app.settings.language;
     // Repeat clicks and stale snapshots find no clickable row to swap.
     if !mark_loading(&mut app.conversation.session_list, &before, lang) {
-        return Task::none();
+        return AppTask::none();
     }
     if let Some(cached) = app.conversation.session_list_cache.get_mut(&workspace) {
         mark_loading(cached, &before, lang);
     }
-    Task::perform(
+    AppTask::perform(
         async move {
             let path = workspace.clone();
             let label = workspace.display().to_string();
@@ -775,82 +674,84 @@ pub(crate) fn ensure_current_listed(app: &mut App) {
     surface_session_in_list(app, app.conversation.viewing);
 }
 
-fn navigate_session(app: &mut App, up: bool) -> Task<Message> {
-    let viewing_is_streaming = app.conversation.viewing_is_streaming();
-    let list_empty = app.conversation.session_list.is_empty();
-    let is_picker_focused = app.layout.focused == Some(FocusedTarget::SessionPicker);
-
-    // A pick opens a new tab while running, so arrows must not navigate.
-    if !is_picker_focused || viewing_is_streaming || list_empty {
-        let task = views::scroll_by(if up { -SCROLL_STEP } else { SCROLL_STEP });
-        return if up {
-            session_state::pause_and_scroll(app, task)
-        } else {
-            task.discard()
-        };
+fn navigate_session(app: &mut App, up: bool) -> AppTask {
+    // Picking opens a new tab while running, so arrows must not navigate then.
+    let can_navigate = app.conversation.session_menu_open
+        && !app.conversation.viewing_is_streaming()
+        && !app.conversation.session_list.is_empty();
+    if can_navigate {
+        return adjacent_session_entry(app, up)
+            .map_or_else(AppTask::none, |entry| load_session_entry(app, entry));
     }
+    let tab_number = app.conversation.viewing_tab_number();
+    let delta = if up { -SCROLL_STEP } else { SCROLL_STEP };
+    AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::By(delta)))
+}
 
-    let current = app
-        .conversation
-        .session_list
+/// Neighboring loadable session entry in the picker list, wrapping around.
+fn adjacent_session_entry(app: &App, up: bool) -> Option<SessionEntry> {
+    let list = &app.conversation.session_list;
+    let len = list.len();
+    if len == 0 {
+        return None;
+    }
+    let current = list
         .iter()
-        .position(|entry| entry.id == app.conversation.viewing().session.id);
-
-    // Find the next session entry, wrapping around the list.
-    let next_idx = |idx: usize, up: bool| -> Option<usize> {
-        let len = app.conversation.session_list.len();
-        let step = |i: usize| {
-            if up {
-                i.checked_sub(1).unwrap_or(len - 1)
-            } else {
-                (i + 1) % len
-            }
-        };
-        let start = step(idx);
-        let mut i = start;
-        loop {
-            if app.conversation.session_list[i].is_session() {
-                return Some(i);
-            }
-            i = step(i);
-            if i == start {
-                return None; // no sessions to navigate to
-            }
+        .position(|entry| entry.is_session() && entry.id == app.conversation.viewing().session.id);
+    let step = |index: usize| {
+        if up {
+            index.checked_sub(1).unwrap_or(len - 1)
+        } else {
+            (index + 1) % len
         }
     };
-
-    let entry = current
-        .and_then(|idx| next_idx(idx, up))
-        .map(|i| app.conversation.session_list[i].clone());
-    entry.map_or_else(Task::none, |entry| {
-        Task::done(Message::Conversation(ConversationEvent::LoadSession(entry)))
-    })
+    let start = current.map(step).unwrap_or(if up { len - 1 } else { 0 });
+    let mut index = start;
+    loop {
+        if list[index].is_session() {
+            return Some(list[index].clone());
+        }
+        index = step(index);
+        if index == start {
+            return None;
+        }
+    }
 }
 
 // ── ask tool ───────────────────────────────────────────────────────
 
-fn ask_action(app: &mut App, action: AskAction) -> Task<Message> {
+fn ask_action(app: &mut App, action: AskAction) -> AppTask {
     let result = match action {
         AskAction::OptionSelected(option) => {
             app.conversation.viewing_mut().session_state.ask_input = option;
-            return Task::none();
+            return AppTask::none();
         }
         AskAction::Extend => {
             app.conversation
                 .viewing_mut()
                 .session_state
                 .extend_ask_deadline();
-            return Task::none();
+            return AppTask::none();
         }
-        AskAction::Ok => Ok(app.conversation.viewing().session_state.ask_input.clone()),
+        AskAction::Ok => {
+            let input = &app.conversation.viewing().session_state.ask_input;
+            if input.is_empty() {
+                return AppTask::none();
+            }
+            Ok(input.clone())
+        }
         AskAction::YouDecide => Ok("No preference. Use your best judgment.".into()),
         AskAction::EnterAnswer => {
             let state = &mut app.conversation.viewing_mut().session_state;
             state.ask_custom_input = !state.ask_custom_input;
             return if state.ask_custom_input {
-                widget::operation::focus(ASK_INPUT.clone())
+                let tab_number = app.conversation.viewing_tab_number();
+                AppTask::ui(UiCommand::focus(
+                    crate::app::InputFocus::AskAnswer,
+                    Some(tab_number),
+                ))
             } else {
-                Task::none()
+                AppTask::none()
             };
         }
     };
@@ -888,7 +789,7 @@ fn successor_options(
 }
 
 /// Complete a renew spawn once its workspace scan has landed off-thread.
-fn continue_renew_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
+fn continue_renew_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
     let parent_pos = app.conversation.tab_pos(spawn.number);
     let parent_id = parent_pos
         .map(|p| app.conversation.session_tabs[p].session.id.clone())
@@ -897,7 +798,7 @@ fn continue_renew_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
     let new_task = new_session(app, options, parent_id);
     let tab_pos = app.conversation.viewing;
     let SpawnKind::Renew { mode } = &spawn.kind else {
-        return Task::none();
+        return AppTask::none();
     };
     let user_prompt = UserPrompt::new(*mode, spawn.prompt, spawn.workspace_tree);
     let launch_task = launch_dialog(app, tab_pos, &spawn.model, user_prompt, None);
@@ -905,7 +806,7 @@ fn continue_renew_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
 }
 
 /// Complete a task-tool spawn once its workspace scan and preamble read finish.
-fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
+fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
     // The scan is done: this spawn's reserved slot becomes the spawned tab.
     app.conversation.release_task_slot();
     let SpawnKind::Task {
@@ -914,7 +815,7 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
         preamble,
     } = &spawn.kind
     else {
-        return Task::none();
+        return AppTask::none();
     };
     // The parent may have closed or stopped waiting while the scan ran.
     let Some(parent_pos) = app.conversation.waiting_task_pos(spawn.number, call_id) else {
@@ -963,10 +864,10 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> Task<Message> {
 }
 
 /// Handle search-bar events on the viewing tab.
-fn search_event(app: &mut App, event: crate::views::SearchEvent) -> Task<Message> {
+fn search_event(app: &mut App, event: crate::views::SearchEvent) -> AppTask {
     let tab_number = app.conversation.viewing_tab_number();
     let tab = app.conversation.viewing_mut();
-    views::search_bar::update_on(event, tab, tab_number).map(Message::Conversation)
+    views::search_bar::update_on(event, tab, tab_number)
 }
 
 // ── send / resend ──────────────────────────────────────────────────
@@ -980,8 +881,8 @@ fn has_image_attachments(app: &App) -> bool {
 
 /// Normalized prompt text (or the attachment-only placeholder), if non-empty.
 fn normalized_prompt_content(app: &App) -> Option<String> {
-    let raw = app.prompt.user_prompt.text();
-    let content = crabot::tools::normalize_newlines(&raw);
+    let raw = app.prompt.user_prompt.as_str();
+    let content = crabot::tools::normalize_newlines(raw);
     if content.trim().is_empty() {
         return if app.prompt.attachments.is_empty() {
             None
@@ -998,14 +899,13 @@ fn take_prompt_draft(app: &mut App) -> (Option<WorkMode>, bool, Vec<UserAttachme
     let with_tree = app.prompt.files.enabled;
     let attachments = std::mem::take(&mut app.prompt.attachments);
     app.prompt.files.enabled = false;
-    app.prompt.attachment_menu_expanded = false;
     app.prompt.recipe_dropdown_expanded = false;
-    app.prompt.user_prompt.clear();
+    app.set_composer_text(String::new(), true);
     (mode, with_tree, attachments)
 }
 
 /// Refuse attachments that disappeared after selection without clearing the prompt.
-fn missing_attachment_guard(app: &App) -> Option<Task<Message>> {
+fn missing_attachment_guard(app: &App) -> Option<AppTask> {
     let lang = app.settings.language;
     let missing = app
         .prompt
@@ -1016,7 +916,6 @@ fn missing_attachment_guard(app: &App) -> Option<Task<Message>> {
         .tr("{} is no longer available. Remove it and try again.")
         .replacen("{}", missing.display_name(), 1);
     Some(show_message_dialog(
-        app.main_window,
         rfd::MessageLevel::Warning,
         lang.tr("Attachment not sent"),
         &body,
@@ -1024,7 +923,7 @@ fn missing_attachment_guard(app: &App) -> Option<Task<Message>> {
 }
 
 /// Refuse missing attachments or images unsupported by `model`.
-fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>> {
+fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<AppTask> {
     if let Some(task) = missing_attachment_guard(app) {
         return Some(task);
     }
@@ -1036,7 +935,6 @@ fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>
     {
         let lang = app.settings.language;
         return Some(show_message_dialog(
-            app.main_window,
             rfd::MessageLevel::Warning,
             lang.tr("Images not supported"),
             lang.tr(
@@ -1047,19 +945,19 @@ fn attachment_send_guard(app: &App, model: &ModelConfig) -> Option<Task<Message>
     None
 }
 
-pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
+pub(crate) fn send_prompt(app: &mut App) -> AppTask {
     if app.prompt.multi_model.is_active(&app.models) {
         return send_multi_prompt(app);
     }
     let Some(content) = normalized_prompt_content(app) else {
-        return Task::none();
+        return AppTask::none();
     };
     let Some(model) = app.selected_model_config() else {
-        return Task::none();
+        return AppTask::none();
     };
     if app.prompt.workspace.1.as_os_str().is_empty() {
         app.overlay.show_workspace_dialog = true;
-        return Task::none();
+        return AppTask::none();
     }
     if let Some(task) = attachment_send_guard(app, &model) {
         return task;
@@ -1087,7 +985,7 @@ pub(crate) fn send_prompt(app: &mut App) -> Task<Message> {
 
     // Rebuild the tree at send time so the model sees the current workspace layout.
     let workspace = app.prompt.workspace.1.clone();
-    Task::perform(
+    AppTask::perform(
         async move {
             let files_tree = super::prompt::scan_files_tree(workspace).await;
             PendingSend {
@@ -1110,7 +1008,7 @@ pub(crate) fn dispatch_prompt(
     tab_pos: usize,
     model: &ModelConfig,
     user_prompt: UserPrompt,
-) -> Task<Message> {
+) -> AppTask {
     let options = app.tab_options(tab_pos);
     dispatch_prompt_with_options(app, tab_pos, model, user_prompt, &options)
 }
@@ -1122,11 +1020,11 @@ fn dispatch_prompt_with_options(
     model: &ModelConfig,
     user_prompt: UserPrompt,
     options: &PromptOptions,
-) -> Task<Message> {
+) -> AppTask {
     let tab = &mut app.conversation.session_tabs[tab_pos];
     if tab.running() {
         tab.session_state.inject_prompt(user_prompt);
-        return Task::none();
+        return AppTask::none();
     }
     launch_dialog_with_options(app, tab_pos, model, user_prompt, None, options)
 }
@@ -1144,7 +1042,7 @@ pub(crate) struct PendingSend {
 }
 
 /// Complete a checked-path send once the off-thread tree scan lands.
-fn continue_send_with_fresh_tree(app: &mut App, pending: PendingSend) -> Task<Message> {
+fn continue_send_with_fresh_tree(app: &mut App, pending: PendingSend) -> AppTask {
     let PendingSend {
         tab_number,
         content,
@@ -1155,7 +1053,7 @@ fn continue_send_with_fresh_tree(app: &mut App, pending: PendingSend) -> Task<Me
         options,
     } = pending;
     let Some(tab_pos) = app.conversation.tab_pos(tab_number) else {
-        return Task::none();
+        return AppTask::none();
     };
     let tree = (!files_tree.is_empty()).then_some(files_tree);
     dispatch_prompt_with_options(
@@ -1176,7 +1074,7 @@ fn can_reuse_empty_tab(tab: &SessionTab) -> bool {
 }
 
 /// Fan the editor's prompt out to the checked model configs in separate sessions.
-fn send_multi_prompt(app: &mut App) -> Task<Message> {
+fn send_multi_prompt(app: &mut App) -> AppTask {
     let targets: Vec<(String, ModelConfig)> = app
         .prompt
         .multi_model
@@ -1184,16 +1082,16 @@ fn send_multi_prompt(app: &mut App) -> Task<Message> {
         .map(|(label, cfg)| (label.to_string(), cfg.clone()))
         .collect();
     if targets.is_empty() {
-        return Task::none();
+        return AppTask::none();
     }
     let Some(content) = normalized_prompt_content(app) else {
-        return Task::none();
+        return AppTask::none();
     };
 
     // Validate the whole batch before consuming the draft so failures are atomic.
     if app.prompt.workspace.1.as_os_str().is_empty() {
         app.overlay.show_workspace_dialog = true;
-        return Task::none();
+        return AppTask::none();
     }
     if let Some(task) = missing_attachment_guard(app) {
         return task;
@@ -1214,7 +1112,6 @@ fn send_multi_prompt(app: &mut App) -> Task<Message> {
                 .tr("Some selected models do not accept image input: {}")
                 .replacen("{}", &non_vision.join(", "), 1);
             return show_message_dialog(
-                app.main_window,
                 rfd::MessageLevel::Warning,
                 lang.tr("Images not supported"),
                 &body,
@@ -1241,7 +1138,7 @@ fn send_multi_prompt(app: &mut App) -> Task<Message> {
 
     // Scan once so every target session receives the same workspace tree.
     let workspace = app.prompt.workspace.1.clone();
-    Task::perform(
+    AppTask::perform(
         async move {
             let files_tree = super::prompt::scan_files_tree(workspace).await;
             pending.prompt.workspace_tree = (!files_tree.is_empty()).then_some(files_tree);
@@ -1265,17 +1162,17 @@ pub(crate) struct PendingMultiSend {
 }
 
 /// Restore a failed batch's draft, or report it on the source session if the editor has newer text.
-fn restore_multi_draft(app: &mut App, pending: &PendingMultiSend) -> Task<Message> {
+fn restore_multi_draft(app: &mut App, pending: &PendingMultiSend) -> AppTask {
     if super::prompt::restore_draft(app, &pending.prompt) {
         app.prompt.files.enabled |= pending.with_tree;
-        return Task::none();
+        return AppTask::none();
     }
     if app
         .conversation
         .tab_pos(pending.source_tab_number)
         .is_none()
     {
-        return Task::none();
+        return AppTask::none();
     }
     let lang = app.settings.language;
     let reason = lang.tr(
@@ -1286,9 +1183,9 @@ fn restore_multi_draft(app: &mut App, pending: &PendingMultiSend) -> Task<Messag
 }
 
 /// Create (or reuse for the first target) the target sessions and launch all streams.
-fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Message> {
+fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> AppTask {
     if pending.targets.is_empty() {
-        return Task::none();
+        return AppTask::none();
     }
 
     // Models may have been edited in Settings while the tree scan ran.
@@ -1304,12 +1201,11 @@ fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Messa
             lang.tr("Unavailable model configs: {}")
                 .replacen("{}", &unavailable.join(", "), 1);
         let dialog = show_message_dialog(
-            app.main_window,
             rfd::MessageLevel::Warning,
             lang.tr("Model unavailable"),
             &body,
         );
-        return Task::batch([restore_multi_draft(app, &pending), dialog]);
+        return AppTask::batch([restore_multi_draft(app, &pending), dialog]);
     }
 
     let mut first_pos = app.conversation.viewing;
@@ -1347,12 +1243,16 @@ fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> Task<Messa
     // Select the first target and sync the pane if still on the source tab.
     if app.conversation.viewing_tab_number() == pending.source_tab_number {
         if app.conversation.viewing != first_pos {
-            tasks.push(views::scroll_to_end().discard());
+            let first_tab_number = app.conversation.session_tabs[first_pos].number;
+            tasks.push(AppTask::ui(UiCommand::scroll(
+                first_tab_number,
+                ScrollTarget::End,
+            )));
         }
         tasks.push(app.set_viewing(first_pos));
     }
 
-    Task::batch(tasks)
+    AppTask::batch(tasks)
 }
 
 /// Set up a new dialog from `content` on the given tab and start streaming.
@@ -1364,7 +1264,7 @@ fn launch_dialog(
     model: &ModelConfig,
     user_prompt: UserPrompt,
     system_prompt_override: Option<String>,
-) -> Task<Message> {
+) -> AppTask {
     // Background tabs use saved options; the viewing tab uses the live pane.
     let options = app.tab_options(tab_pos);
     launch_dialog_with_options(
@@ -1384,7 +1284,7 @@ fn launch_dialog_with_options(
     user_prompt: UserPrompt,
     system_prompt_override: Option<String>,
     options: &PromptOptions,
-) -> Task<Message> {
+) -> AppTask {
     let tab = &mut app.conversation.session_tabs[tab_pos];
     let dialog_index = tab.session.dialogs.len();
     tab.expanded_dialogs.clear();
@@ -1432,13 +1332,13 @@ pub(crate) fn prompt_dispatch_guard(
 }
 
 /// Auto-dispatch a prompt that was injected too late for the just-ended stream.
-pub(super) fn dispatch_pending(app: &mut App, tab_pos: usize) -> Task<Message> {
+pub(super) fn dispatch_pending(app: &mut App, tab_pos: usize) -> AppTask {
     let session_id = app.conversation.session_tabs[tab_pos].session.id.clone();
     // An ACP cancel drained during the terminal-event race window suppresses
     // the relaunch; resolve any feed it may have left behind.
     if crate::acp::take_cancelled(&session_id) {
         crate::acp::end_session(&session_id, true, None);
-        return Task::none();
+        return AppTask::none();
     }
     // Validate guards BEFORE taking the parked prompt so it isn't lost on
     // failure; a failed guard also resolves any ACP feed still waiting on
@@ -1447,11 +1347,11 @@ pub(super) fn dispatch_pending(app: &mut App, tab_pos: usize) -> Task<Message> {
         Ok(model) => model,
         Err(message) => {
             crate::acp::end_session(&session_id, false, Some(message));
-            return Task::none();
+            return AppTask::none();
         }
     };
     let Some(user_prompt) = app.conversation.take_pending_prompt(tab_pos) else {
-        return Task::none();
+        return AppTask::none();
     };
     app.prompt.files.enabled = false;
     launch_dialog(app, tab_pos, &model, user_prompt, None)
@@ -1459,19 +1359,19 @@ pub(super) fn dispatch_pending(app: &mut App, tab_pos: usize) -> Task<Message> {
 
 /// Hand a discarded pending prompt back to the editor, or report it when the
 /// editor already holds a newer draft.
-fn cancel_pending_prompt(app: &mut App, number: usize) -> Task<Message> {
+fn cancel_pending_prompt(app: &mut App, number: usize) -> AppTask {
     let Some(pos) = app.conversation.tab_pos(number) else {
-        return Task::none();
+        return AppTask::none();
     };
     let Some(prompt) = app.conversation.take_pending_prompt(pos) else {
-        return Task::none();
+        return AppTask::none();
     };
     // Model guidance, not a draft: discard the renew hint instead of restoring it.
     if prompt.content == RENEW_HINT_PROMPT {
-        return Task::none();
+        return AppTask::none();
     }
     if super::prompt::restore_draft(app, &prompt) {
-        return Task::none();
+        return AppTask::none();
     }
     let notice = session_state::unexecuted_prompt_notice(
         "⚠️ The pending prompt was discarded and **not executed**:",
@@ -1480,13 +1380,13 @@ fn cancel_pending_prompt(app: &mut App, number: usize) -> Task<Message> {
     session_state::session_event(app, number, SessionEvent::Notice(notice))
 }
 
-fn resend_session(app: &mut App) -> Task<Message> {
+fn resend_session(app: &mut App) -> AppTask {
     // Empty sessions have nothing to resend — guard on content, not the UI title.
     if app.conversation.viewing_is_streaming() || app.conversation.viewing().session.is_empty() {
-        return Task::none();
+        return AppTask::none();
     }
     let Some(model) = app.selected_model_config() else {
-        return Task::none();
+        return AppTask::none();
     };
     let tab_pos = app.conversation.viewing;
     let options = app.tab_options(tab_pos);
@@ -1500,23 +1400,23 @@ fn resend_session(app: &mut App) -> Task<Message> {
 }
 
 /// Clone the viewing session into a new tab; needs a completed reply.
-fn clone_session(app: &mut App) -> Task<Message> {
+fn clone_session(app: &mut App) -> AppTask {
     if !app.conversation.viewing().session.has_reply() {
-        return Task::none();
+        return AppTask::none();
     }
     derive_session(app, Session::fork, "cloned")
 }
 
 /// Compact the viewing session into a new tab; needs a completed reply and no active stream.
-fn compact_session(app: &mut App) -> Task<Message> {
+fn compact_session(app: &mut App) -> AppTask {
     if app.conversation.viewing_is_streaming() || !app.conversation.viewing().session.has_reply() {
-        return Task::none();
+        return AppTask::none();
     }
     derive_session(app, Session::compact, "compacted")
 }
 
 /// Derive a copy of the viewing session into a new tab and switch to it.
-fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) -> Task<Message> {
+fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) -> AppTask {
     let (source_id, session) = {
         let view = app.conversation.viewing();
         (view.session.id.clone(), derive(&view.session))
@@ -1526,18 +1426,18 @@ fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) ->
 }
 
 /// Delete a dialog and the history turns it owns, then repair tab UI state.
-pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> Task<Message> {
+pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> AppTask {
     let Some(pos) = app.conversation.tab_pos(tab_number) else {
-        return Task::none();
+        return AppTask::none();
     };
     let tab = &mut app.conversation.session_tabs[pos];
     if tab.running() {
-        return Task::none();
+        return AppTask::none();
     }
     let before = tab.session.dialogs.len();
     let deleted_last = index + 1 == before;
     if !tab.session.delete_dialog(index) {
-        return Task::none();
+        return AppTask::none();
     }
 
     // A preamble split can keep the count unchanged; remap only when it dropped by one.
@@ -1553,7 +1453,6 @@ pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> T
     // Flat turn indices shifted — cached expansion and source state are stale.
     tab.expanded_turns.clear();
     tab.markdown_source_turns.clear();
-    tab.search.invalidate_offsets();
     let _ = tab.search.submit(&tab.session);
     // A loaded session has no dialog title from this run; leave its header alone.
     if deleted_last && !tab.dialog_title.is_empty() {
@@ -1564,8 +1463,7 @@ pub(crate) fn delete_dialog(app: &mut App, tab_number: usize, index: usize) -> T
             .map(|dialog| dialog.title.clone())
             .unwrap_or_default();
     }
-    app.conversation.hovered_dialog = None;
-    Task::none()
+    AppTask::none()
 }
 
 // ── Stream orchestration ──────────────────────────────────────────
@@ -1612,9 +1510,9 @@ fn start_dialog(
     user_prompt: Option<UserPrompt>,
     system_prompt_override: Option<String>,
     options: &PromptOptions,
-) -> Task<Message> {
+) -> AppTask {
     let Some(model) = app.models.get_model_info(model_config) else {
-        return Task::none();
+        return AppTask::none();
     };
 
     let workspace = options.workspace_or(&app.prompt.workspace.1);
@@ -1635,7 +1533,6 @@ fn start_dialog(
     let session_id = tab.session.id.clone();
     // Backfill placeholders from this stream's first turn.
     tab.session_state.backfill_from = tab.session.total_turns();
-    tab.session_state.set_auto_scroll(true);
 
     // Fresh ask-response / task-report channels and a fresh ask deadline for this stream.
     let (ask_tx, ask_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1688,43 +1585,42 @@ fn start_dialog(
         fix_history(&mut history);
     }
 
-    Task::batch([
-        if tab_pos == app.conversation.viewing {
-            scroll_to_end().discard()
-        } else {
-            Task::none()
-        },
-        Task::stream(iced::stream::channel(128, async move |sender| {
-            let cancel = cancel_token.clone();
-            let mut callback = {
-                move |msg: SessionEvent| {
-                    let cancel = cancel.clone();
-                    let mut sender = sender.clone();
-                    // Feed the ACP bridge while the stream runs (sync, non-blocking).
-                    crate::acp::forward_event(&session_id, &msg);
-                    async move {
-                        let ok = sender
-                            .send(Message::Conversation(ConversationEvent::SessionEvent(
-                                tab_number, msg,
-                            )))
-                            .await
-                            .is_ok();
-                        if cancel.is_cancelled() { false } else { ok }
-                    }
-                    .boxed()
-                }
-            };
-            crate::llm::send_stream(config, history, &mut callback).await;
-        })),
-    ])
+    let scroll_task = if tab_pos == app.conversation.viewing {
+        AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::End))
+    } else {
+        AppTask::none()
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Message>(128);
+    let handle = crate::app::task::tokio_handle();
+    let producer = handle.spawn(async move {
+        let cancel = cancel_token.clone();
+        let mut callback = move |msg: SessionEvent| {
+            let cancel = cancel.clone();
+            let tx = tx.clone();
+            // Feed the ACP bridge while the stream runs (sync, non-blocking).
+            crate::acp::forward_event(&session_id, &msg);
+            async move {
+                let ok = tx
+                    .send(Message::Conversation(ConversationEvent::SessionEvent(
+                        tab_number, msg,
+                    )))
+                    .await
+                    .is_ok();
+                if cancel.is_cancelled() { false } else { ok }
+            }
+            .boxed()
+        };
+        crate::llm::send_stream(config, history, &mut callback).await;
+    });
+    AppTask::batch([scroll_task, AppTask::stream(rx, producer)])
 }
 
 /// Refresh the session list dropdown entries from disk.
-pub(crate) fn refresh_session_list(workspace: PathBuf) -> Task<Message> {
+pub(crate) fn refresh_session_list(workspace: PathBuf) -> AppTask {
     if workspace.as_os_str().is_empty() {
-        return Task::none();
+        return AppTask::none();
     }
-    Task::perform(
+    AppTask::perform(
         async move {
             let path = workspace.clone();
             let entries = tokio::task::spawn_blocking(move || list_entries(&path))

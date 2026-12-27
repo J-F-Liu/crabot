@@ -78,4 +78,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("timed out", "超时"),
     // ── workspace picker pseudo-entry (system_prompt.rs) ──
     ("📁 Select new...", "📁 选择新文件夹…"),
+    // ── prompt controls ──
+    ("Refresh", "刷新"),
+    ("Remove attachment", "移除附件"),
 ];

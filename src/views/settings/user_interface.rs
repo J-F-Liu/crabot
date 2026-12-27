@@ -1,271 +1,226 @@
-//! User Interface page: language, theme style, font scale, and renderer backend.
+//! User Interface page: language, theme style, and chat font scale.
 
-use iced::{
-    Alignment, Border, Color, Element, Length, Widget,
-    widget::{Space, button, column, container, row, text},
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::slider::Slider;
+use gpui_kit::{
+    AnyElement, App as GpuiApp, Hsla, IntoElement as _, ParentElement as _, Styled as _,
+    WeakEntity, Window, div, px,
 };
 
-use super::{SettingsEvent, SettingsState, form_card_style, hint, section_header, section_title};
-use crate::views::styles::secondary_dropdown_style;
-use crate::views::theme::{self, color_accent, color_hover, color_pressed, color_text_strong};
-use crate::widgets::dropdown::DropDown;
+use super::{SettingsEvent, SettingsState, hint_label, settings_event_message, settings_heading};
+use crate::app_view::{AppView, Bindings, SelectKey, SliderKey};
+use crate::views::theme::{preset_preview, swatch_id};
+use crate::widgets::on_message;
 use crabot::i18n::Lang;
-use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP, ThemePreset};
+use crabot::settings::ThemePreset;
 
 /// Renders the User Interface page.
-pub(super) fn user_interface_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+pub(super) fn user_interface_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    column![
-        section_header(lang.tr("User Interface")),
-        language_card(state),
-        theme_style_card(state),
-        font_scale_card(state),
-        renderer_backend_card(state),
-    ]
-    .spacing(8)
-    .boxed()
-}
 
-/// Titled settings card: muted bold title over the given body.
-fn card<'a>(
-    title: &'static str,
-    body: impl Widget<SettingsEvent, iced::Theme, iced::Renderer> + 'a,
-) -> Element<'a, SettingsEvent> {
-    container(column![section_title(title), body].spacing(6))
-        .padding([6, 12])
-        .style(form_card_style)
-        .width(Length::Fill)
-        .boxed()
-}
-
-/// Dropdown entry: the label shown to the user plus the value it selects.
-#[derive(Clone, Copy, PartialEq)]
-struct Choice<'a, T> {
-    label: &'a str,
-    value: T,
-}
-
-impl<T> std::fmt::Display for Choice<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label)
+    let mut language_box = GroupBox::new()
+        .id("settings-ui-language")
+        .title(lang.tr("Language"))
+        .outline()
+        .w_full();
+    if let Some(select) = super::settings_select(&SelectKey::Language, bindings) {
+        language_box = language_box.child(
+            select
+                .id("settings-language-select")
+                .placeholder(lang.tr("Language"))
+                .accessibility_label(lang.tr("Language")),
+        );
     }
+
+    let mut font_box = GroupBox::new()
+        .id("settings-ui-font-scale")
+        .title(lang.tr("Font scale"))
+        .outline()
+        .w_full();
+    let mut scale_row = div().w_full().flex().items_center().gap_2();
+    if let Some(e) = bindings.slider(SliderKey::FontScale) {
+        scale_row = scale_row.child(div().flex_1().child(Slider::new(&e).w_full()));
+    }
+    scale_row = scale_row.child(Label::new(format!(
+        "{}%",
+        (state.font_scale * 100.0).round() as i32
+    )));
+    font_box = font_box.child(
+        v_flex().w_full().gap_1().child(scale_row).child(
+            hint_label(lang.tr("Chat text size; Ctrl + and Ctrl - also zoom."))
+                .text_color(cx.theme().muted_foreground),
+        ),
+    );
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(settings_heading(lang.tr("User Interface")))
+        .child(language_box)
+        .child(theme_style_card(state, root, cx))
+        .child(font_box)
+        .into_any_element()
 }
 
-/// The dropdown shared by every page-level choice.
-fn picker<'a, T>(
-    options: Vec<T>,
-    selected: Option<T>,
-    on_select: impl Fn(T) -> SettingsEvent + 'a,
-) -> Element<'a, SettingsEvent>
-where
-    T: ToString + PartialEq + Clone + 'a,
-{
-    DropDown::new(options, selected, on_select)
-        .width(Length::Fixed(220.0))
-        .text_size(13)
-        .style(secondary_dropdown_style)
-        .boxed()
-}
-
-/// Language picker card.
-fn language_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
-    let lang = state.language;
-    card(
-        lang.tr("Language"),
-        picker(Lang::ALL.to_vec(), Some(lang), SettingsEvent::SetLanguage),
-    )
-}
-
-/// Height of the mini palette preview inside a theme tile.
 const SWATCH_PREVIEW_HEIGHT: f32 = 48.0;
-/// Fixed label height so tiles align with one- or two-line names.
-const SWATCH_LABEL_HEIGHT: f32 = 28.0;
+const SWATCH_LABEL_MIN_HEIGHT: f32 = 28.0;
 
 /// Six theme presets laid out as clickable palette previews.
-fn theme_style_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
+fn theme_style_card(state: &SettingsState, root: &WeakEntity<AppView>, cx: &GpuiApp) -> GroupBox {
     let lang = state.language;
     let selected_theme = state.theme;
-    let swatches = ThemePreset::ALL
-        .into_iter()
-        .map(|preset| theme_swatch(preset, lang.tr(preset.label()), preset == selected_theme))
-        .collect::<Vec<_>>();
 
-    card(
-        lang.tr("Theme style"),
-        column![
-            row(swatches).spacing(8).align_y(Alignment::Start),
-            hint(lang.tr("Choose the theme that best matches your surroundings.")),
-            hint(lang.tr(selected_theme.recommendation())),
-        ]
-        .spacing(6),
-    )
+    let mut swatches = h_flex().w_full().gap_2().items_start();
+    for preset in ThemePreset::ALL {
+        swatches = swatches.child(theme_swatch(
+            preset,
+            lang,
+            preset == selected_theme,
+            root,
+            cx,
+        ));
+    }
+
+    GroupBox::new()
+        .id("settings-ui-theme-style")
+        .title(lang.tr("Theme style"))
+        .outline()
+        .w_full()
+        .child(
+            v_flex().w_full().gap_2().child(swatches).child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        hint_label(
+                            lang.tr("Choose the theme that best matches your surroundings."),
+                        )
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        hint_label(lang.tr(selected_theme.recommendation()))
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            ),
+        )
 }
 
 /// One clickable palette preview tile in the horizontal theme picker.
 fn theme_swatch(
     preset: ThemePreset,
-    label: &'static str,
+    lang: Lang,
     selected: bool,
-) -> Element<'static, SettingsEvent> {
-    let preview = theme::preset_preview(preset);
-    let mini_card = container(
-        column![
-            row![
-                preview_line(preview.text, Length::FillPortion(3)),
-                Space::new().width(Length::FillPortion(2)),
-            ]
-            .width(Length::Fill),
-            row![
-                preview_line(preview.muted, Length::FillPortion(2)),
-                Space::new().width(Length::FillPortion(3)),
-            ]
-            .width(Length::Fill),
-        ]
-        .spacing(3),
-    )
-    .padding([4, 5])
-    .width(Length::Fill)
-    .style(move |_: &iced::Theme| container::Style {
-        background: Some(preview.card.into()),
-        border: Border::default().rounded(3).width(1).color(preview.border),
-        ..container::Style::default()
-    });
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let preview = preset_preview(preset);
+    let fixed_line = |color: Hsla, w: f32| div().w(px(w)).h(px(3.0)).rounded(px(1.5)).bg(color);
+    let flex_line = |color: Hsla| div().flex_1().h(px(3.0)).rounded(px(1.5)).bg(color);
 
-    let preview_panel = container(
-        column![
-            row![
-                preview_line(preview.accent, Length::Fixed(16.0)),
-                preview_line(preview.muted, Length::Fill),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            mini_card,
-        ]
-        .spacing(4),
-    )
-    .padding([5, 6])
-    .width(Length::Fill)
-    .height(Length::Fixed(SWATCH_PREVIEW_HEIGHT))
-    .align_y(Alignment::Center)
-    .style(move |_: &iced::Theme| container::Style {
-        background: Some(preview.bg.into()),
-        border: Border::default().rounded(6).width(2).color(if selected {
-            color_accent()
+    let mini_card = div()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .p_1()
+        .rounded(px(3.0))
+        .bg(preview.card)
+        .border_1()
+        .border_color(preview.border)
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(3.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(flex_line(preview.text))
+                        .child(div().w(px(12.0))),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(20.0)))
+                        .child(flex_line(preview.muted)),
+                ),
+        );
+
+    let preview_panel = div()
+        .w_full()
+        .h(px(SWATCH_PREVIEW_HEIGHT))
+        .p_1()
+        .rounded(px(6.0))
+        .border_2()
+        .bg(preview.bg)
+        .border_color(if selected {
+            cx.theme().primary
         } else {
             preview.border
-        }),
-        ..container::Style::default()
-    });
-
-    button(
-        column![
-            preview_panel,
-            container(
-                text(label)
-                    .size(11)
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(SWATCH_LABEL_HEIGHT))
-            .align_y(Alignment::Center),
-        ]
-        .spacing(5),
-    )
-    .padding([4, 4])
-    .width(Length::FillPortion(1))
-    .style(swatch_button_style(selected))
-    .on_press(SettingsEvent::SetThemePreset(preset))
-    .boxed()
-}
-
-/// Rounded bar standing in for a text line in a theme preview tile.
-fn preview_line(color: Color, width: impl Into<Length>) -> Element<'static, SettingsEvent> {
-    container(Space::new())
-        .width(width)
-        .height(Length::Fixed(3.0))
-        .style(move |_: &iced::Theme| container::Style {
-            background: Some(color.into()),
-            border: Border::default().rounded(1.5),
-            ..container::Style::default()
         })
-        .boxed()
-}
+        .child(
+            v_flex()
+                .w_full()
+                .h_full()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(fixed_line(preview.accent, 16.0))
+                        .child(flex_line(preview.muted)),
+                )
+                .child(mini_card),
+        );
 
-/// Swatch tile button: transparent at rest, tinted on hover or press.
-fn swatch_button_style(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_: &iced::Theme, status: button::Status| button::Style {
-        background: match status {
-            button::Status::Hovered => Some(color_hover().into()),
-            button::Status::Pressed => Some(color_pressed().into()),
-            _ => None,
-        },
-        text_color: if selected {
-            color_accent()
-        } else {
-            color_text_strong()
-        },
-        border: Border::default().rounded(8),
-        ..button::Style::default()
-    }
-}
+    let label = div()
+        .w_full()
+        .min_h(px(SWATCH_LABEL_MIN_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Label::new(lang.tr(preset.label()))
+                .text_size(px(11.0))
+                .text_color(if selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().foreground
+                }),
+        );
 
-/// Chat font-scale slider card.
-fn font_scale_card(state: &SettingsState) -> Element<'_, SettingsEvent> {
-    let lang = state.language;
-    let scale = state.font_scale;
-    let slider = iced::widget::slider(
-        FONT_SCALE_MIN..=FONT_SCALE_MAX,
-        scale,
-        SettingsEvent::SetFontScale,
-    )
-    .step(FONT_SCALE_STEP)
-    .width(Length::Fixed(220.0));
-    let percent = text(format!("{}%", (scale * 100.0).round() as i32))
-        .size(13)
-        .width(Length::Fixed(44.0));
-    card(
-        lang.tr("Font scale"),
-        column![
-            row![slider, percent].spacing(8).align_y(Alignment::Center),
-            hint(lang.tr("Chat text size; Ctrl + and Ctrl - also zoom.")),
-        ]
-        .spacing(6),
-    )
-}
-
-/// Renderer-backend presets as `(label, stored value)`.
-const BACKEND_PRESETS: [(&str, &str); 3] =
-    [("Auto", "auto"), ("Wgpu", "wgpu"), ("Software", "software")];
-
-/// Renderer-backend picker card; takes effect after a restart.
-fn renderer_backend_card<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let stored = state.iced_backend.trim();
-    let options: Vec<Choice<'a, &'a str>> = BACKEND_PRESETS
-        .iter()
-        .map(|&(label, value)| Choice { label, value })
-        .collect();
-    // Preset match is case-insensitive; other stored values show verbatim.
-    let selected = options
-        .iter()
-        .copied()
-        .find(|o| o.value.eq_ignore_ascii_case(stored) || (o.value == "auto" && stored.is_empty()))
-        .or_else(|| {
-            (!stored.is_empty()).then_some(Choice {
-                label: stored,
-                value: stored,
-            })
-        });
-    card(
-        lang.tr("Renderer backend"),
-        column![
-            picker(options, selected, |o| SettingsEvent::SetIcedBackend(
-                o.value.to_string()
-            )),
-            hint(lang.tr("Takes effect after a restart.")),
-        ]
-        .spacing(6),
-    )
+    Button::new(swatch_id(preset))
+        .ghost()
+        .flex_1()
+        .min_w_0()
+        .h_auto()
+        .p_1()
+        .accessibility_label(lang.tr(preset.label()))
+        .tooltip(lang.tr(preset.recommendation()))
+        .on_click(on_message(
+            root,
+            settings_event_message(SettingsEvent::SetThemePreset(preset)),
+        ))
+        .child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(preview_panel)
+                .child(label),
+        )
+        .into_any_element()
 }

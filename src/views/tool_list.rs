@@ -1,29 +1,24 @@
 use std::collections::{HashMap, HashSet};
 
-use iced::{
-    Alignment, Element, Length, Widget as _, padding,
-    widget::{Space, button, checkbox, column, container, mouse_area, row, text, text::Wrapping},
+use crabot::i18n::Lang;
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::{
+    AnyElement, ElementId, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div,
 };
 
 use super::icons;
+use crate::app::{Message, PromptEvent, ToolEvent, ToolState};
+use crate::app_view::AppView;
 use crate::tools::mcp::{DiscoverFailure, McpTool};
+use crate::widgets::{on_bool_message, on_message};
 use crabot::settings::McpServerSetting;
 
 pub const BUILTIN_TOOLS: &str = "Builtin Tools";
 pub const CUSTOM_TOOLS: &str = "Custom Tools";
 pub const MCP_TOOLS: &str = "MCP Tools";
-
-/// Events emitted by the tool-list views; callers map them to the owning
-/// [`crate::PromptEvent`] or [`crate::ToolEvent`] variants.
-#[derive(Clone)]
-pub(crate) enum ToolListEvent {
-    ExpandSection(&'static str),
-    ToggleMcpServer(String, bool),
-    ToggleAgentTool(String, bool),
-    SetMcpServerTools(String, bool),
-    CycleMcpColumns(String),
-    ToggleMcpServerExpanded(String),
-}
 
 /// Left-pane section state, plus the MCP tool grid preferences.
 #[derive(Debug, Clone)]
@@ -121,48 +116,6 @@ impl ToolListState {
     }
 }
 
-/// Clickable header row for a collapsible section.
-fn section_header<'a>(
-    title: &'static str,
-    expanded: bool,
-    lang: crabot::i18n::Lang,
-) -> Element<'a, ToolListEvent> {
-    let arrow = if expanded { "▼" } else { "⯈" };
-    mouse_area(
-        row![
-            text(lang.tr(title)).size(14),
-            Space::new().width(Length::Fill),
-            text(arrow).size(12),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .on_press(ToolListEvent::ExpandSection(title))
-    .boxed()
-}
-
-/// A labelled section of tool checkboxes (e.g. "Builtin Tools", "Custom Tools").
-/// No bulk select: these lists stay short, unlike MCP servers.
-pub(crate) fn tools_section<'a>(
-    title: &'static str,
-    expanded: bool,
-    selected: &'a HashSet<String>,
-    names: &'a [String],
-    lang: crabot::i18n::Lang,
-) -> Element<'a, ToolListEvent> {
-    if names.is_empty() {
-        return Space::new().width(0).height(0).boxed();
-    }
-
-    let header = section_header(title, expanded, lang);
-    if expanded {
-        column![header, tools_view(selected, names)]
-            .spacing(4)
-            .boxed()
-    } else {
-        column![header].boxed()
-    }
-}
-
 /// Default and maximum number of columns used for tool checkboxes.
 const TOOL_GRID_COLS: usize = 3;
 
@@ -177,188 +130,267 @@ fn distribute_into_columns<T: Copy>(items: &[T], columns: usize) -> Vec<Vec<T>> 
     cols
 }
 
-/// Wrap pre-built checkbox columns in a spaced, left-padded row.
-fn checkbox_grid<'a>(cols: Vec<Element<'a, ToolListEvent>>) -> Element<'a, ToolListEvent> {
-    container(row(cols).spacing(12))
-        .padding(padding::left(8))
-        .width(Length::Fill)
-        .boxed()
+/// Clickable header row for a collapsible section.
+fn section_header(
+    title: &'static str,
+    expanded: bool,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> Button {
+    let arrow = if expanded { "▼" } else { "⯈" };
+    Button::new(ElementId::from(format!("tools-section-{title}")))
+        .ghost()
+        .small()
+        .w_full()
+        .label(format!("{arrow} {}", lang.tr(title)))
+        .on_click(on_message(
+            root,
+            Message::Prompt(PromptEvent::ToggleExpanded(title)),
+        ))
 }
 
-pub(crate) fn tools_view<'a>(
-    selected: &'a HashSet<String>,
-    names: &'a [String],
-) -> Element<'a, ToolListEvent> {
-    // Each column sizes to its widest checkbox, no width estimation needed.
-    checkbox_grid_by(
-        names.iter().map(String::as_str).collect(),
-        TOOL_GRID_COLS,
-        |name| checkbox_cell(name, None, selected, true),
+pub(crate) fn tool_list_view(
+    tools: &ToolState,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let state = &tools.tool_list_state;
+    let registry = &tools.tool_registry;
+    let mut col = v_flex().w_full().gap_2();
+
+    if let Some(section) = tools_section_view(
+        BUILTIN_TOOLS,
+        state.builtin_expanded,
+        &tools.enabled_tools,
+        &registry.builtin_names,
+        lang,
+        root,
+    ) {
+        col = col.child(section);
+    }
+    if let Some(section) = tools_section_view(
+        CUSTOM_TOOLS,
+        state.custom_expanded,
+        &tools.enabled_tools,
+        &registry.custom_names,
+        lang,
+        root,
+    ) {
+        col = col.child(section);
+    }
+    col = col.child(mcp_tools_section_view(tools, lang, root));
+    col.into_any_element()
+}
+
+fn tools_section_view(
+    title: &'static str,
+    expanded: bool,
+    selected: &HashSet<String>,
+    names: &[String],
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> Option<AnyElement> {
+    if names.is_empty() {
+        return None;
+    }
+    let header = section_header(title, expanded, lang, root);
+    if !expanded {
+        return Some(header.into_any_element());
+    }
+    let items: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
+    Some(
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(header)
+            .child(tool_grid(
+                items,
+                selected,
+                true,
+                TOOL_GRID_COLS,
+                title,
+                root,
+            ))
+            .into_any_element(),
     )
 }
 
-/// Collapsible "MCP Tools" section; servers being (re)discovered show that on
-/// their label, and failed ones retry by re-checking their box.
-pub(crate) fn mcp_tools_section<'a>(
-    state: &ToolListState,
-    selected: &'a HashSet<String>,
-    groups: &'a [(String, Vec<McpTool>)],
-    enabled_mcp_servers: &'a HashSet<String>,
-    errors: &'a HashMap<String, DiscoverFailure>,
-    pending: &'a HashSet<String>,
-    lang: crabot::i18n::Lang,
-) -> Element<'a, ToolListEvent> {
-    let header = section_header(MCP_TOOLS, state.mcp_expanded, lang);
-    if !state.mcp_expanded || (groups.is_empty() && errors.is_empty() && pending.is_empty()) {
-        return column![header].boxed();
+fn tool_grid(
+    items: Vec<(&str, Option<&str>)>,
+    selected: &HashSet<String>,
+    enabled: bool,
+    columns: usize,
+    key_prefix: &str,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let cols = distribute_into_columns(&items, columns);
+    let mut row = h_flex().w_full().items_start().gap_3().pl_2();
+    for (col_idx, col_items) in cols.into_iter().enumerate() {
+        let mut col = v_flex().flex_1().min_w_0().gap_1();
+        for (name, title) in col_items {
+            let name_owned = name.to_string();
+            let label = title.unwrap_or(name).to_string();
+            col = col.child(
+                Checkbox::new(ElementId::from(format!("{key_prefix}-{col_idx}-{name}")))
+                    .label(label)
+                    .checked(selected.contains(name))
+                    .disabled(!enabled)
+                    .on_change(on_bool_message(root, move |v| {
+                        Message::Tools(ToolEvent::ToggleAgentTool(name_owned.clone(), v))
+                    })),
+            );
+        }
+        row = row.child(col);
     }
-    let group_view = |server: &'a str, tools: Option<&'a [McpTool]>| {
-        let status = ServerStatus {
-            error: errors.get(server).copied(),
-            pending: pending.contains(server),
-            enabled: enabled_mcp_servers.contains(server),
-        };
-        mcp_server_group_view(state, server, tools, status, selected, lang)
-    };
-    // Servers still connecting or failed before listing have no group yet.
-    let mut missing: Vec<&str> = errors
+    row.into_any_element()
+}
+
+fn mcp_tools_section_view(tools: &ToolState, lang: Lang, root: &WeakEntity<AppView>) -> AnyElement {
+    let state = &tools.tool_list_state;
+    let groups = &tools.tool_registry.mcp;
+    let header = section_header(MCP_TOOLS, state.mcp_expanded, lang, root);
+    if !state.mcp_expanded
+        || (groups.is_empty() && tools.mcp_errors.is_empty() && tools.mcp_pending.is_empty())
+    {
+        return v_flex().w_full().child(header).into_any_element();
+    }
+
+    let mut missing: Vec<&str> = tools
+        .mcp_errors
         .keys()
-        .chain(pending.iter())
+        .chain(tools.mcp_pending.iter())
         .filter(|name| !groups.iter().any(|(g, _)| g == *name))
         .map(String::as_str)
         .collect();
     missing.sort_unstable();
     missing.dedup();
-    let rows: Vec<Element<'a, ToolListEvent>> = groups
+
+    let mut body = v_flex().w_full().gap_1().pl_1();
+    for (server, tools_opt) in groups
         .iter()
-        .map(|(server, tools)| (server.as_str(), Some(tools.as_slice())))
-        .chain(missing.into_iter().map(|server| (server, None)))
-        .map(|(server, tools)| group_view(server, tools))
-        .collect();
-    column![header, column(rows).spacing(4).padding(padding::left(4))]
-        .spacing(4)
-        .boxed()
+        .map(|(s, t)| (s.as_str(), Some(t.as_slice())))
+        .chain(missing.into_iter().map(|s| (s, None)))
+    {
+        body = body.child(mcp_server_group_view(
+            state, server, tools_opt, tools, lang, root,
+        ));
+    }
+
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(header)
+        .child(body)
+        .into_any_element()
 }
 
-/// One MCP server's discovery status, annotated onto its checkbox label.
-struct ServerStatus {
-    error: Option<DiscoverFailure>,
-    pending: bool,
-    enabled: bool,
-}
-
-/// One MCP server row: checkbox, bulk buttons, and the tool grid when expanded.
-fn mcp_server_group_view<'a>(
+fn mcp_server_group_view(
     state: &ToolListState,
-    server: &'a str,
-    tools: Option<&'a [McpTool]>,
-    status: ServerStatus,
-    selected: &'a HashSet<String>,
-    lang: crabot::i18n::Lang,
-) -> Element<'a, ToolListEvent> {
-    let ServerStatus {
-        error,
-        pending,
-        enabled,
-    } = status;
+    server: &str,
+    tools_opt: Option<&[McpTool]>,
+    tools: &ToolState,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let selected = &tools.enabled_tools;
+    let error = tools.mcp_errors.get(server).copied();
+    let pending = tools.mcp_pending.contains(server);
+    let enabled = tools.enabled_mcp_servers.contains(server);
     let label = match (pending, error) {
         (true, Some(_)) => format!("{server} ({})", lang.tr("Reconnect...")),
         (true, None) => format!("{server} ({})", lang.tr("Connecting...")),
         (false, Some(failure)) => format!("{server} ({})", failure_label(failure, lang)),
         (false, None) => server.to_string(),
     };
-    // Fill the row so the label can wrap; only the label stays clickable.
-    let mut header = row![container(server_checkbox(server, label, enabled)).width(Length::Fill)]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-    let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
-        return header.boxed();
+    let server_name = server.to_string();
+    let server_cb = Checkbox::new(ElementId::from(format!("mcp-server-{server}")))
+        .label(label)
+        .checked(enabled)
+        .on_change(on_bool_message(root, move |v| {
+            Message::Tools(ToolEvent::ToggleMcpServer(server_name.clone(), v))
+        }));
+
+    let mut header = h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .child(div().flex_1().min_w_0().child(server_cb));
+    let Some(server_tools) = tools_opt.filter(|t| !t.is_empty()) else {
+        return header.into_any_element();
     };
+
     let expanded = state.mcp_server_expanded(server);
     let columns = state.mcp_columns_for(server);
-    let all_selected = tools.iter().all(|tool| selected.contains(&tool.name));
-    let toggle = ToolListEvent::ToggleMcpServerExpanded(server.to_string());
-    header = header
-        .push(mcp_tool_buttons(
-            server,
-            all_selected,
-            enabled,
-            columns,
-            lang,
-        ))
-        .push(icons::chevron_action(expanded, lang, toggle));
-    let header: Element<'a, ToolListEvent> = header.boxed();
-    if !expanded {
-        return header;
-    }
-    column![header, mcp_tools_view(selected, tools, enabled, columns)]
-        .spacing(4)
-        .boxed()
-}
-
-/// Small secondary action button; `on_press` is `None` when disabled.
-fn action_button(
-    label: String,
-    on_press: Option<ToolListEvent>,
-) -> Element<'static, ToolListEvent> {
-    button(text(label).size(12))
-        .padding([2, 8])
-        .style(crate::views::secondary_button)
-        .on_press_maybe(on_press)
-        .boxed()
-}
-
-/// Bulk-select and grid-width buttons for one server's tools.
-fn mcp_tool_buttons(
-    server: &str,
-    all_selected: bool,
-    server_enabled: bool,
-    columns: usize,
-    lang: crabot::i18n::Lang,
-) -> Element<'static, ToolListEvent> {
-    let select = if all_selected {
+    let all_selected = server_tools.iter().all(|t| selected.contains(&t.name));
+    let bulk_label = if all_selected {
         "Deselect All"
     } else {
         "Select All"
     };
-    let select_event =
-        server_enabled.then(|| ToolListEvent::SetMcpServerTools(server.to_string(), !all_selected));
-    let columns_label = if columns == 1 {
-        lang.tr("1 col").to_string()
-    } else {
-        lang.tr("{} cols").replacen("{}", &columns.to_string(), 1)
-    };
-    row![
-        action_button(lang.tr(select).to_string(), select_event),
-        icons::with_tooltip(
-            action_button(
-                columns_label,
-                Some(ToolListEvent::CycleMcpColumns(server.to_string())),
-            ),
-            lang.tr("Grid columns: click to cycle"),
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .boxed()
-}
+    let bulk_server = server.to_string();
+    let cols_server = server.to_string();
+    let exp_server = server.to_string();
 
-/// Server checkbox toggling an MCP server on/off.
-fn server_checkbox(
-    server: &str,
-    label: String,
-    enabled: bool,
-) -> iced::widget::Checkbox<'_, ToolListEvent> {
-    checkbox(enabled)
-        .label(label)
-        .style(crate::views::primary_checkbox)
-        .wrapping(Wrapping::Word)
-        .on_toggle(move |v| ToolListEvent::ToggleMcpServer(server.to_string(), v))
+    header = header
+        .child(
+            Button::new(ElementId::from(format!("mcp-bulk-{server}")))
+                .ghost()
+                .small()
+                .label(lang.tr(bulk_label).to_string())
+                .disabled(!enabled)
+                .on_click(on_message(
+                    root,
+                    Message::Tools(ToolEvent::SetMcpServerTools(bulk_server, !all_selected)),
+                )),
+        )
+        .child(
+            Button::new(ElementId::from(format!("mcp-cols-{server}")))
+                .ghost()
+                .small()
+                .label(if columns == 1 {
+                    lang.tr("1 col").to_string()
+                } else {
+                    lang.tr("{} cols").replacen("{}", &columns.to_string(), 1)
+                })
+                .tooltip(lang.tr("Grid columns: click to cycle").to_string())
+                .on_click(on_message(
+                    root,
+                    Message::Tools(ToolEvent::CycleMcpColumns(cols_server)),
+                )),
+        )
+        .child(icons::chevron_button(
+            format!("mcp-expand-{server}"),
+            expanded,
+            lang,
+            root,
+            Message::Tools(ToolEvent::ToggleMcpServerExpanded(exp_server)),
+        ));
+
+    if !expanded {
+        return header.into_any_element();
+    }
+
+    let items: Vec<(&str, Option<&str>)> = server_tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool.title.as_deref()))
+        .collect();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(header)
+        .child(tool_grid(
+            items,
+            selected,
+            enabled,
+            columns,
+            &format!("mcp-tool-{server}"),
+            root,
+        ))
+        .into_any_element()
 }
 
 /// Short, translated label for a discovery failure category.
-fn failure_label(failure: DiscoverFailure, lang: crabot::i18n::Lang) -> &'static str {
+fn failure_label(failure: DiscoverFailure, lang: Lang) -> &'static str {
     let key = match failure {
         DiscoverFailure::BadCommand => "command not found",
         DiscoverFailure::Spawn => "failed to launch",
@@ -368,51 +400,4 @@ fn failure_label(failure: DiscoverFailure, lang: crabot::i18n::Lang) -> &'static
         DiscoverFailure::Timeout => "timed out",
     };
     lang.tr(key)
-}
-
-fn mcp_tools_view<'a>(
-    selected: &'a HashSet<String>,
-    tools: &'a [McpTool],
-    enabled: bool,
-    columns: usize,
-) -> Element<'a, ToolListEvent> {
-    checkbox_grid_by(tools.iter().collect(), columns, |tool| {
-        checkbox_cell(&tool.name, tool.title.as_deref(), selected, enabled)
-    })
-}
-
-/// Lay out cells in a grid with the given number of columns.
-fn checkbox_grid_by<'a, T: Copy>(
-    items: Vec<T>,
-    columns: usize,
-    mut cell: impl FnMut(T) -> Element<'a, ToolListEvent>,
-) -> Element<'a, ToolListEvent> {
-    checkbox_grid(
-        distribute_into_columns(&items, columns)
-            .into_iter()
-            .map(|col| {
-                column(col.into_iter().map(&mut cell).collect::<Vec<_>>())
-                    .spacing(4)
-                    .boxed()
-            })
-            .collect(),
-    )
-}
-
-fn checkbox_cell<'a>(
-    name: &'a str,
-    title: Option<&'a str>,
-    selected: &'a HashSet<String>,
-    enabled: bool,
-) -> Element<'a, ToolListEvent> {
-    let checked = selected.contains(name);
-    let label = title.unwrap_or(name);
-    let mut cb = checkbox(checked)
-        .label(label)
-        .style(crate::views::primary_checkbox)
-        .wrapping(Wrapping::None);
-    if enabled {
-        cb = cb.on_toggle(move |v| ToolListEvent::ToggleAgentTool(name.to_string(), v));
-    }
-    cb.boxed()
 }

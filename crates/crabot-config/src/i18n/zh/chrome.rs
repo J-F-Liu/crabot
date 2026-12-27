@@ -60,4 +60,12 @@ pub static TABLE: &[(&str, &str)] = &[
         "Crabot is about to control the mouse and keyboard",
         "Crabot 将要操作鼠标/键盘",
     ),
+    // ── session/search chrome labels and tooltips ──
+    ("Close tab", "关闭标签页"),
+    ("Close search", "关闭搜索"),
+    ("Previous match", "上一个匹配"),
+    ("Next match", "下一个匹配"),
+    ("Session actions", "会话操作"),
+    ("Delete dialog", "删除对话"),
+    ("Dismiss", "关闭"),
 ];

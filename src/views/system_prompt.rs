@@ -1,233 +1,230 @@
-use iced::{
-    Alignment, Element, Fill, Length, Widget,
-    widget::{
-        Space, button, checkbox, column, container, mouse_area, row, text, text::Wrapping,
-        text_input,
-    },
-};
+//! System-prompt section field views (GPUI default components).
 
-use crate::PromptEvent;
-use crate::system::{self, AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE};
-use crabot::i18n::Lang;
-
-use super::styles::{menu_container_style, styled_pick_list};
-use crate::widgets::popup_menu::PopupMenu;
-use crate::widgets::scoped_scrollable::scrollable;
-
-use std::borrow::Cow;
 use std::path::PathBuf;
 
-// ── internal helper ──────────────────────────────────────────────────
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::{
+    Anchor, AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+};
 
-pub(crate) fn expandable_header<'a>(
+use crate::app::{Message, PromptEvent, PromptMenu};
+use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
+use crate::system::{AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE};
+use crate::widgets::{dispatch_deferred, on_bool_message};
+use crabot::i18n::Lang;
+
+use super::icons;
+use gpui_kit::InteractiveElement as _;
+
+pub(crate) fn expandable_header(
     name: &'static str,
     checked: bool,
     expanded: bool,
-    lang: crabot::i18n::Lang,
-) -> Element<'a, PromptEvent> {
-    let arrow = if expanded { "▼" } else { "⯈" };
-    row![
-        checkbox(checked)
-            .label(lang.tr(name))
-            .style(crate::views::primary_checkbox)
-            .on_toggle(move |v| PromptEvent::ToggleEnabled(name, v)),
-        Space::new().width(Length::Fill),
-        mouse_area(text(arrow).size(12).width(16)).on_press(PromptEvent::ToggleExpanded(name)),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .boxed()
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            Checkbox::new(ElementId::from(format!("prompt-enable-{name}")))
+                .label(lang.tr(name).to_string())
+                .checked(checked)
+                .on_change(on_bool_message(root, move |v| {
+                    Message::Prompt(PromptEvent::ToggleEnabled(name, v))
+                })),
+        )
+        .child(icons::chevron_button(
+            format!("prompt-expand-{name}"),
+            expanded,
+            lang,
+            root,
+            Message::Prompt(PromptEvent::ToggleExpanded(name)),
+        ))
+        .into_any_element()
 }
 
-// ── field views ──────────────────────────────────────────────────────
-
-pub(crate) fn preamble_picker_view<'a>(
+pub(crate) fn preamble_picker_view(
     checked: bool,
-    options: &'a [FilepathEntry],
-    selected_display: &'a str,
-    lang: crabot::i18n::Lang,
-) -> Element<'a, PromptEvent> {
-    let selected = if selected_display.is_empty() {
-        None
-    } else {
-        options
-            .iter()
-            .find(|e| e.display == selected_display)
-            .cloned()
-    };
-
-    row![
-        checkbox(checked)
-            .label(lang.tr(PREAMBLE))
-            .style(crate::views::primary_checkbox)
-            .on_toggle(move |v| PromptEvent::ToggleEnabled(PREAMBLE, v))
-            .width(Fill),
-        styled_pick_list(options, selected, PromptEvent::SelectPreamble)
-            .on_open(PromptEvent::RefreshPreambleOptions)
-            .padding([4, 8])
-            .width(Fill),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .boxed()
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
+    let mut row = h_flex().w_full().items_center().gap_1().child(
+        Checkbox::new("preamble-enable")
+            .label(lang.tr(PREAMBLE).to_string())
+            .checked(checked)
+            .on_change(on_bool_message(root, |v| {
+                Message::Prompt(PromptEvent::ToggleEnabled(PREAMBLE, v))
+            })),
+    );
+    if let Some(e) = bindings.select(&SelectKey::Preamble) {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Select::new(&e).small().w_full()),
+        );
+    }
+    row = row.child(icons::msg_icon_button(
+        "preamble-refresh",
+        IconName::RefreshCw,
+        lang.tr("Refresh"),
+        root,
+        Message::Prompt(PromptEvent::RefreshPreambleOptions),
+    ));
+    row.into_any_element()
 }
 
-/// Skills checkbox + multi-select dropdown of skill files.
-pub(crate) fn skills_picker_view<'a>(
+/// Skills checkbox + multi-select popover of skill files.
+pub(crate) fn skills_picker_view(
     enabled: bool,
     expanded: bool,
-    options: &'a [FilepathEntry],
-    selected: &'a [String],
-    lang: crabot::i18n::Lang,
-) -> Element<'a, PromptEvent> {
+    options: &[FilepathEntry],
+    selected: &[String],
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
     let summary = if selected.is_empty() {
         lang.tr("None selected").to_string()
     } else if selected.len() <= 2 {
         selected.join(", ")
     } else {
-        // Truncate long selections: first two names, then an ellipsis.
         selected[..2].join(", ") + "..."
     };
 
-    let trigger = button(
-        row![
-            text(summary).wrapping(Wrapping::None),
-            Space::new().width(Length::Fill),
-            text("▾").size(16),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 8])
-    .width(Length::Fill)
-    .on_press(PromptEvent::ToggleSkillsMenu)
-    .style(crate::views::secondary_button);
-
-    let menu_items: Vec<Element<'_, PromptEvent>> = options
-        .iter()
-        .map(|entry| {
-            let name = entry.display.clone();
-            let checked = selected.contains(&name);
-            checkbox(checked)
-                .label(name.clone())
-                .style(crate::views::primary_checkbox)
-                .on_toggle(move |v| PromptEvent::ToggleSkill(name.clone(), v))
-                .boxed()
+    let option_names: Vec<String> = options.iter().map(|e| e.display.clone()).collect();
+    let selected_names: Vec<String> = selected.to_vec();
+    let open_root = root.clone();
+    let content_root = root.clone();
+    let popover = Popover::new("skills-popover")
+        .anchor(Anchor::TopLeft)
+        .open(expanded)
+        .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
+            dispatch_deferred(
+                &open_root,
+                window,
+                cx,
+                vec![Message::Prompt(PromptEvent::MenuOpenChanged(
+                    PromptMenu::Skills,
+                    *open,
+                ))],
+            );
         })
-        .collect();
-    let overlay =
-        container(scrollable(column(menu_items).spacing(2).padding([4, 0])).height(Length::Shrink))
-            .style(menu_container_style);
-
-    let dropdown: Element<'_, PromptEvent> = PopupMenu::new(trigger, overlay, expanded)
-        .width(Length::Fixed(240.0))
-        .height(Length::Fit.max(200.0))
-        .gap(2.0)
-        .on_dismiss(PromptEvent::DismissSkillsMenu)
-        .boxed();
-
-    row![
-        checkbox(enabled)
-            .label(lang.tr(SKILLS))
-            .style(crate::views::primary_checkbox)
-            .on_toggle(move |v| PromptEvent::ToggleEnabled(SKILLS, v))
-            .width(Fill),
-        dropdown,
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .boxed()
-}
-
-pub(crate) fn workspace_field_view<'a>(
-    field: &'a (bool, PathBuf),
-    options: &'a [FilepathEntry],
-    lang: crabot::i18n::Lang,
-) -> Element<'a, PromptEvent> {
-    let checked = field.0;
-    let name = WORKSPACE;
-
-    // Picker options come from recents (capped at 10); the active workspace may
-    // have fallen off the list, so prepend it to keep the picker in sync.
-    let options: Cow<'a, [FilepathEntry]> =
-        if field.1.as_os_str().is_empty() || options.iter().any(|e| e.path == field.1) {
-            Cow::Borrowed(options)
-        } else {
-            let mut entries = vec![FilepathEntry {
-                display: system::workspace_display(&field.1),
-                path: field.1.clone(),
-            }];
-            entries.extend_from_slice(options);
-            Cow::Owned(entries)
-        };
-
-    let selected = if field.1.as_os_str().is_empty() {
-        None
-    } else {
-        options.iter().find(|e| e.path == field.1).cloned()
-    };
-
-    // Localize display labels: real paths pass through unchanged (`tr` falls
-    // back to the key); only UI pseudo-entries like "📁 Select new..." match.
-    let options: Cow<'a, [FilepathEntry]> = if lang == Lang::Zh {
-        Cow::Owned(
-            options
-                .iter()
-                .map(|e| FilepathEntry {
-                    display: lang.tr(&e.display).to_string(),
-                    path: e.path.clone(),
-                })
-                .collect(),
+        .trigger(
+            Button::new("skills-trigger")
+                .small()
+                .w_full()
+                .label(summary),
         )
-    } else {
-        options
-    };
+        .content(move |_, _, _| -> AnyElement {
+            let mut col = v_flex().w_full().gap_1();
+            let content_root = content_root.clone();
+            for name in &option_names {
+                let checked = selected_names.contains(name);
+                let toggle_name = name.clone();
+                col = col.child(
+                    Checkbox::new(ElementId::from(format!("skill-cb-{name}")))
+                        .label(name.clone())
+                        .checked(checked)
+                        .on_change(on_bool_message(&content_root, move |v| {
+                            Message::Prompt(PromptEvent::ToggleSkill(toggle_name.clone(), v))
+                        })),
+                );
+            }
+            div()
+                .id("skills-popover-scroll")
+                .max_h(px(280.0))
+                .min_w(px(240.0))
+                .child(col)
+                .overflow_y_scroll()
+                .into_any_element()
+        });
 
-    row![
-        checkbox(checked)
-            .label(lang.tr(name))
-            .style(crate::views::primary_checkbox)
-            .on_toggle(move |v| PromptEvent::ToggleEnabled(name, v))
-            .width(Fill),
-        styled_pick_list(options, selected, PromptEvent::SelectWorkspace)
-            .padding([4, 8])
-            .width(Fill),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .boxed()
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .child(
+            Checkbox::new("skills-enable")
+                .label(lang.tr(SKILLS).to_string())
+                .checked(enabled)
+                .on_change(on_bool_message(root, |v| {
+                    Message::Prompt(PromptEvent::ToggleEnabled(SKILLS, v))
+                })),
+        )
+        .child(div().flex_1().min_w_0().child(popover))
+        .into_any_element()
 }
 
-pub(crate) fn agents_md_field_view<'a>(field: &'a (bool, String)) -> Element<'a, PromptEvent> {
-    let checked = field.0;
-    let name = AGENTS_MD;
-
-    checkbox(checked)
-        .label(name)
-        .style(crate::views::primary_checkbox)
-        .on_toggle(move |v| PromptEvent::ToggleEnabled(name, v))
-        .boxed()
+pub(crate) fn workspace_field_view(
+    field: &(bool, PathBuf),
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
+    let mut row = h_flex().w_full().items_center().gap_1().child(
+        Checkbox::new("workspace-enable")
+            .label(lang.tr(WORKSPACE).to_string())
+            .checked(field.0)
+            .on_change(on_bool_message(root, |v| {
+                Message::Prompt(PromptEvent::ToggleEnabled(WORKSPACE, v))
+            })),
+    );
+    if let Some(e) = bindings.select(&SelectKey::Workspace) {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Select::new(&e).small().w_full()),
+        );
+    }
+    row.into_any_element()
 }
 
-pub(crate) fn date_field_view<'a>(
-    field: &'a (bool, String),
-    lang: crabot::i18n::Lang,
-) -> Element<'a, PromptEvent> {
-    let checked = field.0;
-    let name = DATE;
+pub(crate) fn agents_md_field_view(
+    field: &(bool, String),
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    Checkbox::new("agents-md-enable")
+        .label(AGENTS_MD.to_string())
+        .checked(field.0)
+        .on_change(on_bool_message(root, |v| {
+            Message::Prompt(PromptEvent::ToggleEnabled(AGENTS_MD, v))
+        }))
+        .into_any_element()
+}
 
-    row![
-        checkbox(checked)
-            .label(lang.tr(name))
-            .style(crate::views::primary_checkbox)
-            .on_toggle(move |v| PromptEvent::ToggleEnabled(name, v))
-            .width(Fill),
-        text_input("YYYY-MM-DD", &field.1)
-            .on_input(move |s| PromptEvent::EditTextField(name, s))
-            .width(Length::Fixed(110.0))
-            .padding([2, 6])
-            .align_x(iced::alignment::Horizontal::Center),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .boxed()
+pub(crate) fn date_field_view(
+    field: &(bool, String),
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
+    let mut row = h_flex().w_full().items_center().gap_2().child(
+        Checkbox::new("date-enable")
+            .label(lang.tr(DATE).to_string())
+            .checked(field.0)
+            .on_change(on_bool_message(root, |v| {
+                Message::Prompt(PromptEvent::ToggleEnabled(DATE, v))
+            })),
+    );
+    if let Some(e) = bindings.input(&FieldKey::PromptDate) {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&e).id("prompt-date-input").small()),
+        );
+    }
+    row.into_any_element()
 }

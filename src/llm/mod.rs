@@ -434,7 +434,7 @@ pub async fn send_stream(
         // Signal tool execution before starting, so the status bar updates even for sync tools.
         on_event(SessionEvent::PhaseChange(DialogPhase::ToolExecuting)).await;
 
-        // Yield so iced re-renders the state change before tool execution.
+        // Yield so the UI can observe the phase change before tool execution.
         tokio::task::yield_now().await;
 
         // Notify the UI of ALL pending tool calls at once

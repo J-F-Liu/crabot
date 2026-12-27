@@ -1,19 +1,29 @@
 //! "MCP Servers" settings tab: each configured MCP server is shown as a
 //! collapsible card; expanding a card reveals its edit form.
 
-use super::{
-    SettingsEvent, SettingsState, SettingsTab, add_section, card_rule, collapsible_header,
-    delete_button_style, empty_hint, field_row, form_card_style, label_col, numbered_name,
-    remove_expanded, section_header, sub_card_style, toggle_expanded, unique_name,
-};
-use crate::views::styles::styled_pick_list;
-use crabot::i18n::Lang;
-use crabot::tools::mcp::{McpServer, McpTransport};
-use iced::{
-    Alignment, Element, Length, Widget as _,
-    widget::{button, checkbox, column, container, row, text, text_input},
+use gpui_kit::Styled as _;
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::form::Field;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::{
+    AnyElement, App as GpuiApp, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    WeakEntity, Window, div, px,
 };
 use indexmap::IndexMap;
+
+use super::{
+    SettingsEvent, SettingsState, SettingsTab, count_label, hint_label, input_field, numbered_name,
+    remove_expanded, settings_click, settings_event_message, settings_input, toggle_expanded,
+    unique_name,
+};
+use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
+use crate::widgets::on_bool_message;
+use crabot::i18n::Lang;
+use crabot::tools::mcp::{McpServer, McpTransport};
 
 // ── Events ──────────────────────────────────────────────────────────
 
@@ -43,84 +53,118 @@ pub(crate) enum McpEvent {
     SaveMcp,
 }
 
-/// Transport kinds offered by the picker.
-const TRANSPORT_KINDS: &[&str] = &["stdio", "http"];
-
 // ── Page ───────────────────────────────────────────────────────────
 
-pub(super) fn mcp_servers_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+pub(super) fn mcp_servers_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    _cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    let header = row![
-        section_header(lang.tr("MCP Servers")),
-        iced::widget::Space::new().width(Length::Fill),
-        button(text(lang.tr("+ New Server")).size(12))
-            .padding([4, 10])
-            .style(crate::views::styles::primary_button)
-            .on_press(SettingsEvent::Mcp(McpEvent::NewMcp)),
-    ]
-    .align_y(Alignment::Center);
+    let count = state.working_mcp.servers.len();
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(super::settings_heading(lang.tr("MCP Servers")))
+                .child(hint_label(count_label(lang, count, lang.tr("server")))),
+        )
+        .child(
+            Button::new("new-mcp-server")
+                .primary()
+                .small()
+                .label(lang.tr("+ New Server"))
+                .on_click(settings_click(root, McpEvent::NewMcp)),
+        );
 
-    let body: Element<'a, SettingsEvent> = if state.working_mcp.servers.is_empty() {
-        empty_hint(lang.tr("No MCP servers yet. Click + New Server to configure one."))
+    let mut page = v_flex().w_full().gap_3().child(header);
+    if count == 0 {
+        page = page.child(hint_label(
+            lang.tr("No MCP servers yet. Click + New Server to configure one."),
+        ));
     } else {
-        let cards: Vec<Element<'a, SettingsEvent>> = state
-            .working_mcp
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(i, server)| server_card(i, server, state.expanded_mcp == Some(i), lang))
-            .collect();
-        column(cards).spacing(8).boxed()
-    };
+        for (i, server) in state.working_mcp.servers.iter().enumerate() {
+            page = page.child(div().id(("mcp-server-card", i)).w_full().child(server_card(
+                state,
+                i,
+                server,
+                state.expanded_mcp == Some(i),
+                lang,
+                root,
+                bindings,
+            )));
+        }
+    }
 
-    let action_row = super::save_action_row(
+    page.child(super::save_action_row(
         state,
         SettingsTab::McpServers,
         SettingsEvent::Mcp(McpEvent::SaveMcp),
-    );
-
-    column![header, body, action_row].spacing(12).boxed()
+        root,
+    ))
+    .into_any_element()
 }
 
 // ── Server card ─────────────────────────────────────────────────────
 
-/// A collapsible card: header with the server name and transport summary;
-/// the edit form appears below when expanded.
-fn server_card<'a>(
+fn server_card(
+    state: &SettingsState,
     index: usize,
-    server: &'a McpServer,
+    server: &McpServer,
     expanded: bool,
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
     let display_name = if server.name.trim().is_empty() {
-        lang.tr("untitled")
+        lang.tr("untitled").to_string()
     } else {
-        &server.name
+        server.name.clone()
     };
 
-    let title = collapsible_header(
-        expanded,
-        display_name.to_string(),
-        transport_summary(&server.transport),
-        SettingsEvent::Mcp(McpEvent::ToggleMcp(index)),
-    );
+    let header_row = h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(
+            Button::new(("toggle-mcp", index))
+                .ghost()
+                .small()
+                .icon(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label(display_name)
+                .accessibility_label(lang.tr("Toggle MCP server"))
+                .on_click(settings_click(root, McpEvent::ToggleMcp(index))),
+        )
+        .child(hint_label(transport_summary(&server.transport)))
+        .child(div().flex_1())
+        .child(
+            Button::new(("delete-mcp", index))
+                .ghost()
+                .danger()
+                .small()
+                .label(lang.tr("Delete"))
+                .on_click(settings_click(root, McpEvent::DeleteMcp(index))),
+        );
 
-    let delete = button(text("✕").size(11))
-        .padding([2, 6])
-        .style(delete_button_style)
-        .on_press(SettingsEvent::Mcp(McpEvent::DeleteMcp(index)));
-
-    let header_row = row![title, delete].spacing(4).align_y(Alignment::Center);
-
-    container(if expanded {
-        column![header_row, card_rule(), server_form(index, server, lang)].spacing(10)
-    } else {
-        column![header_row]
-    })
-    .padding([10, 12])
-    .style(form_card_style)
-    .width(Length::Fill)
-    .boxed()
+    let mut group = GroupBox::new()
+        .id(("settings-mcp-server", index))
+        .outline()
+        .child(header_row);
+    if expanded {
+        group = group.child(server_form(state, index, server, lang, root, bindings));
+    }
+    group.into_any_element()
 }
 
 /// One-line summary of the transport, e.g. `stdio · npx -y @org/server`.
@@ -139,165 +183,153 @@ fn transport_summary(transport: &McpTransport) -> String {
 
 // ── Edit form ─────────────────────────────────────────────────────
 
-fn server_form<'a>(index: usize, server: &'a McpServer, lang: Lang) -> Element<'a, SettingsEvent> {
-    let transport_fields: Element<'a, SettingsEvent> = match &server.transport {
-        McpTransport::Stdio { cmd, env_vars } => column![
-            field_row(
-                lang.tr("Command"),
-                cmd,
-                lang.tr("Command to spawn, e.g. npx -y @org/server"),
-                true,
-                None,
-                None,
-                move |v| SettingsEvent::Mcp(McpEvent::EditMcpCmd(index, v)),
-            ),
-            map_section(index, lang.tr("Env Vars"), "NAME", env_vars, lang),
-        ]
-        .spacing(8)
-        .boxed(),
-        McpTransport::Http { url, headers } => column![
-            field_row(
-                lang.tr("URL"),
-                url,
-                lang.tr("Server URL, e.g. http://localhost:8000/mcp"),
-                true,
-                None,
-                None,
-                move |v| SettingsEvent::Mcp(McpEvent::EditMcpUrl(index, v)),
-            ),
-            map_section(index, lang.tr("Headers"), "Header-Name", headers, lang),
-        ]
-        .spacing(8)
-        .boxed(),
-    };
-
-    column![
-        field_row(
-            lang.tr("Name"),
-            &server.name,
-            lang.tr("Unique name for this server"),
-            false,
-            None,
-            None,
-            move |v| SettingsEvent::Mcp(McpEvent::EditMcpName(index, v)),
-        ),
-        transport_row(index, &server.transport, lang),
-        transport_fields,
-        qualify_row(index, server, lang),
-    ]
-    .spacing(8)
-    .boxed()
-}
-
-/// Transport kind picker row.
-fn transport_row<'a>(
+fn server_form(
+    state: &SettingsState,
     index: usize,
-    transport: &'a McpTransport,
+    server: &McpServer,
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let selected = match transport {
-        McpTransport::Stdio { .. } => Some("stdio"),
-        McpTransport::Http { .. } => Some("http"),
-    };
-    let picker = styled_pick_list(TRANSPORT_KINDS, selected, move |kind| {
-        SettingsEvent::Mcp(McpEvent::EditMcpTransport(index, kind.to_string()))
-    })
-    .text_size(12)
-    .width(Length::Fixed(110.0));
-    row![label_col(lang.tr("Transport")), picker]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .boxed()
-}
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> Div {
+    let name_key = FieldKey::McpName(index);
+    let transport_widget =
+        super::settings_select_or_empty(&SelectKey::McpTransport(index), bindings);
 
-/// Checkbox controlling whether tool names are prefixed with the server name.
-fn qualify_row<'a>(index: usize, server: &'a McpServer, lang: Lang) -> Element<'a, SettingsEvent> {
+    let (transport_fields, map) = match &server.transport {
+        McpTransport::Stdio { env_vars, .. } => {
+            let cmd_key = FieldKey::McpCmd(index);
+            (
+                input_field(
+                    lang.tr("Command"),
+                    lang.tr("Command to spawn, e.g. npx -y @org/server"),
+                    settings_input(&cmd_key, bindings, lang.tr("Command")),
+                )
+                .into_any_element(),
+                (lang.tr("Env Vars"), "NAME", env_vars),
+            )
+        }
+        McpTransport::Http { headers, .. } => {
+            let url_key = FieldKey::McpUrl(index);
+            (
+                input_field(
+                    lang.tr("URL"),
+                    lang.tr("Server URL, e.g. http://localhost:8000/mcp"),
+                    settings_input(&url_key, bindings, lang.tr("URL")),
+                )
+                .into_any_element(),
+                (lang.tr("Headers"), "Header-Name", headers),
+            )
+        }
+    };
+
     let name = if server.name.trim().is_empty() {
         "server"
     } else {
         server.name.trim()
     };
-    let toggle = checkbox(server.qualify_tool_names)
-        .label(
-            lang.tr("Prefix tool names with \"{name}_\"")
-                .replace("{name}", name),
+    let qualify_label = lang
+        .tr("Prefix tool names with \"{name}_\"")
+        .replace("{name}", name);
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .pt_2()
+        .child(input_field(
+            lang.tr("Name"),
+            lang.tr("Unique name for this server"),
+            settings_input(&name_key, bindings, lang.tr("Name")),
+        ))
+        .child(
+            Field::new()
+                .label(lang.tr("Transport").to_string())
+                .child(div().w(px(180.0)).child(transport_widget)),
         )
-        .text_size(12)
-        .on_toggle(move |v| SettingsEvent::Mcp(McpEvent::ToggleMcpQualify(index, v)))
-        .style(crate::views::primary_checkbox);
-    row![label_col(lang.tr("Qualify")), toggle]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .boxed()
+        .child(transport_fields)
+        .child(map_section(state, index, map, lang, root, bindings))
+        .child(
+            h_flex().w_full().gap_2().items_center().child(
+                Checkbox::new(("mcp-qualify", index))
+                    .label(qualify_label)
+                    .checked(server.qualify_tool_names)
+                    .on_change(on_bool_message(root, move |v| {
+                        settings_event_message(McpEvent::ToggleMcpQualify(index, v))
+                    })),
+            ),
+        )
 }
 
 // ── Env vars / headers ──────────────────────────────────────────────
 
-/// Key/value editor for the active transport's option map (env vars for
-/// stdio servers, HTTP headers for http servers).
-fn map_section<'a>(
+fn map_section(
+    state: &SettingsState,
     server_index: usize,
-    label: &'static str,
-    key_placeholder: &'static str,
-    map: &'a IndexMap<String, String>,
+    map: (&str, &str, &IndexMap<String, String>),
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let cards: Vec<Element<'a, SettingsEvent>> = map
-        .iter()
-        .enumerate()
-        .map(|(i, (key, value))| map_entry_card(server_index, i, key, value, key_placeholder, lang))
-        .collect();
-
-    add_section(
-        lang,
-        label,
-        SettingsEvent::Mcp(McpEvent::AddMcpMapEntry(server_index)),
-        cards,
-    )
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> Div {
+    let (label, key_placeholder, map) = map;
+    let mut section = v_flex().w_full().gap_2().child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(Label::new(label.to_string()))
+            .child(
+                Button::new(("add-mcp-map", server_index))
+                    .outline()
+                    .small()
+                    .label(lang.tr("Add entry"))
+                    .on_click(settings_click(root, McpEvent::AddMcpMapEntry(server_index))),
+            ),
+    );
+    for (entry_index, _) in map.iter().enumerate() {
+        section = section.child(map_entry_row(
+            state,
+            server_index,
+            entry_index,
+            key_placeholder,
+            lang,
+            root,
+            bindings,
+        ));
+    }
+    section
 }
 
-/// One key/value row: key input, value input, and a remove button.
-fn map_entry_card<'a>(
+fn map_entry_row(
+    state: &SettingsState,
     server_index: usize,
     index: usize,
-    key: &'a str,
-    value: &'a str,
-    key_placeholder: &'static str,
+    key_placeholder: &str,
     lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    let remove = button(text("✕").size(10))
-        .padding([2, 6])
-        .style(delete_button_style)
-        .on_press(SettingsEvent::Mcp(McpEvent::DeleteMcpMapEntry(
-            server_index,
-            index,
-        )));
-
-    container(
-        row![
-            text_input(key_placeholder, key)
-                .on_input(move |v| {
-                    SettingsEvent::Mcp(McpEvent::EditMcpMapKey(server_index, index, v))
-                })
-                .padding(4)
-                .size(13)
-                .width(Length::FillPortion(2)),
-            text_input(lang.tr("value"), value)
-                .on_input(move |v| {
-                    SettingsEvent::Mcp(McpEvent::EditMcpMapValue(server_index, index, v))
-                })
-                .padding(4)
-                .size(13)
-                .width(Length::FillPortion(3)),
-            remove,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> Div {
+    let uid = state.mcp_map_row_uid(server_index, index);
+    let key_input = uid
+        .map(FieldKey::McpMapKey)
+        .and_then(|key| settings_input(&key, bindings, key_placeholder));
+    let value_input = uid
+        .map(FieldKey::McpMapValue)
+        .and_then(|key| settings_input(&key, bindings, lang.tr("value")));
+    let delete = Button::new(("delete-mcp-map", (server_index << 16) + index))
+        .ghost()
+        .danger()
+        .small()
+        .icon(IconName::Close)
+        .accessibility_label(lang.tr("Delete entry"))
+        .on_click(settings_click(
+            root,
+            McpEvent::DeleteMcpMapEntry(server_index, index),
+        ));
+    super::key_value_row(
+        format!("settings-mcp-map-{server_index}-{index}"),
+        key_input,
+        value_input,
+        delete,
     )
-    .padding(8)
-    .style(sub_card_style)
-    .width(Length::Fill)
-    .boxed()
 }
 
 // ── Update ─────────────────────────────────────────────────────────
@@ -328,6 +360,7 @@ pub(super) fn update(state: &mut SettingsState, event: McpEvent) {
                 state.working_mcp.servers.remove(index);
             }
             state.expanded_mcp = remove_expanded(state.expanded_mcp, index);
+            state.mcp_map_row_uids.clear();
         }
         McpEvent::EditMcpName(index, v) => {
             if let Some(s) = state.mcp_mut(index) {
@@ -349,6 +382,7 @@ pub(super) fn update(state: &mut SettingsState, event: McpEvent) {
                 };
                 if let Some(transport) = new_transport {
                     s.transport = transport;
+                    state.mcp_map_row_uids.remove(&index);
                 }
             }
         }
@@ -382,8 +416,11 @@ pub(super) fn update(state: &mut SettingsState, event: McpEvent) {
             }
         }
         McpEvent::DeleteMcpMapEntry(server_index, index) => {
-            if let Some(map) = state.mcp_map_mut(server_index) {
+            if let Some(map) = state.mcp_map_mut(server_index)
+                && index < map.len()
+            {
                 map.shift_remove_index(index);
+                super::fields::remove_row_uid(&mut state.mcp_map_row_uids, &server_index, index);
             }
         }
         McpEvent::EditMcpMapKey(server_index, index, new_key) => {
@@ -408,6 +445,7 @@ pub(super) fn update(state: &mut SettingsState, event: McpEvent) {
             }
         }
         McpEvent::SaveMcp => {
+            state.mcp_map_row_uids.clear();
             // Drop servers left with a blank name — they cannot be connected.
             state
                 .working_mcp

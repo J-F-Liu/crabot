@@ -13,12 +13,14 @@ use base64::Engine as _;
 use crabot::chat::{Dialog, Turn, TurnBody, markdown_options, streaming_tool_ids, tool_items};
 use crabot::i18n::Lang;
 use crabot::session::Session;
+use crabot::settings::ThemePreset;
 use crabot::tools::ImageBudget;
 use crabot::user::AttachmentKind;
+use gpui_kit::Rgba;
 use pulldown_cmark::{Event, Tag, html};
 use serde_json::Value;
 
-use super::theme;
+use super::theme::{self, ModeColors};
 use super::tool_view::{self, ArgRow, EditRow, TodoRow, TodoState};
 
 /// Write a formatted string into `out`, ignoring the infallible `fmt::Error`.
@@ -51,6 +53,7 @@ struct RenderCtx<'a> {
     expanded_dialogs: &'a HashSet<usize>,
     expanded_turns: &'a HashSet<(usize, usize)>,
     lang: Lang,
+    colors: &'static ModeColors,
     images: ImageEmbedder<'a>,
 }
 
@@ -114,11 +117,13 @@ pub(crate) fn render_session_html(
     lang: Lang,
     expanded_dialogs: &HashSet<usize>,
     expanded_turns: &HashSet<(usize, usize)>,
+    preset: ThemePreset,
 ) -> String {
     let ctx = RenderCtx {
         expanded_dialogs,
         expanded_turns,
         lang,
+        colors: theme::colors_for(preset),
         images: ImageEmbedder::new(&session.workspace),
     };
     let mut body = String::new();
@@ -157,65 +162,52 @@ pub(crate) fn render_session_html(
     }
     w!(body, "</div>");
 
-    let style_css = theme_css();
+    let style_css = theme_css(ctx.colors);
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<title>{}</title>\n<style>{STYLE}{style_css}</style>\n</head>\n<body>\n<main class=\"session\">{body}</main>\n</body>\n</html>\n",
         escape_html(title),
     )
 }
 
-/// CSS variables for the active palette.
-fn theme_css() -> String {
+/// CSS variables derived from the selected theme preset.
+fn theme_css(colors: &ModeColors) -> String {
+    let alpha = |color: Rgba, a: f32| Rgba { a, ..color };
     let variables = [
-        ("--bg", theme::color_bg()),
-        ("--card", theme::color_card()),
-        ("--header-bg", theme::color_header_bg()),
-        ("--surface", theme::color_surface()),
-        ("--text", theme::color_text_strong()),
-        ("--muted", theme::color_muted()),
-        ("--border", theme::color_border()),
-        ("--primary", theme::color_accent()),
-        ("--mode-badge-bg", theme::color_accent().scale_alpha(0.12)),
-        ("--success", theme::color_success()),
-        ("--danger", theme::color_danger_text()),
-        (
-            "--error-box-border",
-            theme::color_danger_text().scale_alpha(0.4),
-        ),
-        ("--tool-accent", theme::color_tool_accent()),
-        ("--user-bg", theme::color_user_bg()),
-        ("--assistant-bg", theme::color_assistant_bg()),
-        ("--tool-bg", theme::color_tool_bg()),
-        ("--tool-content-bg", theme::color_tool_content_bg()),
-        ("--tool-content-border", theme::color_tool_content_border()),
-        ("--diff-del-bg", theme::color_diff_bg_del()),
-        ("--diff-add-bg", theme::color_diff_bg_add()),
-        ("--reasoning-bg", theme::color_reasoning_bg()),
-        ("--reasoning-border", theme::color_reasoning_border()),
-        ("--user-badge", theme::color_role_user()),
-        ("--tool-badge", theme::color_role_tool()),
-        ("--info", theme::color_info()),
-        ("--code-bg", theme::color_code_bg()),
-        ("--code-border", theme::color_code_border()),
-        ("--code-text", theme::color_code_text()),
+        ("--bg", colors.bg),
+        ("--card", colors.card),
+        ("--header-bg", colors.header),
+        ("--surface", colors.surface),
+        ("--text", colors.text),
+        ("--muted", colors.text_muted),
+        ("--border", colors.border),
+        ("--primary", colors.accent),
+        ("--mode-badge-bg", alpha(colors.accent, 0.12)),
+        ("--success", colors.success),
+        ("--danger", colors.danger_text),
+        ("--error-box-border", alpha(colors.danger_text, 0.4)),
+        ("--tool-accent", colors.tool_accent),
+        ("--user-bg", colors.user_bg),
+        ("--assistant-bg", colors.assistant_bg),
+        ("--tool-bg", colors.tool_bg),
+        ("--tool-content-bg", colors.tool_content_bg),
+        ("--tool-content-border", colors.tool_content_border),
+        ("--diff-del-bg", colors.diff_del),
+        ("--diff-add-bg", colors.diff_add),
+        ("--reasoning-bg", colors.reasoning_bg),
+        ("--reasoning-border", colors.reasoning_border),
+        ("--user-badge", colors.role_user),
+        ("--tool-badge", colors.role_tool),
+        ("--info", colors.info),
+        ("--code-bg", colors.code_bg),
+        ("--code-border", colors.code_border),
+        ("--code-text", colors.code_text),
     ];
     let mut css = String::from(":root{");
     for (name, color) in variables {
-        w!(css, "{name}:{};", css_color(color));
+        w!(css, "{name}:{};", theme::css_color(color));
     }
     css.push('}');
     css
-}
-
-fn css_color(color: iced::Color) -> String {
-    let r = (color.r * 255.0).round() as u8;
-    let g = (color.g * 255.0).round() as u8;
-    let b = (color.b * 255.0).round() as u8;
-    if color.a >= 1.0 {
-        format!("#{r:02X}{g:02X}{b:02X}")
-    } else {
-        format!("rgba({r},{g},{b},{})", color.a)
-    }
 }
 
 /// Derive a filesystem-safe default file name from the session title.
@@ -345,7 +337,7 @@ fn render_text_turn(turn: &Turn, i: usize, ctx: &RenderCtx<'_>, out: &mut String
         w!(
             out,
             "<div class=\"reasoning-body markdown\">{}</div>",
-            markdown_to_html(reasoning)
+            markdown_to_html(reasoning, ctx.colors.text)
         );
         w!(out, "</details>");
     } else {
@@ -361,7 +353,7 @@ fn render_text_turn(turn: &Turn, i: usize, ctx: &RenderCtx<'_>, out: &mut String
     w!(
         out,
         "<div class=\"content markdown{distinct}\">{}</div>",
-        markdown_to_html(&tc.content)
+        markdown_to_html(&tc.content, ctx.colors.text)
     );
     w!(out, "</div>");
 }
@@ -753,14 +745,18 @@ fn render_ask_answer(label: &str, class: &str, answer: &str, out: &mut String) {
 /// Escape table-cell math pipes and linkify bare URLs (matching the center
 /// pane), then render Markdown to HTML with raw HTML and unsafe destinations
 /// neutralized.
-fn markdown_to_html(text: &str) -> String {
+fn markdown_to_html(text: &str, text_color: Rgba) -> String {
     let source = crabot::chat::markdown_source(text);
     let parser =
         pulldown_cmark::Parser::new_ext(&source, markdown_options()).map(|event| match event {
             Event::Html(text) => Event::Html(escape_html(&text).into()),
             Event::InlineHtml(text) => Event::InlineHtml(escape_html(&text).into()),
-            Event::InlineMath(formula) => Event::Html(math_html(&formula, false).into()),
-            Event::DisplayMath(formula) => Event::Html(math_html(&formula, true).into()),
+            Event::InlineMath(formula) => {
+                Event::Html(math_html(&formula, false, text_color).into())
+            }
+            Event::DisplayMath(formula) => {
+                Event::Html(math_html(&formula, true, text_color).into())
+            }
             // Neutralize unsafe destinations; CSP can't restrict link navigation.
             Event::Start(Tag::Link {
                 link_type,
@@ -803,8 +799,8 @@ fn markdown_to_html(text: &str) -> String {
 }
 
 /// Render a formula as inline SVG for the exported page, falling back to source.
-fn math_html(source: &str, display: bool) -> String {
-    let rgba = super::math::color_rgba(theme::color_text_strong());
+fn math_html(source: &str, display: bool, text_color: Rgba) -> String {
+    let rgba = theme::rgba_u8(text_color);
     match crabot::math::render_formula(source, display, 14.0, rgba) {
         Ok(rendered) => {
             if display {

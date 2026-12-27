@@ -176,8 +176,8 @@ pub struct Settings {
     pub theme: ThemePreset,
     /// UI language.
     pub language: Lang,
-    /// Renderer backend: `auto`, `wgpu`, `software`, or a custom iced name.
-    /// Legacy `tiny_skia`/`vello-cpu` values are treated as `software`.
+    /// Legacy renderer backend field kept for RON round-trip compatibility.
+    /// Ignored by the gpui-kit UI.
     pub iced_backend: String,
     /// Whether the built-in ACP HTTP server is enabled.
     pub acp_server_enabled: bool,

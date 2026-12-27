@@ -5,8 +5,7 @@ edition.workspace = true
 description = "A smart and powerful coding agent with native GUI."
 license.workspace = true
 repository.workspace = true
-# `iced` is a pinned git dependency without a version, so this crate is not
-# publishable to crates.io; install it from GitHub Releases or `cargo install --git`.
+# Not published to crates.io; install it from GitHub Releases or `cargo install --git`.
 publish = false
 
 [workspace]
@@ -40,7 +39,7 @@ ignore = "0.4.26"
 dunce = "1"
 ron = "0.12.2"
 shell-words = "1.1.1"
-# iced_widget also uses 0.12; one workspace entry keeps a single version.
+# Shared Markdown parser for chat preparation and HTML export.
 pulldown-cmark = "0.12"
 http = "1.4.2"
 # Decoders used by the tools' image policy; the app adds `ico` for its window icon.
@@ -71,7 +70,7 @@ libc = "0.2"
 windows-registry = "0.6"
 # One 0.61 stack for rfd/home/mio and the tools' Windows APIs; 0.101 would duplicate it.
 windows-sys = "0.61"
-# One 0.13 X11 stack for iced/winit/enigo and the tools' `_NET_ACTIVE_WINDOW`.
+# One 0.13 X11 stack for notice XShape and the tools' `_NET_ACTIVE_WINDOW`.
 x11rb = "0.13"
 
 [profile.release]
@@ -97,19 +96,6 @@ rfd = "0.18"
 genai.workspace = true
 futures.workspace = true
 tokio.workspace = true
-iced = { git = "https://github.com/iced-rs/iced", rev = "98bd48fe011efc0ec5819fee0fa7673a7169ff11", default-features = false, features = [
-    "advanced",
-    "tokio",
-    "highlighter",
-    "markdown",
-    "image-without-codecs",
-    "svg",
-    "wgpu",
-    "vello-cpu",
-    "vello-cpu-multithreading",
-    "crisp",
-    "web-colors",
-] }
 indexmap.workspace = true
 regex = "1.12.4"
 
@@ -121,8 +107,8 @@ pulldown-cmark.workspace = true
 include_dir = "0.7.4"
 http.workspace = true
 arrayvec = { version = "0.7.8", features = ["serde"] }
-# The app decodes the window icon itself; the shared image entry supplies the rest.
-image = { workspace = true, features = ["ico"] }
+# The app decodes the window icon and clipboard images; the shared image entry supplies the rest.
+image = { workspace = true, features = ["ico", "pnm", "tiff"] }
 reqwest.workspace = true
 
 open = "5.4.0"
@@ -151,6 +137,9 @@ ratex-parser = "0.1.16"
 ratex-layout = "0.1.16"
 ratex-types = "0.1.16"
 ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+gpui-kit = { version = "=1.1.0", features = ["syntect"] }
+raw-window-handle = "0.6"
+resvg = "0.49.0"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -165,17 +154,14 @@ windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
 ] }
 
-# X11/Wayland windowing and Linux theme detection only matter on Linux.
+# X11 notice frame shaping only matters on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 # Notice frames are shaped with the X11 `SHAPE` extension.
 x11rb = { workspace = true, features = ["shape"] }
-iced = { git = "https://github.com/iced-rs/iced", rev = "98bd48fe011efc0ec5819fee0fa7673a7169ff11", default-features = false, features = [
-    "x11",
-    "wayland",
-    "wayland-dlopen",
-    "wayland-decorations",
-    "linux-theme-detection",
-] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView"] }
 
 [build-dependencies]
 winresource = "0.1.31"
+

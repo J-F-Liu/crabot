@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use iced::Task;
+use super::task::AppTask;
 
 use super::session_tab::SessionTab;
 use super::{App, Message};
@@ -346,7 +346,7 @@ async fn revert_many(
 }
 
 /// Revert a single file (Revert button) — restores in the background.
-pub(crate) fn revert(app: &mut App, raw: String) -> Task<Message> {
+pub(crate) fn revert(app: &mut App, raw: String) -> AppTask {
     let lang = app.settings.language;
     let number = app.conversation.viewing_tab_number();
     let workspace = app.conversation.viewing().session.workspace.clone();
@@ -357,9 +357,9 @@ pub(crate) fn revert(app: &mut App, raw: String) -> Task<Message> {
                 .replacen("{raw}", &raw, 1)
                 .to_string(),
         );
-        return Task::none();
+        return AppTask::none();
     }
-    Task::perform(
+    AppTask::perform(
         revert_one(workspace, session_id, raw, lang),
         move |outcome| Message::RevertDone(number, outcome),
     )
@@ -367,18 +367,18 @@ pub(crate) fn revert(app: &mut App, raw: String) -> Task<Message> {
 
 /// Open the Revert-All confirmation dialog. The owning tab is captured up
 /// front so Ctrl+1..9 tab shortcuts still work under the modal.
-pub(crate) fn request_revert_all(app: &mut App) -> Task<Message> {
+pub(crate) fn request_revert_all(app: &mut App) -> AppTask {
     app.overlay.revert_all_tab = app.conversation.viewing_tab_number();
     app.overlay.show_revert_all_confirm = true;
-    Task::none()
+    AppTask::none()
 }
 
 /// Execute the confirmed Revert All — restores every snapshotted file of the
 /// owning tab in one background task.
-pub(crate) fn revert_all(app: &mut App) -> Task<Message> {
+pub(crate) fn revert_all(app: &mut App) -> AppTask {
     let number = app.overlay.revert_all_tab;
     let Some(pos) = app.conversation.tab_pos(number) else {
-        return Task::none();
+        return AppTask::none();
     };
     let workspace = app.conversation.session_tabs[pos].session.workspace.clone();
     let session_id = app.conversation.session_tabs[pos].session.id.clone();
@@ -393,9 +393,9 @@ pub(crate) fn revert_all(app: &mut App) -> Task<Message> {
             lang.tr("No workspace set — cannot revert files.")
                 .to_string(),
         );
-        return Task::none();
+        return AppTask::none();
     }
-    Task::perform(
+    AppTask::perform(
         revert_many(workspace, session_id, raws, lang),
         move |outcomes| Message::RevertAllDone(number, outcomes),
     )
@@ -416,7 +416,7 @@ fn apply_outcomes(tab: &mut SessionTab, outcomes: Vec<RevertOutcome>) {
 }
 
 /// Apply the result of a single-file revert to the owning tab.
-pub(crate) fn revert_done(app: &mut App, number: usize, outcome: RevertOutcome) -> Task<Message> {
+pub(crate) fn revert_done(app: &mut App, number: usize, outcome: RevertOutcome) -> AppTask {
     revert_all_done(app, number, vec![outcome])
 }
 
@@ -425,9 +425,9 @@ pub(crate) fn revert_all_done(
     app: &mut App,
     number: usize,
     outcomes: Vec<RevertOutcome>,
-) -> Task<Message> {
+) -> AppTask {
     if let Some(pos) = app.conversation.tab_pos(number) {
         apply_outcomes(&mut app.conversation.session_tabs[pos], outcomes);
     }
-    Task::none()
+    AppTask::none()
 }

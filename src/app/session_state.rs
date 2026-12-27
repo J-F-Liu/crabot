@@ -6,22 +6,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iced::Task;
-use iced::widget::scrollable::Viewport;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::attention::{self, Attention, Owner};
 use crate::app::conversation::{dispatch_pending, switch_tab};
 use crate::app::session_tab::{SourceBody, prune_stale_markdown_sources};
+use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
     App, ConversationEvent, Message, SessionEndStatus, SessionTab, StopSubtaskConfirm,
 };
 use crate::llm::DialogPhase;
 use crate::model::{Cost, ModelConfig, TaskTier, TokenAmount};
 use crate::tools::TASK_MODES;
-use crate::views::search_bar::SearchState;
-use crate::views::{reveal_ask, scroll_to_end};
 use crabot::HashSetExt;
 use crabot::chat::{
     TextContent, ToolCall, ToolResult, Turn, TurnBody, attachment_marker_items, image_marker_paths,
@@ -77,15 +74,6 @@ pub(crate) struct SessionState {
     /// Sender for task-tool reports, tagged with the originating call_id so
     /// parallel task calls can be correlated.
     pub(crate) task_sender: Option<mpsc::UnboundedSender<(String, Result<String, String>)>>,
-    /// Whether to auto-scroll the message view to the bottom during streaming (UI thread only).
-    pub(crate) auto_scroll: Cell<bool>,
-    /// Last notified `(offset_y, distance_from_bottom)` — baseline for detecting upward user scrolls.
-    pub(crate) last_scroll: Cell<Option<(f32, f32)>>,
-    /// Whether content overflows the viewport; scroll keys pause auto-scroll only then.
-    /// Sticky once set: iced sends no viewport notification while the content fits.
-    pub(crate) content_overflows: Cell<bool>,
-    /// Timestamp of the last auto-scroll snap, throttled to avoid jitter.
-    pub(crate) scroll_throttle: Cell<Instant>,
     /// Cooldown counter for renew hints — only inject every N ToolExecuting phases.
     pub(crate) renew_hint_cooldown: Cell<u32>,
     /// Auto-retry countdown shown while the phase is `Retrying`.
@@ -118,10 +106,6 @@ impl SessionState {
             ask_seconds_left: 0,
             ask_sender: None,
             task_sender: None,
-            auto_scroll: Cell::new(true),
-            last_scroll: Cell::new(None),
-            content_overflows: Cell::new(false),
-            scroll_throttle: Cell::new(Instant::now()),
             renew_hint_cooldown: Cell::new(0),
             retry: None,
             retry_signal: Arc::new(RetrySignal::default()),
@@ -175,18 +159,6 @@ impl SessionState {
     /// Whether a stop is in flight for the active stream.
     pub(crate) fn stop_requested(&self) -> bool {
         self.cancel_token.is_cancelled()
-    }
-
-    /// Enable or pause auto-scroll for this session.
-    pub(crate) fn set_auto_scroll(&self, enabled: bool) {
-        self.auto_scroll.set(enabled);
-    }
-
-    /// Pause auto-scroll on a scroll-up intent; no-op when the view does not overflow.
-    pub(crate) fn pause_auto_scroll(&self) {
-        if self.content_overflows.get() {
-            self.set_auto_scroll(false);
-        }
     }
 
     /// Push the ask deadline back by `ASK_EXTEND_SECS` and refresh the
@@ -410,12 +382,12 @@ pub(crate) fn update(
     context_window: Option<u32>,
     fill_ratio_threshold: f32,
     viewing: bool,
-) -> Task<()> {
+) -> AppTask {
+    let tab_number = tab.number;
     let SessionTab {
         session_state,
         session,
         dialog_title,
-        search,
         expanded_dialogs,
         expanded_turns,
         markdown_source_turns,
@@ -429,7 +401,7 @@ pub(crate) fn update(
     match event {
         SessionEvent::RetryCountdown { stream_gen, info } => {
             state.accept_retry_countdown(stream_gen, info);
-            return Task::none();
+            return AppTask::none();
         }
         SessionEvent::RetryNow => {
             // Leave Retrying immediately; remember the attempt so late ticks drop.
@@ -440,18 +412,14 @@ pub(crate) fn update(
                 state.set_phase(DialogPhase::LlmLoading);
                 state.retry_signal.trigger();
             }
-            return Task::none();
+            return AppTask::none();
         }
         SessionEvent::ToolCalls(tcs) => {
             *modified_files_error = None;
             // Live `ask` turns stay in this dialog; reload splits them (`rebuild_dialogs`).
             session.push_turn(Turn::from_tool_results(vec![]));
             session.push_turn(Turn::from_tool_calls(tcs));
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::SnapshotsCaptured(files) => {
             snapshot_files.extend(files);
@@ -462,13 +430,17 @@ pub(crate) fn update(
             state.ask_custom_input = false;
             state.ask_seconds_left = ASK_TIMEOUT_SECS;
             if viewing {
-                state.set_auto_scroll(true);
-                return reveal_ask();
+                return AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::RevealAsk)).chain(
+                    AppTask::ui(UiCommand::focus(
+                        crate::app::InputFocus::AskAnswer,
+                        Some(tab_number),
+                    )),
+                );
             }
         }
         SessionEvent::AskCountdown(seconds_left) => {
             state.ask_seconds_left = seconds_left;
-            return Task::none();
+            return AppTask::none();
         }
         SessionEvent::Content(chunk) => {
             if let Some(last) = session.last_turn_mut()
@@ -476,11 +448,7 @@ pub(crate) fn update(
             {
                 tc.content.push_str(&chunk);
             }
-            return if viewing {
-                maybe_scroll_to_end_throttled(&state.auto_scroll, &state.scroll_throttle)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::Reasoning(chunk) => {
             if let Some(last) = session.last_turn_mut()
@@ -490,11 +458,7 @@ pub(crate) fn update(
                     .get_or_insert_with(String::new)
                     .push_str(&chunk);
             }
-            return if viewing {
-                maybe_scroll_to_end_throttled(&state.auto_scroll, &state.scroll_throttle)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::ToolResult(tr) => {
             // Clear the ask UI when the ask tool completes (covers both
@@ -506,30 +470,22 @@ pub(crate) fn update(
             if let Some(dialog) = session.dialogs.last_mut() {
                 dialog.push_tool_result(tr);
             }
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::ToolOutput { call_id, chunk } => {
             let Some(dialog) = session.dialogs.last_mut() else {
-                return Task::none();
+                return AppTask::none();
             };
             // Drops stale chunks; creates the placeholder on the first chunk.
             let Some((idx, created)) = dialog.push_tool_output(call_id.as_deref(), &chunk) else {
-                return Task::none();
+                return AppTask::none();
             };
             // First chunk reveals the live output; later chunks must not
             // re-expand what the user collapsed.
             if created {
                 expanded_turns.set((session.total_turns() - 2, idx), true);
             }
-            return if viewing {
-                maybe_scroll_to_end_throttled(&state.auto_scroll, &state.scroll_throttle)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::UserPrompt(content) => {
             // Take the mode from the pending prompt before clearing it.
@@ -541,18 +497,14 @@ pub(crate) fn update(
             expanded_dialogs.insert(session.dialogs.len() - 1);
             session.push_turn(Turn::user(content));
             state.pending_prompt = None;
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::Tools(tools) => {
             // Audit-only, deduped by the session.
             if session.record_tools(&tools) {
                 let _ = session.save();
             }
-            return Task::none();
+            return AppTask::none();
         }
         SessionEvent::MessageReady(msg) => {
             if msg.role == ChatRole::System {
@@ -560,7 +512,7 @@ pub(crate) fn update(
                 if let Some(text) = msg.content.joined_texts() {
                     session.record_system_prompt(&text);
                 }
-                return Task::none();
+                return AppTask::none();
             }
             // Attachment markers become their own user-facing block. History
             // keeps the marker; file contents are materialized per request.
@@ -568,11 +520,7 @@ pub(crate) fn update(
                 let timestamp = session.push_message(msg);
                 session.push_turn_at(Turn::attachment(items), timestamp);
                 let _ = session.save();
-                return if viewing {
-                    maybe_scroll_to_end(&state.auto_scroll)
-                } else {
-                    Task::none()
-                };
+                return AppTask::none();
             }
             // A real user message starts a new round. Image markers are plumbing,
             // so they don't count — this mirrors `rebuild_dialogs`' round counting.
@@ -587,10 +535,12 @@ pub(crate) fn update(
         }
         SessionEvent::TokenUsage(usage) => {
             // If no usage (provider didn't report it) — keep the previous value.
-            let Some(u) = usage else { return Task::none() };
+            let Some(u) = usage else {
+                return AppTask::none();
+            };
             let tokens = TokenAmount::from_genai(&u);
             if tokens.prompt == 0 && tokens.output == 0 {
-                return Task::none();
+                return AppTask::none();
             }
             session.accumulate_tokens(&tokens, model_cost);
             // Refresh the markdown cache after all chunks are collected.
@@ -598,21 +548,12 @@ pub(crate) fn update(
         }
         SessionEvent::Notice(text) => {
             session.push_notice(text);
-            search.invalidate_offsets();
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            return AppTask::none();
         }
         SessionEvent::Done => {
             session.stamp_response();
-            end_stream(state, session, end_status, search, SessionEndStatus::Done);
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            end_stream(state, session, end_status, SessionEndStatus::Done);
+            return AppTask::none();
         }
         SessionEvent::Error { message, status } => {
             state.last_error = Some(status);
@@ -621,23 +562,13 @@ pub(crate) fn update(
             clear_pending_with_notice(state, session);
             prune_stale_markdown_sources(session, markdown_source_turns);
             session.stamp_response();
-            end_stream(state, session, end_status, search, SessionEndStatus::Error);
-            return if viewing {
-                maybe_scroll_to_end(&state.auto_scroll)
-            } else {
-                Task::none()
-            };
+            end_stream(state, session, end_status, SessionEndStatus::Error);
+            return AppTask::none();
         }
         SessionEvent::Cancelled => {
             clear_pending_with_notice(state, session);
             refresh_last_turn_markdown(session, markdown_source_turns);
-            end_stream(
-                state,
-                session,
-                end_status,
-                search,
-                SessionEndStatus::Cancelled,
-            );
+            end_stream(state, session, end_status, SessionEndStatus::Cancelled);
         }
         SessionEvent::PhaseChange(phase) => {
             if phase == DialogPhase::LlmThinking {
@@ -649,9 +580,6 @@ pub(crate) fn update(
                     markdown_source_turns,
                 );
                 session.push_turn(Turn::assistant(String::new(), None));
-                search.invalidate_offsets();
-                // Back-date so the first content chunk scrolls immediately.
-                state.scroll_throttle.set(Instant::now() - SCROLL_THROTTLE);
             } else if phase == DialogPhase::ToolExecuting {
                 session.stamp_response();
                 // Suggest renew past the fill threshold unless a prompt is pending or the tool was not sent.
@@ -687,59 +615,16 @@ pub(crate) fn update(
             unreachable!("intercepted in session_event")
         }
     }
-    Task::none()
-}
-
-/// Track a session-view scroll: pause auto-scroll away from the bottom, resume at it.
-pub(crate) fn handle_scroll(state: &SessionState, viewport: Viewport) {
-    let offset_y = viewport.absolute_offset().y;
-    let distance_y = viewport.distance_to_end().y;
-    state
-        .content_overflows
-        .set(viewport.content.height > viewport.bounds.height);
-    // Track while idle too, so the baseline is never stale at stream start.
-    let previous = state.last_scroll.replace(Some((offset_y, distance_y)));
-    if state.phase != DialogPhase::Idle
-        && let Some(auto_scroll) = auto_scroll_after(previous, offset_y, distance_y)
-    {
-        state.set_auto_scroll(auto_scroll);
-    }
-}
-
-/// Pause auto-scroll on the viewing tab — the viewport notification arrives too
-/// late (next redraw) for a streaming chunk, so pause eagerly.
-pub(crate) fn pause_and_scroll(app: &mut App, task: Task<()>) -> Task<Message> {
-    app.conversation
-        .viewing_mut()
-        .session_state
-        .pause_auto_scroll();
-    task.discard()
-}
-
-/// Pixels from the bottom within which the view counts as at the end.
-/// Wide enough to resume auto-scroll near the bottom, narrow enough that a wheel notch pauses.
-const BOTTOM_EPSILON: f32 = 4.0;
-
-/// Next auto-scroll state from the viewport offsets, or `None` to keep the current one.
-fn auto_scroll_after(previous: Option<(f32, f32)>, offset_y: f32, distance_y: f32) -> Option<bool> {
-    // Pause only on a genuine upward move: content growth never lowers the offset.
-    if let Some((prev_offset, prev_distance)) = previous
-        && offset_y < prev_offset
-        && distance_y > prev_distance
-    {
-        return Some(false);
-    }
-    (distance_y <= BOTTOM_EPSILON).then_some(true)
+    AppTask::none()
 }
 
 // ── private helpers ───────────────────────────────────────────────
 
-/// Wrap up a stream: clear the ask, set end status, persist, refresh search.
+/// Wrap up a stream: clear the ask, set end status, persist.
 fn end_stream(
     state: &mut SessionState,
     session: &mut Session,
     end_status: &mut Option<SessionEndStatus>,
-    search: &mut SearchState,
     status: SessionEndStatus,
 ) {
     state.ask_request = None;
@@ -750,7 +635,6 @@ fn end_stream(
     *end_status = Some(status);
     state.set_phase(DialogPhase::Idle);
     let _ = session.save_with_tally();
-    search.invalidate_offsets();
 }
 
 /// Notice text for a prompt that never ran, listing its attachments.
@@ -781,30 +665,6 @@ fn clear_pending_with_notice(state: &mut SessionState, session: &mut Session) {
     state.pending_prompt = None;
 }
 
-/// Minimum interval between auto-scroll snaps during streaming.
-const SCROLL_THROTTLE: Duration = Duration::from_millis(500);
-
-fn maybe_scroll_to_end(auto_scroll: &Cell<bool>) -> Task<()> {
-    if auto_scroll.get() {
-        scroll_to_end()
-    } else {
-        Task::none()
-    }
-}
-
-/// Throttled variant for scroll to end, preventing jitter from rapid-fire updates.
-fn maybe_scroll_to_end_throttled(auto_scroll: &Cell<bool>, last: &Cell<Instant>) -> Task<()> {
-    if !auto_scroll.get() {
-        return Task::none();
-    }
-    let now = Instant::now();
-    if now.duration_since(last.get()) < SCROLL_THROTTLE {
-        return Task::none();
-    }
-    last.set(now);
-    scroll_to_end()
-}
-
 /// Refresh the last text turn's Markdown cache and prune stale source keys.
 fn refresh_last_turn_markdown(
     session: &mut Session,
@@ -828,10 +688,7 @@ fn record_error_turn(session: &mut Session, err: &str) {
             TurnBody::Text(TextContent { content, reasoning: None, .. }) if content.is_empty()
         )
     {
-        turn.body = TurnBody::Text(TextContent {
-            content: msg,
-            ..Default::default()
-        });
+        turn.body = TurnBody::Text(TextContent::new(msg, None));
         return;
     }
     session.push_turn(Turn::assistant(msg, None));
@@ -1015,14 +872,14 @@ pub(crate) struct SuccessorSpawn {
 /// continuation prompt on it, using the same model and work mode as the
 /// originating session. The workspace tree is rebuilt off the UI thread; the
 /// spawn itself happens in [`super::conversation::continue_renew_spawn`] once the scan lands.
-fn handle_renew(app: &mut App, number: usize, prompt: String) -> Task<Message> {
+fn handle_renew(app: &mut App, number: usize, prompt: String) -> AppTask {
     let (model, work_mode, workspace, need_tree, selected_model, selected_preamble) = {
         let Some(pos) = app.conversation.tab_pos(number) else {
-            return Task::none();
+            return AppTask::none();
         };
         let tab = &app.conversation.session_tabs[pos];
         let Some(model) = tab_model_config(app, tab) else {
-            return Task::none();
+            return AppTask::none();
         };
         let options = app.committed_options(pos);
         (
@@ -1036,7 +893,7 @@ fn handle_renew(app: &mut App, number: usize, prompt: String) -> Task<Message> {
     };
     tracing::info!(parent_tab = number, model = %model.model_id, "renew tool: spawning successor session");
     let ws = workspace.clone();
-    Task::perform(
+    AppTask::perform(
         async move {
             if need_tree {
                 tokio::task::spawn_blocking(move || crabot::workspace::build_files_tree(&ws))
@@ -1064,7 +921,7 @@ fn handle_renew(app: &mut App, number: usize, prompt: String) -> Task<Message> {
 }
 
 /// Queue a task-tool request, then start whatever fits under the limit.
-fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> Task<Message> {
+fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> AppTask {
     let Some(pos) = app.conversation.tab_pos(number) else {
         // Parent closed mid-request — no stream is left to collect the report.
         tracing::warn!(
@@ -1072,7 +929,7 @@ fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> Ta
             call_id = %request.call_id,
             "task request dropped: parent tab is gone"
         );
-        return Task::none();
+        return AppTask::none();
     };
     app.conversation.task_queue.push_back(QueuedTask {
         parent: number,
@@ -1083,7 +940,7 @@ fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> Ta
 }
 
 /// Start queued sub-agent spawns while slots are free, oldest request first.
-pub(super) fn process_task_queue(app: &mut App) -> Task<Message> {
+pub(super) fn process_task_queue(app: &mut App) -> AppTask {
     let limit = app.settings.task_max_concurrency.max(1);
     let mut spawns = Vec::new();
     while app.conversation.task_slots_used() < limit {
@@ -1111,14 +968,14 @@ pub(super) fn process_task_queue(app: &mut App) -> Task<Message> {
         }
         spawns.push(start_task_spawn(app, queued.parent, queued.request));
     }
-    Task::batch(spawns)
+    AppTask::batch(spawns)
 }
 
 /// Resolve and prepare one sub-agent spawn, reserving its slot until
 /// [`super::conversation::continue_task_spawn`] creates the tab.
-fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<Message> {
+fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> AppTask {
     let Some(pos) = app.conversation.tab_pos(number) else {
-        return Task::none();
+        return AppTask::none();
     };
     let TaskRequest {
         call_id,
@@ -1163,7 +1020,7 @@ fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<
                     &call_id,
                     "No model available for the subtask.".into(),
                 );
-                return Task::none();
+                return AppTask::none();
             }
         }
     } else {
@@ -1184,14 +1041,14 @@ fn start_task_spawn(app: &mut App, number: usize, request: TaskRequest) -> Task<
                 selected_model, model.provider_id, model.model_id
             ),
         );
-        return Task::none();
+        return AppTask::none();
     }
 
     // The sub-agent inherits the parent's workspace; the tree and mode
     // preamble are scanned off the UI thread.
     let ws = workspace.clone();
     app.conversation.reserve_task_slot();
-    Task::perform(
+    AppTask::perform(
         async move {
             let tree = if need_tree {
                 tokio::task::spawn_blocking(move || crabot::workspace::build_files_tree(&ws))
@@ -1262,7 +1119,7 @@ fn final_assistant_text(session: &Session) -> Option<String> {
 }
 
 /// Pop the next pending ask from the queue and switch to that tab.
-pub(super) fn process_pending_ask_queue(app: &mut App) -> Task<Message> {
+pub(super) fn process_pending_ask_queue(app: &mut App) -> AppTask {
     while let Some(number) = app.conversation.pending_ask_queue.pop_front() {
         // Skip closed tabs or asks already resolved (e.g. by timeout).
         if let Some(pos) = app.conversation.tab_pos(number)
@@ -1278,7 +1135,7 @@ pub(super) fn process_pending_ask_queue(app: &mut App) -> Task<Message> {
             return switch_tab(app, number);
         }
     }
-    Task::none()
+    AppTask::none()
 }
 
 /// Taskbar attention an event asks for (sub-agent outcomes go to the parent).
@@ -1292,7 +1149,7 @@ fn attention_for(event: &SessionEvent, sub_agent: bool) -> Option<Attention> {
 }
 
 /// Route a tagged stream event to the owning tab.
-pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -> Task<Message> {
+pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -> AppTask {
     // Renew/task requests are intercepted here — they spawn successor sessions.
     match &event {
         SessionEvent::RenewRequest(prompt) => return handle_renew(app, number, prompt.clone()),
@@ -1310,14 +1167,14 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
 
     let Some(pos) = app.conversation.tab_pos(number) else {
         // Tab was closed while the stream was still running — drop the event.
-        return Task::none();
+        return AppTask::none();
     };
 
     // A stopped sub-agent asks whether its parent gets a cancellation result.
     if matches!(event, SessionEvent::Stop) {
         // One confirmation at a time.
         if app.overlay.stop_subtask.is_some() {
-            return Task::none();
+            return AppTask::none();
         }
         if let Some(confirm) = stop_confirmation(app, number) {
             tracing::info!(
@@ -1329,7 +1186,7 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
             let tab = &mut app.conversation.session_tabs[pos];
             tab.suppress_cancel_report = true;
             tab.session_state.stop();
-            return Task::none();
+            return AppTask::none();
         }
     }
 
@@ -1344,13 +1201,13 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
             {
                 // Queue it — the user answers the current ask first.
                 app.conversation.pending_ask_queue.push_back(number);
-                Task::none()
+                AppTask::none()
             } else {
                 // Auto-switch to a background tab that issues an ask.
                 switch_tab(app, number)
             }
         } else {
-            Task::none()
+            AppTask::none()
         };
     // `switch_tab` only changes `viewing`, never reorders tabs, so `pos` stays valid.
     let viewing = pos == app.conversation.viewing;
@@ -1404,7 +1261,7 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
             .session_state
             .ask_request
             .is_none();
-    let mut queue_task = Task::none();
+    let mut queue_task = AppTask::none();
     if ask_cleared {
         app.conversation.pending_ask_queue.retain(|&n| n != number);
         if app
@@ -1422,7 +1279,7 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
     let dispatch_task = if finished {
         dispatch_pending(app, pos)
     } else {
-        Task::none()
+        AppTask::none()
     };
 
     // Cancelled/errored turns never relaunch, so resolve any ACP feed that
@@ -1473,7 +1330,7 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         app.conversation.task_queue.retain(|q| q.parent != number);
         process_task_queue(app)
     } else {
-        Task::none()
+        AppTask::none()
     };
 
     // A pending ask or failed run outranks this event's one-shot flash.
@@ -1487,18 +1344,13 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         other => other,
     };
     let attention_task = match attention {
-        Some(attention) => attention::raise(
-            app.main_window,
-            app.layout.window_focused,
-            attention,
-            Owner::Session,
-        ),
-        None if had_ask && !needs_attention => attention::clear(app.main_window, Owner::Session),
-        None => Task::none(),
+        Some(attention) => attention::raise(app.layout.window_focused, attention, Owner::Session),
+        None if had_ask && !needs_attention => attention::clear(Owner::Session),
+        None => AppTask::none(),
     };
 
     switch_task
-        .chain(update_task.discard())
+        .chain(update_task)
         .chain(dispatch_task)
         .chain(queue_task)
         .chain(task_queue_task)

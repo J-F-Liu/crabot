@@ -1,15 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use crabot::user::{AttachmentKind, UserPrompt, add_attachments, validate_attachments};
 use crabot::workspace;
-use iced::Task;
 
 use crate::app::conversation::{ensure_current_listed, refresh_session_list};
-use crate::app::{App, FocusedTarget, Message, PromptEvent};
+use crate::app::task::AppTask;
+use crate::app::{App, Message, PromptEvent, PromptMenu};
 use crate::system;
 
-pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
+pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
     match event {
         PromptEvent::ToggleEnabled(name, enabled) => match name {
             system::WORKSPACE => app.prompt.workspace.0 = enabled,
@@ -35,30 +34,17 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
                 app.tools.tool_list_state.update(name);
             }
         }
-        PromptEvent::EditTextField(name, value) => {
-            if let Some(field) = app.prompt.get_mut(name) {
-                field.1 = value;
-            }
-        }
-        PromptEvent::EditTextArea(target, message) => {
-            if message.is_click() {
-                app.layout.focused = Some(target);
-            } else if app.layout.focused != Some(target) {
-                return Task::none();
-            }
-            if target == FocusedTarget::UserPrompt {
-                if message.is_enter() && !app.layout.shift_held {
-                    return crate::app::conversation::send_prompt(app);
-                }
-                app.prompt
-                    .user_prompt
-                    .update(message, app.layout.shift_held);
-            }
-        }
         PromptEvent::SelectWorkspace(entry) => {
             if entry.path.as_os_str().is_empty() {
-                return Task::perform(async { rfd::FileDialog::new().pick_folder() }, |path| {
-                    Message::Prompt(PromptEvent::WorkspaceDialogResult(path))
+                return AppTask::perform_window(|window| {
+                    let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+                    async move {
+                        let path = dialog
+                            .pick_folder()
+                            .await
+                            .map(|handle| handle.path().to_path_buf());
+                        Message::Prompt(PromptEvent::WorkspaceDialogResult(path))
+                    }
                 });
             }
             return apply_workspace(app, entry.path);
@@ -83,14 +69,23 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
                 skills.retain(|s| *s != name);
             }
         }
-        PromptEvent::ToggleSkillsMenu => {
-            if !app.prompt.skills_menu_expanded {
-                // Rescan on open so on-disk changes show up without a restart.
-                refresh_skills_options(app);
+        PromptEvent::MenuOpenChanged(menu, open) => {
+            match menu {
+                PromptMenu::Skills => {
+                    app.prompt.skills_menu_expanded = open;
+                    if open {
+                        refresh_skills_options(app);
+                    }
+                }
+                PromptMenu::Recipe => app.prompt.recipe_dropdown_expanded = open,
             }
-            app.prompt.skills_menu_expanded = !app.prompt.skills_menu_expanded;
+            if open {
+                match menu {
+                    PromptMenu::Skills => app.prompt.recipe_dropdown_expanded = false,
+                    PromptMenu::Recipe => app.prompt.skills_menu_expanded = false,
+                }
+            }
         }
-        PromptEvent::DismissSkillsMenu => app.prompt.skills_menu_expanded = false,
         PromptEvent::SelectWorkMode(mode) => {
             // Review mode works from diffs, so drop the workspace tree toggle.
             if mode != app.prompt.workmode && mode.is_review() {
@@ -101,43 +96,41 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
         PromptEvent::ToggleWorkMode(enabled) => {
             app.prompt.workmode_enabled = enabled;
         }
-        PromptEvent::ToggleRecipeDropdown => {
-            toggle_dropdown(
-                &mut app.prompt.recipe_dropdown_expanded,
-                &mut app.prompt.attachment_menu_expanded,
-            );
-        }
         PromptEvent::SelectRecipe(index) => {
             let mode_key = app.prompt.workmode.name.to_lowercase();
-            if let Some(recipes) = app.settings.prompt_recipes.get(&mode_key)
-                && let Some(recipe) = recipes.get(index)
-            {
-                app.prompt.user_prompt.replace_text(recipe);
+            let recipe = app
+                .settings
+                .prompt_recipes
+                .get(&mode_key)
+                .and_then(|recipes| recipes.get(index))
+                .cloned();
+            if let Some(recipe) = recipe {
+                app.set_composer_text(recipe, true);
             }
             app.prompt.recipe_dropdown_expanded = false;
         }
-        PromptEvent::DismissRecipeDropdown => app.prompt.recipe_dropdown_expanded = false,
-        PromptEvent::ToggleAttachmentMenu => {
-            toggle_dropdown(
-                &mut app.prompt.attachment_menu_expanded,
-                &mut app.prompt.recipe_dropdown_expanded,
-            );
-        }
-        PromptEvent::DismissAttachmentMenu => app.prompt.attachment_menu_expanded = false,
         PromptEvent::AttachFile(kind) => {
-            app.prompt.attachment_menu_expanded = false;
             let title = match kind {
                 AttachmentKind::Text => app.settings.language.tr("Attach text file"),
                 AttachmentKind::Image => app.settings.language.tr("Attach image file"),
             }
             .to_string();
-            return Task::perform(kind.pick_files(title), move |paths| {
-                Message::Prompt(PromptEvent::AttachmentDialogResult(kind, paths))
+            return AppTask::perform_window(move |window| {
+                let dialog = kind.file_dialog(&title).set_parent(window);
+                async move {
+                    let paths = dialog.pick_files().await.map(|files| {
+                        files
+                            .into_iter()
+                            .map(|file| file.path().to_path_buf())
+                            .collect::<Vec<_>>()
+                    });
+                    Message::Prompt(PromptEvent::AttachmentDialogResult(kind, paths))
+                }
             });
         }
         PromptEvent::AttachmentDialogResult(kind, paths) => {
             let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                return Task::none();
+                return AppTask::none();
             };
             return validate_candidates(paths.into_iter().map(|path| (kind, path)));
         }
@@ -153,56 +146,28 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
                 return show_attachment_warning(app, &body);
             }
         }
-        PromptEvent::FilesHovered => app.prompt.drop_hover_at = Some(Instant::now()),
-        PromptEvent::FilesHoveredLeft => app.prompt.clear_drop_hover(),
-        PromptEvent::DropHoverCheck => {
-            if app
-                .prompt
-                .drop_hover_at
-                .is_some_and(|at| at.elapsed() >= DROP_HOVER_TIMEOUT)
-            {
+        PromptEvent::DropHoverChanged(hover) => {
+            if hover {
+                app.prompt.mark_drop_hover();
+            } else {
                 app.prompt.clear_drop_hover();
             }
         }
-        PromptEvent::FileDropped(path) => {
-            app.prompt.clear_drop_hover();
-            let schedule = app.prompt.pending_drops.is_empty();
-            app.prompt.pending_drops.push(path);
-            // One event per file; wait briefly to validate the drop as a batch.
-            if schedule {
-                return Task::perform(tokio::time::sleep(DROP_SETTLE), |_| {
-                    Message::Prompt(PromptEvent::DroppedFilesReady)
-                });
-            }
+        PromptEvent::PasteImages(images) => {
+            return crate::app::paste::store_images(app, images);
         }
-        PromptEvent::DroppedFilesReady => {
-            let paths = std::mem::take(&mut app.prompt.pending_drops);
-            if paths.is_empty() {
-                return Task::none();
+        PromptEvent::ClipboardImagesProcessed(results) => {
+            let mut rejected = Vec::new();
+            for result in results {
+                match result {
+                    Ok(attachment) => rejected.extend(add_attachments(
+                        &mut app.prompt.attachments,
+                        vec![attachment],
+                        app.settings.language,
+                    )),
+                    Err(reason) => rejected.push(reason),
+                }
             }
-            return validate_candidates(
-                paths
-                    .into_iter()
-                    .map(|path| (AttachmentKind::from_path(&path), path)),
-            );
-        }
-        PromptEvent::PasteClipboard => return crate::app::paste::paste(app),
-        PromptEvent::ClipboardText(text) => {
-            if let Some(text) = text
-                && !text.is_empty()
-            {
-                crate::app::paste::insert_text(app, text);
-            }
-        }
-        PromptEvent::ClipboardImage(result) => {
-            let rejected = match result {
-                Ok(attachment) => add_attachments(
-                    &mut app.prompt.attachments,
-                    vec![attachment],
-                    app.settings.language,
-                ),
-                Err(reason) => vec![reason],
-            };
             if !rejected.is_empty() {
                 return show_attachment_warning(app, &rejected.join("\n"));
             }
@@ -215,19 +180,12 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> Task<Message> {
         PromptEvent::FileTreeReady(tree) => app.prompt.files.tree = tree,
         PromptEvent::SendPrompt => return crate::app::conversation::send_prompt(app),
     }
-    Task::none()
+    AppTask::none()
 }
 
-/// Delay that groups per-file drop events into one validation batch.
-const DROP_SETTLE: Duration = Duration::from_millis(100);
-
-/// Clear a highlight whose final OS event was lost (e.g. a cancelled drag).
-const DROP_HOVER_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Warn that an attachment was not added, with the caller-built reason list.
-fn show_attachment_warning(app: &App, details: &str) -> Task<Message> {
+fn show_attachment_warning(app: &App, details: &str) -> AppTask {
     crate::app::conversation::show_message_dialog(
-        app.main_window,
         rfd::MessageLevel::Warning,
         app.settings.language.tr("Attachment not added"),
         details,
@@ -237,10 +195,10 @@ fn show_attachment_warning(app: &App, details: &str) -> Task<Message> {
 /// Hand a discarded pending prompt back to the editor; `false` when it already
 /// holds a newer draft.
 pub(crate) fn restore_draft(app: &mut App, prompt: &UserPrompt) -> bool {
-    if !app.prompt.user_prompt.is_blank() {
+    if !app.prompt.user_prompt.trim().is_empty() {
         return false;
     }
-    app.prompt.user_prompt.replace_text(prompt.draft_text());
+    app.set_composer_text(prompt.draft_text().to_string(), true);
     // `send_prompt` clears the tree toggle; restore it with the prompt.
     app.prompt.files.enabled |= prompt.workspace_tree.is_some();
     add_attachments(
@@ -251,20 +209,12 @@ pub(crate) fn restore_draft(app: &mut App, prompt: &UserPrompt) -> bool {
     true
 }
 
-/// Toggle one dropdown, collapsing the other so only one menu is open.
-fn toggle_dropdown(target: &mut bool, other: &mut bool) {
-    *target = !*target;
-    if *target {
-        *other = false;
-    }
-}
-
 /// Validate candidates in the background and deliver the accepted files.
-fn validate_candidates(
+pub(crate) fn validate_candidates(
     candidates: impl IntoIterator<Item = (AttachmentKind, PathBuf)>,
-) -> Task<Message> {
+) -> AppTask {
     let candidates = candidates.into_iter().collect();
-    Task::perform(
+    AppTask::perform(
         tokio::task::spawn_blocking(move || validate_attachments(candidates)),
         |result| {
             let (accepted, rejected) = result.unwrap_or_else(|error| {
@@ -290,7 +240,7 @@ fn refresh_skills_options(app: &mut App) {
 /// Apply `path` as the workspace on explicit user selection: keep the
 /// outgoing AGENTS.md preference, bump recents, and refresh the tree,
 /// AGENTS.md content and session list.
-pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> Task<Message> {
+pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> AppTask {
     // Save current workspace preference before switching.
     let cur = &app.prompt.workspace.1;
     if !cur.as_os_str().is_empty() {
@@ -334,21 +284,21 @@ fn set_workspace_path(app: &mut App, path: &Path) {
 }
 
 /// Switch the pane to a tab's workspace without touching its AGENTS.md toggle.
-pub(crate) fn restore_workspace(app: &mut App, path: PathBuf) -> Task<Message> {
+pub(crate) fn restore_workspace(app: &mut App, path: PathBuf) -> AppTask {
     set_workspace_path(app, &path);
     system::scan_workspace_content(path.clone(), None).chain(session_list_task(app, path, true))
 }
 
 /// Show `path`'s sessions: cached entries when `reuse_cache` and present,
 /// else a fresh off-thread scan.
-fn session_list_task(app: &mut App, path: PathBuf, reuse_cache: bool) -> Task<Message> {
+fn session_list_task(app: &mut App, path: PathBuf, reuse_cache: bool) -> AppTask {
     let cached = app.conversation.session_list_cache.get(&path).cloned();
     match cached {
         Some(entries) if reuse_cache => {
             app.conversation.session_list = entries;
             app.conversation.session_list_loading = false;
             ensure_current_listed(app);
-            Task::none()
+            AppTask::none()
         }
         _ => {
             app.conversation.session_list.clear();
@@ -368,12 +318,12 @@ pub(crate) async fn scan_files_tree(workspace: PathBuf) -> String {
 }
 
 /// Fetch a fresh files tree for the expanded preview pane.
-pub(crate) fn request_files_tree(app: &App) -> Task<Message> {
+pub(crate) fn request_files_tree(app: &App) -> AppTask {
     let workspace = app.prompt.workspace.1.clone();
     if workspace.as_os_str().is_empty() {
-        return Task::none();
+        return AppTask::none();
     }
-    Task::perform(scan_files_tree(workspace), |tree| {
+    AppTask::perform(scan_files_tree(workspace), |tree| {
         Message::Prompt(PromptEvent::FileTreeReady(tree))
     })
 }

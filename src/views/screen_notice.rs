@@ -1,58 +1,61 @@
-//! The frame window shown by the screen notice before `send_input` acts.
-
-use iced::widget::{Space, container, stack, text};
-use iced::{Border, Element, Fill, Widget as _};
+//! Visual content inside a `send_input` notice frame window.
 
 use crabot::i18n::Lang;
-use crabot::tools::notice::{BORDER, Frame, LABEL};
+use crabot::tools::notice::{BORDER, Frame};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::label::Label;
+use gpui_kit::{Context, ParentElement as _, Render, Styled as _, Window, div, px};
 
-use crate::app::Message;
-use crate::views::theme::{color_accent, color_card, color_text_strong};
+pub(crate) struct NoticeFrameView {
+    pub(crate) frame: Frame,
+    pub(crate) lang: Lang,
+}
 
-/// Draw the target border and optional announcement.
-pub(crate) fn frame(frame: Frame, lang: Lang) -> Element<'static, Message> {
-    let accent = color_accent();
-    // Windows/X11 fill a clipped ring; macOS draws a transparent border.
-    let clipped = !cfg!(target_os = "macos");
-    let border = container(Space::new())
-        .width(Fill)
-        .height(Fill)
-        .style(move |_| container::Style {
-            background: clipped.then(|| accent.into()),
-            border: Border {
-                width: BORDER,
-                radius: 0.0.into(),
-                color: accent,
-            },
-            ..container::Style::default()
-        });
-    if !frame.announce {
-        return border.boxed();
+impl Render for NoticeFrameView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let accent = cx.theme().warning;
+        let on_accent = cx.theme().warning_foreground;
+        let t = px(BORDER);
+
+        let mut root = div().relative().w_full().h_full();
+        let bars = [
+            div().absolute().left_0().top_0().w_full().h(t).bg(accent),
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .w_full()
+                .h(t)
+                .bg(accent),
+            div().absolute().left_0().top_0().h_full().w(t).bg(accent),
+            div().absolute().right_0().top_0().h_full().w(t).bg(accent),
+        ];
+        for bar in bars {
+            root = root.child(bar);
+        }
+
+        if self.frame.announce {
+            let label = self.frame.label();
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(label.x))
+                    .top(px(label.y))
+                    .w(px(label.width))
+                    .h(px(label.height))
+                    .bg(accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_3()
+                    .child(
+                        Label::new(self.lang.tr(crabot::tools::notice::LABEL))
+                            .text_color(on_accent)
+                            .font_weight(gpui_kit::FontWeight::BOLD),
+                    ),
+            );
+        }
+
+        root
     }
-    // Match the clipped label rectangle exactly.
-    let label = frame.label();
-    let capsule = container(text(lang.tr(LABEL)).size(17).color(color_text_strong()))
-        .width(label.width)
-        .height(label.height)
-        .padding([0.0, 16.0])
-        .align_x(iced::Center)
-        .align_y(iced::Center)
-        .style(move |_| container::Style {
-            background: Some(color_card().into()),
-            border: Border {
-                width: 2.0,
-                radius: 10.0.into(),
-                color: accent,
-            },
-            ..container::Style::default()
-        });
-    stack![
-        border,
-        container(capsule)
-            .width(Fill)
-            .height(Fill)
-            .center_x(Fill)
-            .center_y(Fill),
-    ]
-    .boxed()
 }

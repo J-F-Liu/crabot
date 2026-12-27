@@ -1,11 +1,8 @@
-use futures::SinkExt;
-use iced::Task;
-
+use crate::app::task::AppTask;
 use crate::app::{App, Message, OverlayEvent};
-use crate::tools::process;
 use crate::views::update::{self, UpdateDownloadState};
 
-pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
+pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
     match event {
         OverlayEvent::VersionCheckResult(latest) => {
             if latest.is_some() {
@@ -28,8 +25,10 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
                 downloaded: 0,
                 total: None,
             };
-            return Task::stream(iced::stream::channel(64, async move |mut sender| {
-                let mut progress_sender = sender.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel::<Message>(64);
+            let handle = crate::app::task::tokio_handle();
+            let producer = handle.spawn(async move {
+                let progress_sender = tx.clone();
                 // Forward progress only when the displayed value changes, so
                 // the UI isn't flooded with a message per chunk.
                 let mut last_pct: Option<u32> = None;
@@ -49,10 +48,11 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
                     }
                 })
                 .await;
-                let _ = sender
+                let _ = tx
                     .send(Message::Overlay(OverlayEvent::UpdateReady(result)))
                     .await;
-            }));
+            });
+            return AppTask::stream(rx, producer);
         }
         OverlayEvent::UpdateProgress { downloaded, total } => {
             app.overlay.download_state = UpdateDownloadState::InProgress { downloaded, total };
@@ -76,10 +76,11 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
                 if let Err(e) = update::install_update(&path) {
                     tracing::error!("Failed to install update: {e}");
                     app.overlay.download_state = UpdateDownloadState::Failed;
-                    return Task::none();
+                    return AppTask::none();
                 }
+                // Clean up and exit; the GPUI quit flag closes the event loop.
+                app.shutdown_cleanup();
                 // Spawn the new binary (now at the original path) and exit.
-                process::shutdown();
                 match current_exe {
                     Some(exe) => {
                         tracing::info!(exe = %exe.display(), "restarting into updated crabot");
@@ -91,15 +92,16 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
                         tracing::error!("cannot determine current exe for restart after update")
                     }
                 }
-                return iced::exit();
+                app.quit_requested = true;
+                return AppTask::none();
             }
         }
         OverlayEvent::EmptyWorkspaceConfirm(path) => {
             app.overlay.show_workspace_dialog = false;
             let Some(path) = path else {
-                return Task::none();
+                return AppTask::none();
             };
-            return Task::batch([
+            return AppTask::batch([
                 crate::app::prompt::apply_workspace(app, path),
                 crate::app::conversation::send_prompt(app),
             ]);
@@ -125,5 +127,5 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> Task<Message> {
             }
         }
     }
-    Task::none()
+    AppTask::none()
 }

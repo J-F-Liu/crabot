@@ -1,50 +1,47 @@
-use super::icons;
-use super::theme::{
-    CRABOT_DIALOG_RADIUS, color_accent, color_border, color_card, color_danger_text,
-    color_dialog_bg, color_muted, color_on_accent, color_recessed, color_surface,
-    color_text_strong,
+//! Settings dialog domain state (`SettingsState`) and persistent GPUI dialog content.
+
+use std::collections::{BTreeMap, HashMap};
+
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::form::Field;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::{
+    AnyElement, Context, Div, FontWeight, IntoElement as _, ParentElement as _, Render,
+    Styled as _, WeakEntity, Window, div, px,
 };
-use crate::widgets::scoped_scrollable::scrollable;
-use crate::widgets::textarea::TextArea;
-use crabot::model::{ModelConfig, ModelList, Provider, TaskModels};
-use crabot::model_database::ModelDatabase;
-use crabot::tools::custom::{
+
+use crate::app::{Message, ModelSettingsEvent};
+use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
+use crate::tools::custom::{
     CustomTool, HttpHeader, HttpRequest, ToolKind, ToolList, ToolMode, ToolParameter,
 };
-use crabot::tools::mcp::{McpList, McpServer, McpTransport};
-use iced::padding;
-use iced::{
-    Alignment, Border, Color, Element, Length, Widget as _,
-    widget::{button, column, container, mouse_area, row, rule, svg, text, text_input},
-};
-use indexmap::IndexMap;
-use std::collections::{BTreeMap, HashMap};
-use tokio_util::sync::CancellationToken;
-
+use crate::tools::mcp::{McpList, McpServer, McpTransport};
+use crate::widgets::{PlainSelect, on_message};
 use crabot::i18n::Lang;
+use crabot::model::{ModelConfig, ModelList, Provider, TaskModels};
+use crabot::model_database::ModelDatabase;
 use crabot::settings::ThemePreset;
+use gpui_kit::InteractiveElement as _;
+use indexmap::IndexMap;
+use tokio_util::sync::CancellationToken;
 
 pub mod about;
 pub mod ai_models;
 pub mod builtin_tools;
 pub mod custom_tools;
+pub mod fields;
 pub mod mcp_servers;
 pub mod prompt_recipes;
 pub mod tool_playground;
 pub mod user_interface;
-
-/// Widget id of the new-label text input — used to focus it and detect blur.
-pub(crate) const NEW_LABEL_INPUT_ID: &str = "settings-new-label-input";
-/// Widget id of the new-provider name input — used to focus it.
-pub(crate) const NEW_PROVIDER_NAME_INPUT_ID: &str = "settings-new-provider-name-input";
-/// Widget id of the manual model-ID input — used to focus it when opened.
-pub(crate) const NEW_MODEL_ID_INPUT_ID: &str = "settings-new-model-id-input";
-
-/// Bold font for headings.
-pub(super) const BOLD: iced::Font = iced::Font {
-    weight: iced::font::Weight::Bold,
-    ..iced::Font::DEFAULT
-};
 
 // ── Tabs ───────────────────────────────────────────────────────────
 
@@ -65,33 +62,22 @@ pub(crate) enum SettingsTab {
 
 // ── Events ──────────────────────────────────────────────────────────
 
-/// Top-level settings-dialog event: tab navigation plus one sub-event per
-/// tab, each defined in its own tab module.
 #[derive(Debug, Clone)]
 pub(crate) enum SettingsEvent {
     SelectTab(SettingsTab),
     /// Switch the UI language (applied immediately, persisted to settings).
     SetLanguage(Lang),
-    /// Apply one of the six theme presets.
+    /// Apply one of the six theme presets (applied immediately, persisted on exit).
     SetThemePreset(ThemePreset),
     /// Change the chat font scale, clamped to 0.5–2.0 (applied immediately).
     SetFontScale(f32),
-    /// Choose the renderer backend; takes effect after a restart.
-    SetIcedBackend(String),
     Close,
-    /// Events for the AI Models tab (providers, models, labels).
     Models(ai_models::ModelsEvent),
-    /// Events for the Prompt Recipes tab.
     Recipes(prompt_recipes::RecipesEvent),
-    /// Events for the Builtin Tools tab (agent limits, tool limits, task models).
     BuiltinTools(builtin_tools::BuiltinToolsEvent),
-    /// Events for the Custom Tools tab.
     CustomTools(custom_tools::CustomToolsEvent),
-    /// Events for the MCP Servers tab.
     Mcp(mcp_servers::McpEvent),
-    /// Events for the Tool Playground tab.
     Playground(tool_playground::PlaygroundEvent),
-    /// Events for the About tab.
     About(about::AboutEvent),
 }
 
@@ -99,9 +85,9 @@ pub(crate) enum SettingsEvent {
 
 /// Inactive Command/HTTP payload retained while switching tool types.
 #[derive(Debug, Clone, Default)]
-pub(super) struct ToolDraft {
-    command: String,
-    http: HttpRequest,
+pub(crate) struct ToolDraft {
+    pub(super) command: String,
+    pub(super) http: HttpRequest,
 }
 
 impl ToolDraft {
@@ -122,135 +108,75 @@ impl ToolDraft {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsState {
-    /// Whether the settings dialog is currently open.
     pub(crate) open: bool,
-    /// Currently active tab in the settings sidebar.
     pub(crate) selected_tab: SettingsTab,
-    /// UI language of the dialog; mirrors `app.settings.language` while open.
     pub(crate) language: crabot::i18n::Lang,
-    /// Theme preset of the dialog; mirrors `app.settings.theme` while open.
     pub(crate) theme: ThemePreset,
-    /// Chat font scale of the dialog; mirrors `app.settings.font_scale` while open.
     pub(crate) font_scale: f32,
-    /// Renderer backend of the dialog; mirrors `app.settings.iced_backend` while open.
-    pub(crate) iced_backend: String,
-    // Provider editing
     pub(super) selected_provider_id: String,
     pub(super) provider_name: String,
     pub(super) provider_base_url: String,
     pub(super) provider_api_type: String,
     pub(super) provider_auth: String,
     pub(super) provider_api_key: String,
-    /// Extra request-body JSON, edited as text.
     pub(super) provider_extra_body: String,
-    /// Extra HTTP headers as a JSON object, edited as text.
     pub(super) provider_headers: String,
-    /// Validation message for the two JSON fields; blocks the "Saved" feedback.
     pub(super) provider_form_error: Option<String>,
-    /// Whether the advanced provider fields (extra body, headers) are shown.
     pub(super) provider_advanced: bool,
     pub(super) provider_strict_mode: bool,
     pub(super) is_new_provider: bool,
-    // Model fetching from /models endpoint
     pub(super) fetching_models: bool,
-    /// Generation of the current model fetch; mismatched results are stale.
     pub(crate) models_fetch_generation: u64,
     pub(super) available_model_ids: Vec<String>,
-    /// Unchecked IDs kept visible in the list, per provider.
     unchecked_model_ids: HashMap<String, Vec<String>>,
     pub(super) models_fetch_error: Option<String>,
-    /// Raw model-search text, applied as the filter on Enter.
     pub(super) model_search: String,
-    /// Applied model-list filter; empty shows all.
     pub(super) model_filter: String,
-    /// Whether the inline "Add Model" editor is open.
     pub(super) adding_model: bool,
-    /// Model ID draft typed in the "Add Model" editor.
     pub(super) new_model_id: String,
-    /// Error shown by the "Add Model" editor (e.g. duplicate ID).
     pub(super) model_add_error: Option<String>,
-    /// Cache of fetched model IDs keyed by provider ID — avoids re-fetching on switch.
     cached_model_ids: HashMap<String, Vec<String>>,
-    /// Which model ID is currently selected for detail display.
     pub(super) selected_model_id: Option<String>,
-    /// Raw-text drafts backing the checked-model parameter editor.
     pub(super) model_edit: Option<ai_models::ModelEditDraft>,
-    // Label editing
     pub(super) new_label_name: String,
-    /// Whether the blank new-label capsule is being edited.
     pub(super) adding_label: bool,
-    /// Index of the label capsule currently being dragged.
-    drag_label: Option<usize>,
-    /// Whether the current drag changed the label order.
-    drag_reordered: bool,
-    /// Model database loaded from embedded assets for detail lookup.
     pub(super) model_db: ModelDatabase,
-    /// Which offer source is selected for the currently-viewed model detail.
     pub(super) selected_offer_source: Option<String>,
-    /// Working copy of models edited within the dialog — saved to disk on Save.
     pub(crate) working_models: ModelList,
-    /// Working copy of prompt recipes edited within the dialog — saved on Save.
     pub(crate) working_prompt_recipes: indexmap::IndexMap<String, Vec<String>>,
-    /// Index of the work-mode recipe card currently expanded, if any.
     pub(super) expanded_recipe_mode: Option<usize>,
-    /// Working copy of max agent-loop iterations (raw text) — parsed on Save.
     pub(crate) working_max_iterations: String,
-    /// Working copy of the sub-agent concurrency limit (raw text) — parsed on Save.
     pub(crate) working_task_max_concurrency: String,
-    /// Working copy of the context-fill renew threshold, percent (raw text) — parsed on Save.
     pub(crate) working_fill_ratio_threshold: String,
-    /// Working copy of the stream stall timeout (s, raw text) — parsed on Save.
     pub(crate) working_stream_stall_timeout: String,
-    /// Working copy of "use system proxy for LLM" (Builtin Tools tab).
     pub(crate) working_use_system_proxy_llm: bool,
-    /// Working copy of "use system proxy for tools" (Builtin Tools tab).
     pub(crate) working_use_system_proxy_tools: bool,
-    /// Working copies of built-in tool limits (raw text) — parsed on Save.
     pub(crate) working_tool_limits: builtin_tools::ToolLimitStrings,
-    /// Working copy of sub-agent task models — saved on Save (Builtin Tools tab).
     pub(crate) working_task_models: TaskModels,
-    /// Working copy of custom tools edited within the dialog — saved on Save.
     pub(crate) working_tools: ToolList,
-    /// Index of the custom-tool card currently expanded, if any.
     pub(super) expanded_tool: Option<usize>,
-    /// `TextArea` for the description of the currently expanded tool.
-    pub(super) tool_desc_area: TextArea,
-    /// `TextArea` for the HTTP body of the currently expanded tool.
-    pub(super) tool_body_area: TextArea,
-    /// `TextArea` for the HTTP response template of the currently expanded tool.
-    pub(super) tool_response_template_area: TextArea,
-    /// Per-card drafts of the inactive tool type, aligned with `working_tools`.
     pub(super) tool_drafts: Vec<ToolDraft>,
-    /// Validation error shown on the Custom Tools page after a failed save.
     pub(crate) tool_form_error: Option<String>,
-    /// Working copy of MCP servers edited within the dialog — saved on Save.
     pub(crate) working_mcp: McpList,
-    /// Index of the MCP server card currently expanded, if any.
     pub(super) expanded_mcp: Option<usize>,
-    /// Which tab just saved — drives the "Saved ✓" button label.
     pub(super) save_feedback: Option<SettingsTab>,
-    // ── Tool Playground state ────────────────────────────────
-    /// Snapshot of all registered tools for the playground picker.
     pub(crate) playground_tools: Vec<tool_playground::ToolInfo>,
-    /// Index of the currently selected tool, if any.
     pub(crate) playground_selected_index: Option<usize>,
-    /// Per-parameter text values for the selected tool's parameter form.
     pub(crate) playground_param_values: std::collections::HashMap<String, String>,
-    /// Raw in-progress array-item input text (see [`tool_playground::ArrayDrafts`]).
     pub(crate) playground_array_drafts: tool_playground::ArrayDrafts,
-    /// Last execution result (Ok or Err), if any.
+    /// UI-only stable uids for list rows whose indices shift on insert/remove, so
+    /// bound widget entities stay attached to the same logical row.
+    pub(super) next_row_uid: u64,
+    pub(super) recipe_row_uids: HashMap<String, Vec<u64>>,
+    pub(super) header_row_uids: HashMap<usize, Vec<u64>>,
+    pub(super) param_row_uids: HashMap<usize, Vec<u64>>,
+    pub(super) mcp_map_row_uids: HashMap<usize, Vec<u64>>,
+    pub(super) array_item_row_uids: HashMap<String, Vec<u64>>,
     pub(crate) playground_result: Option<Result<String, String>>,
-    /// Whether a playground tool is currently executing.
     pub(crate) playground_running: bool,
-    /// Cancellation token for in-progress playground execution.
     pub(crate) playground_cancel: CancellationToken,
-    /// Monotonically incrementing generation counter — used to discard stale
-    /// [`PlaygroundToolResult`] messages from cancelled or superseded executions.
     pub(crate) playground_generation: u64,
-    // ── About state ────────────────────────────────────────
-    /// Current state of the update check.
     pub(crate) update_check: about::UpdateCheck,
-    /// Whether auto-check-updates is enabled.
     pub(crate) auto_check_updates: bool,
 }
 
@@ -262,7 +188,6 @@ impl Default for SettingsState {
             language: crabot::i18n::Lang::default(),
             theme: ThemePreset::default(),
             font_scale: 1.0,
-            iced_backend: String::from("auto"),
             selected_provider_id: String::new(),
             provider_name: String::new(),
             provider_base_url: String::new(),
@@ -290,8 +215,6 @@ impl Default for SettingsState {
             model_edit: None,
             new_label_name: String::new(),
             adding_label: false,
-            drag_label: None,
-            drag_reordered: false,
             model_db: ModelDatabase::default(),
             selected_offer_source: None,
             working_models: ModelList::default(),
@@ -307,9 +230,6 @@ impl Default for SettingsState {
             working_task_models: TaskModels::default(),
             working_tools: ToolList::default(),
             expanded_tool: None,
-            tool_desc_area: TextArea::new(),
-            tool_body_area: TextArea::new(),
-            tool_response_template_area: TextArea::new(),
             tool_drafts: Vec::new(),
             tool_form_error: None,
             working_mcp: McpList::default(),
@@ -321,6 +241,12 @@ impl Default for SettingsState {
             playground_selected_index: None,
             playground_param_values: HashMap::new(),
             playground_array_drafts: HashMap::new(),
+            next_row_uid: 1,
+            recipe_row_uids: HashMap::new(),
+            header_row_uids: HashMap::new(),
+            param_row_uids: HashMap::new(),
+            mcp_map_row_uids: HashMap::new(),
+            array_item_row_uids: HashMap::new(),
             playground_result: None,
             playground_running: false,
             playground_cancel: CancellationToken::new(),
@@ -330,7 +256,6 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
-    /// Load provider fields from an existing provider for editing.
     fn load_provider(&mut self, p: &Provider) {
         self.provider_name = p.name.clone();
         self.provider_base_url = p.base_url.clone();
@@ -343,11 +268,11 @@ impl SettingsState {
         self.provider_strict_mode = p.strict_mode;
         self.is_new_provider = false;
         self.selected_model_id = None;
+        self.selected_offer_source = None;
         self.model_edit = None;
         self.model_search.clear();
         self.model_filter.clear();
         self.reset_model_add();
-        // Cache only, no auto-fetch; drop any in-flight fetch from the previous provider.
         self.invalidate_models_fetch();
         self.models_fetch_error = None;
         self.available_model_ids = self
@@ -357,18 +282,15 @@ impl SettingsState {
             .unwrap_or_default();
     }
 
-    /// Bump the fetch generation so pending results are dropped as stale.
     fn bump_models_fetch_generation(&mut self) {
         self.models_fetch_generation = self.models_fetch_generation.wrapping_add(1);
     }
 
-    /// Cancel the current fetch: bump its generation and clear the loading flag.
     fn invalidate_models_fetch(&mut self) {
         self.bump_models_fetch_generation();
         self.fetching_models = false;
     }
 
-    /// IDs unchecked this session for the current provider.
     pub(super) fn unchecked_model_ids(&self) -> impl Iterator<Item = &str> {
         self.unchecked_model_ids
             .get(&self.selected_provider_id)
@@ -377,7 +299,6 @@ impl SettingsState {
             .map(String::as_str)
     }
 
-    /// Keep an unchecked ID visible in the model list.
     pub(super) fn remember_unchecked_model(&mut self, id: &str) {
         let ids = self
             .unchecked_model_ids
@@ -388,7 +309,6 @@ impl SettingsState {
         }
     }
 
-    /// Drop per-provider caches and any pending fetch after a provider is removed.
     pub(super) fn forget_provider(&mut self, provider_id: &str) {
         self.unchecked_model_ids.remove(provider_id);
         self.cached_model_ids.remove(provider_id);
@@ -397,7 +317,6 @@ impl SettingsState {
         }
     }
 
-    /// Clear the cached model list and display state for the current provider.
     fn clear_cached_models(&mut self) {
         self.cached_model_ids.remove(&self.selected_provider_id);
         self.available_model_ids.clear();
@@ -405,7 +324,6 @@ impl SettingsState {
         self.reset_model_add();
     }
 
-    /// Reset provider fields to defaults (for new provider).
     fn reset_provider_fields(&mut self) {
         self.provider_name.clear();
         self.provider_base_url.clear();
@@ -422,63 +340,53 @@ impl SettingsState {
         self.reset_model_add();
     }
 
-    /// Close the inline "Add Model" editor and drop its draft.
     pub(super) fn reset_model_add(&mut self) {
         self.adding_model = false;
         self.new_model_id.clear();
         self.model_add_error = None;
     }
 
-    /// Load custom tools into the dialog's working copy (on dialog open).
     pub(crate) fn load_tools(&mut self, tools: ToolList) {
         self.tool_drafts = vec![ToolDraft::default(); tools.custom_tools.len()];
         self.working_tools = tools;
         self.expanded_tool = None;
-        self.tool_desc_area = TextArea::new();
-        self.tool_body_area = TextArea::new();
-        self.tool_response_template_area = TextArea::new();
         self.tool_form_error = None;
+        self.header_row_uids.clear();
+        self.param_row_uids.clear();
     }
 
-    /// Load MCP servers into the dialog's working copy (on dialog open).
     pub(crate) fn load_mcp(&mut self, servers: McpList) {
         self.working_mcp = servers;
         self.expanded_mcp = None;
+        self.mcp_map_row_uids.clear();
     }
 
-    /// Load tool snapshots from the live registry for the playground picker.
-    /// Resets selection, parameters, result, and cancels any in-flight execution.
     pub(crate) fn load_playground_tools(&mut self, tools: Vec<tool_playground::ToolInfo>) {
         self.refresh_playground_tools(tools);
         self.playground_selected_index = None;
         self.playground_param_values.clear();
         self.playground_array_drafts.clear();
+        self.array_item_row_uids.clear();
         self.playground_result = None;
         self.playground_running = false;
-        // Cancel any in-flight execution and bump generation.
         self.reset_playground_cancel();
         self.playground_generation = self.playground_generation.wrapping_add(1);
     }
 
-    /// Cancel the in-flight playground execution and hand out a fresh token.
     fn reset_playground_cancel(&mut self) {
         self.playground_cancel.cancel();
         self.playground_cancel = CancellationToken::new();
     }
 
-    /// Drop all drafts for one array parameter (used when its item indices
-    /// shift, e.g. after removing an item).
     pub(super) fn clear_array_drafts(&mut self, name: &str) {
         self.playground_array_drafts
             .retain(|(param, _), _| param != name);
     }
 
-    /// Refresh the playground tool list without resetting user selection or parameters.
     pub(crate) fn refresh_playground_tools(&mut self, tools: Vec<tool_playground::ToolInfo>) {
         self.playground_tools = tools;
     }
 
-    /// Select the first provider from the working models.
     pub(crate) fn select_first_provider(&mut self) {
         self.model_db = ModelDatabase::load_embedded();
         if let Some(first) = self.working_models.providers.keys().next() {
@@ -489,7 +397,6 @@ impl SettingsState {
         }
     }
 
-    /// Build a `Provider` from the current form fields and validated JSON values.
     fn build_provider(&self, headers: BTreeMap<String, String>, extra_body: String) -> Provider {
         Provider {
             name: self.provider_name.clone(),
@@ -500,11 +407,10 @@ impl SettingsState {
             strict_mode: self.provider_strict_mode,
             headers,
             extra_body,
-            models: vec![], // models preserved separately
+            models: vec![],
         }
     }
 
-    /// Trim the pending new-label name and insert if non-empty and not already present.
     fn commit_new_label(&mut self) {
         let name = self.new_label_name.trim().to_string();
         self.new_label_name.clear();
@@ -515,14 +421,11 @@ impl SettingsState {
         }
     }
 
-    /// Write the current form fields back into `working_models` for the
-    /// selected provider (or create a new provider entry if `is_new_provider`).
     fn flush_current_provider(&mut self) {
         let headers = parse_headers(&self.provider_headers);
         let extra_body = parse_extra_body(&self.provider_extra_body);
         let headers_invalid = headers.is_none();
         let extra_body_invalid = extra_body.is_none();
-        // Recomputed before the name guard so fixing the JSON clears a stale error.
         self.provider_form_error =
             provider_json_error(self.is_new_provider, headers_invalid, extra_body_invalid);
         let name = self.provider_name.trim().to_string();
@@ -536,7 +439,7 @@ impl SettingsState {
             let mut id = base.clone();
             let mut suffix = 2;
             while self.working_models.providers.contains_key(&id) {
-                id = format!("{}-{}", base, suffix);
+                id = format!("{base}-{suffix}");
                 suffix += 1;
             }
             self.selected_provider_id = id.clone();
@@ -553,7 +456,6 @@ impl SettingsState {
                 let old_extra_body = existing.extra_body.clone();
                 *existing = provider;
                 existing.models = models_list;
-                // Invalid JSON never overwrites the stored values.
                 if headers_invalid {
                     existing.headers = old_headers;
                 }
@@ -564,31 +466,25 @@ impl SettingsState {
         }
     }
 
-    // ── Update ──────────────────────────────────────────────────────
-
-    /// Handle a `SettingsEvent`, dispatching it to the active tab's handler.
     pub(crate) fn update(&mut self, event: SettingsEvent) {
         self.save_feedback = None;
         match event {
             SettingsEvent::SelectTab(tab) => {
+                // Switching tabs drops the label input field widget; commit its
+                // pending name first so it isn't silently left in editing state.
+                if self.adding_label {
+                    self.adding_label = false;
+                    self.commit_new_label();
+                }
                 self.selected_tab = tab;
             }
-            SettingsEvent::SetLanguage(lang) => {
-                self.language = lang;
-            }
-            SettingsEvent::SetThemePreset(preset) => {
-                self.theme = preset;
-            }
+            SettingsEvent::SetLanguage(lang) => self.language = lang,
+            SettingsEvent::SetThemePreset(preset) => self.theme = preset,
             SettingsEvent::SetFontScale(v) => {
                 self.font_scale = crabot::settings::snap_font_scale(v);
             }
-            SettingsEvent::SetIcedBackend(backend) => {
-                self.iced_backend = backend;
-            }
             SettingsEvent::Close => {
-                // Drop any in-progress label editing / dragging.
                 self.adding_label = false;
-                self.drag_label = None;
             }
             SettingsEvent::Models(e) => ai_models::update(self, e),
             SettingsEvent::Recipes(e) => prompt_recipes::update(self, e),
@@ -600,12 +496,10 @@ impl SettingsState {
         }
     }
 
-    /// Borrow the custom tool at `index` for in-place editing.
     fn tool_mut(&mut self, index: usize) -> Option<&mut CustomTool> {
         self.working_tools.custom_tools.get_mut(index)
     }
 
-    /// Draft slot for a tool card; grows the list defensively.
     fn tool_draft_mut(&mut self, index: usize) -> &mut ToolDraft {
         if self.tool_drafts.len() <= index {
             self.tool_drafts.resize_with(index + 1, ToolDraft::default);
@@ -613,9 +507,7 @@ impl SettingsState {
         &mut self.tool_drafts[index]
     }
 
-    /// Switch a card between Command and HTTP without losing either payload.
     fn set_tool_kind(&mut self, index: usize, mode: ToolMode) {
-        self.flush_tool_text_areas();
         let previous = {
             let Some(tool) = self.working_tools.custom_tools.get_mut(index) else {
                 return;
@@ -629,10 +521,8 @@ impl SettingsState {
         let next = draft.take(mode);
         draft.store(previous);
         self.working_tools.custom_tools[index].kind = next;
-        self.init_tool_text_areas();
     }
 
-    /// Borrow the HTTP request of the custom tool at `index` for editing.
     fn http_mut(&mut self, index: usize) -> Option<&mut HttpRequest> {
         match &mut self.working_tools.custom_tools.get_mut(index)?.kind {
             ToolKind::Http(request) => Some(request),
@@ -644,7 +534,6 @@ impl SettingsState {
         self.http_mut(tool_index)?.headers.get_mut(index)
     }
 
-    /// Borrow one parameter of a custom tool for in-place editing.
     fn param_mut(&mut self, tool_index: usize, index: usize) -> Option<&mut ToolParameter> {
         self.working_tools
             .custom_tools
@@ -652,43 +541,10 @@ impl SettingsState {
             .and_then(|t| t.parameters.get_mut(index))
     }
 
-    /// Flush TextArea content back to the currently expanded tool.
-    fn flush_tool_text_areas(&mut self) {
-        let Some(tool) = self
-            .expanded_tool
-            .and_then(|i| self.working_tools.custom_tools.get_mut(i))
-        else {
-            return;
-        };
-        tool.description = self.tool_desc_area.text();
-        if let ToolKind::Http(request) = &mut tool.kind {
-            request.body = self.tool_body_area.text();
-            request.response_template = self.tool_response_template_area.text();
-        }
-    }
-
-    /// Initialize TextArea content from the currently expanded tool.
-    fn init_tool_text_areas(&mut self) {
-        let tool = self
-            .expanded_tool
-            .and_then(|i| self.working_tools.custom_tools.get(i));
-        let (body, template): (&str, &str) = match tool.map(|t| &t.kind) {
-            Some(ToolKind::Http(request)) => (&request.body, &request.response_template),
-            _ => ("", ""),
-        };
-        self.tool_desc_area
-            .set_text(tool.map_or("", |t| &t.description));
-        self.tool_body_area.set_text(body);
-        self.tool_response_template_area.set_text(template);
-    }
-
-    /// Borrow the MCP server at `index` for in-place editing.
     fn mcp_mut(&mut self, index: usize) -> Option<&mut McpServer> {
         self.working_mcp.servers.get_mut(index)
     }
 
-    /// Borrow the active transport's option map (env vars or HTTP headers)
-    /// of the MCP server at `index` for in-place editing.
     fn mcp_map_mut(&mut self, index: usize) -> Option<&mut IndexMap<String, String>> {
         self.working_mcp
             .servers
@@ -699,13 +555,12 @@ impl SettingsState {
             })
     }
 
-    /// Load prompt recipes into the dialog's working copy (on dialog open).
     pub(crate) fn load_prompt_recipes(&mut self, recipes: indexmap::IndexMap<String, Vec<String>>) {
         self.working_prompt_recipes = recipes;
         self.expanded_recipe_mode = None;
+        self.recipe_row_uids.clear();
     }
 
-    /// Load builtin-tool settings into the dialog's working copies (on dialog open).
     pub(crate) fn load_builtin_tools(&mut self, settings: &crabot::settings::Settings) {
         self.working_max_iterations = settings.max_iterations.to_string();
         self.working_task_max_concurrency = settings.task_max_concurrency.to_string();
@@ -718,7 +573,6 @@ impl SettingsState {
         self.working_task_models = settings.task_models.clone();
     }
 
-    /// Apply the parsed agent limits and task models to `settings`.
     pub(crate) fn apply_builtin_tools(&self, settings: &mut crabot::settings::Settings) {
         settings.max_iterations = self.parsed_max_iterations();
         settings.task_max_concurrency = self.parsed_task_max_concurrency();
@@ -730,29 +584,40 @@ impl SettingsState {
         settings.task_models = self.working_task_models.clone();
     }
 
-    /// Parsed max agent-loop iterations, falling back to the current default.
     pub(crate) fn parsed_max_iterations(&self) -> usize {
         builtin_tools::parse_num(&self.working_max_iterations, 100, None, false)
     }
 
-    /// Parsed sub-agent concurrency limit, clamped to (0, 64].
     pub(crate) fn parsed_task_max_concurrency(&self) -> usize {
         builtin_tools::parse_num(&self.working_task_max_concurrency, 5, Some(64), false)
     }
 
-    /// Parsed context-fill renew threshold (percent), clamped to (0, 100].
     pub(crate) fn parsed_fill_ratio_threshold(&self) -> f32 {
         builtin_tools::parse_num(&self.working_fill_ratio_threshold, 25.0, Some(100.0), false)
     }
 
-    /// Parsed stream stall timeout in seconds (0 = off), clamped to 1h.
     pub(crate) fn parsed_stream_stall_timeout(&self) -> u64 {
         builtin_tools::parse_num(&self.working_stream_stall_timeout, 120, Some(3600), true)
     }
 
-    /// Parsed tool limits, falling back per-field to the defaults.
     pub(crate) fn parsed_tool_limits(&self) -> crabot::tools::ToolLimits {
         self.working_tool_limits.to_limits()
+    }
+
+    pub(crate) fn provider_base_url(&self) -> &str {
+        &self.provider_base_url
+    }
+
+    pub(crate) fn current_provider_id(&self) -> &str {
+        &self.selected_provider_id
+    }
+
+    pub(crate) fn provider_api_key(&self) -> &str {
+        &self.provider_api_key
+    }
+
+    pub(crate) fn needs_fetch(&self) -> bool {
+        self.fetching_models
     }
 
     /// Whether the new-label capsule input is currently active.
@@ -760,41 +625,26 @@ impl SettingsState {
         self.adding_label
     }
 
-    /// Index of the label capsule currently being dragged, if any.
-    pub(crate) fn dragging_label(&self) -> Option<usize> {
-        self.drag_label
+    pub(crate) fn recipe_row_uid(&self, mode_key: &str, index: usize) -> Option<u64> {
+        self.recipe_row_uids.get(mode_key)?.get(index).copied()
     }
 
-    /// Whether a label capsule drag is in progress.
-    pub(crate) fn is_label_dragging(&self) -> bool {
-        self.drag_label.is_some()
+    pub(crate) fn header_row_uid(&self, tool: usize, index: usize) -> Option<u64> {
+        self.header_row_uids.get(&tool)?.get(index).copied()
     }
 
-    /// Current provider base URL (used for model fetching).
-    pub(crate) fn provider_base_url(&self) -> &str {
-        &self.provider_base_url
+    pub(crate) fn param_row_uid(&self, tool: usize, index: usize) -> Option<u64> {
+        self.param_row_uids.get(&tool)?.get(index).copied()
     }
 
-    /// Current provider ID (used to tag async fetch results).
-    pub(crate) fn current_provider_id(&self) -> &str {
-        &self.selected_provider_id
-    }
-
-    /// Current provider API key (used for model fetching).
-    pub(crate) fn provider_api_key(&self) -> &str {
-        &self.provider_api_key
-    }
-
-    /// Whether a model-list fetch is needed for the current provider.
-    pub(crate) fn needs_fetch(&self) -> bool {
-        self.fetching_models
+    pub(crate) fn mcp_map_row_uid(&self, server: usize, index: usize) -> Option<u64> {
+        self.mcp_map_row_uids.get(&server)?.get(index).copied()
     }
 }
 
-// ── View ────────────────────────────────────────────────────────────
+// ── Shared pure helpers (used by tab submodules) ─────────────────────
 
-/// Translated sidebar label of a settings tab.
-fn tab_title(tab: SettingsTab, lang: Lang) -> &'static str {
+pub(crate) fn tab_title(tab: SettingsTab, lang: Lang) -> &'static str {
     match tab {
         SettingsTab::UserInterface => lang.tr("User Interface"),
         SettingsTab::AiModels => lang.tr("AI Models"),
@@ -807,346 +657,14 @@ fn tab_title(tab: SettingsTab, lang: Lang) -> &'static str {
     }
 }
 
-/// Returns the settings dialog content with a left sidebar of vertical tabs
-/// and a content area that switches between tab pages.
-/// The caller is responsible for placing it inside a modal structure.
-pub(crate) fn settings_dialog<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let header = container(
-        row![
-            text(lang.tr("Settings"))
-                .size(18)
-                .font(BOLD)
-                .color(color_accent()),
-            iced::widget::Space::new().width(Length::Fill),
-            button(
-                svg(svg::Handle::from_memory(icons::CLOSE))
-                    .width(16)
-                    .height(16)
-                    .style(|_theme: &iced::Theme, _status| svg::Style {
-                        color: Some(color_text_strong()),
-                    }),
-            )
-            .padding([4, 8])
-            .style(crate::views::styles::secondary_button)
-            .on_press(SettingsEvent::Close),
-        ]
-        .align_y(Alignment::Center),
-    );
-
-    // ── Sidebar ────────────────────────────────────────────────────
-    let tabs = [
-        SettingsTab::UserInterface,
-        SettingsTab::AiModels,
-        SettingsTab::PromptRecipes,
-        SettingsTab::BuiltinTools,
-        SettingsTab::CustomTools,
-        SettingsTab::McpServers,
-        SettingsTab::ToolPlayground,
-        SettingsTab::About,
-    ];
-    let sidebar_buttons: Vec<Element<'a, SettingsEvent>> = tabs
-        .iter()
-        .map(|&tab| {
-            let is_active = state.selected_tab == tab;
-            button(text(tab_title(tab, lang)).size(13))
-                .width(Length::Fill)
-                .style(sidebar_tab_style(is_active))
-                .on_press(SettingsEvent::SelectTab(tab))
-                .boxed()
-        })
-        .collect();
-
-    let sidebar = container(column(sidebar_buttons).spacing(2).padding([8, 0]))
-        .width(160)
-        .height(Length::Fill)
-        .style(|_: &iced::Theme| container::Style {
-            background: Some(color_surface().into()),
-            border: Border::default()
-                .rounded(CRABOT_DIALOG_RADIUS)
-                .width(1)
-                .color(color_border()),
-            ..container::Style::default()
-        });
-
-    // ── Tab content ────────────────────────────────────────────────
-    let tab_content: Element<'a, SettingsEvent> = match state.selected_tab {
-        SettingsTab::UserInterface => user_interface::user_interface_page(state),
-        SettingsTab::AiModels => ai_models::ai_models_page(state),
-        SettingsTab::PromptRecipes => prompt_recipes::prompt_recipes_page(state),
-        SettingsTab::BuiltinTools => builtin_tools::builtin_tools_page(state),
-        SettingsTab::CustomTools => custom_tools::custom_tools_page(state),
-        SettingsTab::McpServers => mcp_servers::mcp_servers_page(state),
-        SettingsTab::ToolPlayground => tool_playground::playground_page(state),
-        SettingsTab::About => about::about_page(state),
-    };
-
-    let content_area = scrollable(tab_content)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-    // ── Layout ─────────────────────────────────────────────────────
-    container(
-        column![
-            header,
-            section_rule(),
-            row![
-                sidebar,
-                container(content_area)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(padding::left(16)),
-            ]
-            .height(Length::Fill),
-        ]
-        .spacing(12)
-        .padding(20),
-    )
-    .style(|_: &iced::Theme| container::Style {
-        background: Some(color_dialog_bg().into()),
-        border: Border::default().rounded(CRABOT_DIALOG_RADIUS),
-        ..container::Style::default()
-    })
-    .width(Length::Fit.max(900))
-    .height(Length::Fit.max(800))
-    .boxed()
-}
-
-pub(super) fn form_card_style(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(color_recessed().into()),
-        border: Border::default().rounded(8).width(1).color(color_border()),
-        ..container::Style::default()
-    }
-}
-
-pub(super) fn section_rule() -> Element<'static, SettingsEvent> {
-    rule::horizontal(1)
-        .style(|_: &iced::Theme| rule::Style {
-            color: color_accent(),
-            fill_mode: rule::FillMode::Full,
-            radius: 0.0.into(),
-            snap: false,
-        })
-        .boxed()
-}
-
-// ── Shared form helpers ────────────────────────────────────────────
-
-/// Build the bottom-right "Save" action row, showing "Saved ✓" briefly after `on_save`.
-pub(super) fn save_action_row<'a>(
-    state: &'a SettingsState,
-    tab: SettingsTab,
-    on_save: SettingsEvent,
-) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let label = if state.save_feedback == Some(tab) {
-        lang.tr("Saved ✓")
-    } else {
-        lang.tr("Save")
-    };
-    let save_button = button(text(label).size(13))
-        .style(crate::views::styles::primary_button)
-        .on_press(on_save);
-
-    row![iced::widget::Space::new().width(Length::Fill), save_button]
-        .spacing(10)
-        .padding(padding::top(8))
-        .boxed()
-}
-
-/// Right-aligned 90px label column used by form rows.
-pub(super) fn label_col(label: &'static str) -> Element<'static, SettingsEvent> {
-    container(text(label).size(14))
-        .width(90)
-        .align_x(Alignment::End)
-        .boxed()
-}
-
-/// Muted 11px hint line used by settings forms.
-pub(super) fn hint<'a>(label: &'a str) -> Element<'a, SettingsEvent> {
-    text(label).size(11).color(color_muted()).boxed()
-}
-
-/// A labelled single-line text input row used by the settings forms.
-pub(super) fn field_row<'a>(
-    label: &'static str,
-    value: &'a str,
-    placeholder: &'a str,
-    mono: bool,
-    id: Option<&'static str>,
-    on_submit: Option<SettingsEvent>,
-    on_input: impl Fn(String) -> SettingsEvent + 'a,
-) -> Element<'a, SettingsEvent> {
-    let mut input = text_input(placeholder, value)
-        .on_input(on_input)
-        .width(Length::Fill)
-        .padding(4)
-        .size(13);
-    if mono {
-        input = input.font(iced::Font::MONOSPACE);
-    }
-    if let Some(id) = id {
-        input = input.id(id);
-    }
-    if let Some(msg) = on_submit {
-        input = input.on_submit(msg);
-    }
-    let label = label_col(label);
-    row![label, input]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .boxed()
-}
-
-/// A labelled multi-line [`TextArea`] row for editing longer text fields.
-pub(super) fn textarea_field_row<'a>(
-    label: &'static str,
-    area: &'a TextArea,
-    placeholder: &'a str,
-    height: f32,
-    mono: bool,
-    on_action: impl Fn(crate::widgets::textarea::Message) -> SettingsEvent + 'a,
-) -> Element<'a, SettingsEvent> {
-    let label = container(label_col(label)).padding(padding::top(4));
-    let mut editor = area
-        .view(on_action)
-        .placeholder(placeholder)
-        .scrollbar(true)
-        .height(Length::Fixed(height));
-    if mono {
-        editor = editor.font(iced::Font::MONOSPACE);
-    }
-    row![label, container(editor).width(Length::Fill)]
-        .spacing(10)
-        .align_y(Alignment::Start)
-        .boxed()
-}
-
-/// Thin separator between a card header and the expanded form.
-pub(super) fn card_rule() -> Element<'static, SettingsEvent> {
-    rule::horizontal(1)
-        .style(|_: &iced::Theme| rule::Style {
-            color: color_border(),
-            fill_mode: rule::FillMode::Full,
-            radius: 0.0.into(),
-            snap: false,
-        })
-        .boxed()
-}
-
-/// Sub-card used for nested editors inside a form card.
-pub(super) fn sub_card_style(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(color_card().into()),
-        border: Border::default().rounded(6).width(1).color(color_border()),
-        ..container::Style::default()
-    }
-}
-
-/// Subtle "✕" button — muted normally, red on hover.
-pub(super) fn delete_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    button::Style {
-        text_color: match status {
-            button::Status::Hovered | button::Status::Pressed => color_danger_text(),
-            _ => color_muted(),
-        },
-        ..button::Style::default()
-    }
-}
-
-/// Bold primary-colored section heading.
-pub(super) fn section_header(title: &'static str) -> Element<'static, SettingsEvent> {
-    text(title)
-        .size(13)
-        .font(BOLD)
-        .color(color_accent())
-        .boxed()
-}
-
-/// Muted bold section title inside a settings card.
-pub(super) fn section_title(title: &'static str) -> Element<'static, SettingsEvent> {
-    text(title).size(12).font(BOLD).color(color_muted()).boxed()
-}
-
-/// Muted hint paragraph for an empty list.
-pub(super) fn empty_hint(message: &'static str) -> Element<'static, SettingsEvent> {
-    container(text(message).size(12).color(color_muted()))
-        .padding(16)
-        .center_x(Length::Fill)
-        .boxed()
-}
-
-/// Clickable card header: expand arrow, bold title, muted summary.
-pub(super) fn collapsible_header<'a>(
-    expanded: bool,
-    title: String,
-    summary: String,
-    on_toggle: SettingsEvent,
-) -> Element<'a, SettingsEvent> {
-    mouse_area(
-        container(
-            row![
-                text(if expanded { "▼" } else { "⯈" })
-                    .size(10)
-                    .color(color_muted())
-                    .width(14),
-                text(title).size(13).font(BOLD),
-                text(summary).size(11).color(color_muted()),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill),
-    )
-    .on_press(on_toggle)
-    .boxed()
-}
-
-/// Section with a right-aligned label, a "+ Add" button, and optional
-/// indented sub-cards beneath.
-pub(super) fn add_section<'a>(
-    lang: Lang,
-    label: &'static str,
-    on_add: SettingsEvent,
-    cards: Vec<Element<'a, SettingsEvent>>,
-) -> Element<'a, SettingsEvent> {
-    let header = row![
-        container(text(label).size(14))
-            .width(90)
-            .align_x(Alignment::End),
-        button(text(lang.tr("+ Add")).size(12))
-            .padding([4, 10])
-            .style(crate::views::styles::secondary_button)
-            .on_press(on_add),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    if cards.is_empty() {
-        return column![header].spacing(6).boxed();
-    }
-    column![
-        header,
-        row![
-            iced::widget::Space::new().width(100),
-            column(cards).spacing(6).width(Length::Fill),
-        ],
-    ]
-    .spacing(6)
-    .boxed()
-}
-
-/// `{n} {word}` with an `s` plural when `n != 1`.
-/// Chinese has no plural forms; counts read as `{n} 个{word}`.
-pub(super) fn count_label(lang: Lang, n: usize, word: &str) -> String {
+pub(crate) fn count_label(lang: Lang, n: usize, word: &str) -> String {
     match lang {
         Lang::En => format!("{n} {word}{}", if n == 1 { "" } else { "s" }),
         Lang::Zh => format!("{n} 个{word}"),
     }
 }
 
-/// First `{base}`, `{base}_2`, `{base}_3`, … name not already `taken`.
-pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut name = base.to_string();
     let mut suffix = 2;
     while taken(&name) {
@@ -1156,8 +674,7 @@ pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// First `{prefix}{n}` name (n from `start` up) not already `taken`.
-pub(super) fn numbered_name(prefix: &str, start: usize, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn numbered_name(prefix: &str, start: usize, taken: impl Fn(&str) -> bool) -> String {
     let mut n = start;
     loop {
         let name = format!("{prefix}{n}");
@@ -1168,8 +685,7 @@ pub(super) fn numbered_name(prefix: &str, start: usize, taken: impl Fn(&str) -> 
     }
 }
 
-/// Toggle an expanded-card index: `Some(index)` ↔ `None`.
-pub(super) fn toggle_expanded(expanded: &mut Option<usize>, index: usize) {
+pub(crate) fn toggle_expanded(expanded: &mut Option<usize>, index: usize) {
     *expanded = if *expanded == Some(index) {
         None
     } else {
@@ -1177,8 +693,7 @@ pub(super) fn toggle_expanded(expanded: &mut Option<usize>, index: usize) {
     };
 }
 
-/// Shift the expanded index after removing `index`; `None` when it was removed.
-pub(super) fn remove_expanded(expanded: Option<usize>, index: usize) -> Option<usize> {
+pub(crate) fn remove_expanded(expanded: Option<usize>, index: usize) -> Option<usize> {
     match expanded {
         Some(i) if i == index => None,
         Some(i) if i > index => Some(i - 1),
@@ -1186,39 +701,14 @@ pub(super) fn remove_expanded(expanded: Option<usize>, index: usize) -> Option<u
     }
 }
 
-// ── Sidebar & placeholder helpers ──────────────────────────────────
-
-/// Style for a vertical tab button in the settings sidebar.
-fn sidebar_tab_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_: &iced::Theme, _status: button::Status| {
-        if active {
-            button::Style {
-                background: Some(color_accent().into()),
-                text_color: color_on_accent(),
-                border: Border::default().rounded(6),
-                ..button::Style::default()
-            }
-        } else {
-            button::Style {
-                background: Some(Color::TRANSPARENT.into()),
-                text_color: color_text_strong(),
-                border: Border::default().rounded(6),
-                ..button::Style::default()
-            }
-        }
-    }
-}
-
-/// Parse the headers JSON object; empty text means no headers.
 fn parse_headers(text: &str) -> Option<BTreeMap<String, String>> {
-    let text = text.trim();
-    if text.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return Some(BTreeMap::new());
     }
-    serde_json::from_str(text).ok()
+    serde_json::from_str(trimmed).ok()
 }
 
-/// Parse the extra-body JSON; blank stays blank and only an object is accepted.
 fn parse_extra_body(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1230,20 +720,15 @@ fn parse_extra_body(text: &str) -> Option<String> {
         .map(|_| text.to_string())
 }
 
-/// Shown when an existing provider's headers JSON can't be parsed.
 const HEADERS_INVALID: &str =
     "Headers must be a JSON object of string values; the saved headers were left unchanged.";
-/// Shown when a new provider's headers JSON can't be parsed.
 const HEADERS_INVALID_NEW: &str =
     "Headers must be a JSON object of string values; no headers will be saved.";
-/// Shown when an existing provider's extra body isn't a JSON object.
 const EXTRA_BODY_INVALID: &str =
     "Extra Body must be a JSON object; the saved extra body was left unchanged.";
-/// Shown when a new provider's extra body isn't a JSON object.
 const EXTRA_BODY_INVALID_NEW: &str =
     "Extra Body must be a JSON object; no extra body will be saved.";
 
-/// Validation message for the provider form's JSON fields, if any are invalid.
 fn provider_json_error(
     is_new: bool,
     headers_invalid: bool,
@@ -1262,4 +747,292 @@ fn provider_json_error(
         messages.push(extra_body_msg);
     }
     (!messages.is_empty()).then(|| messages.join(" "))
+}
+
+// ── Default-style GPUI helpers shared by the 8 pages ─────────────────
+
+pub(crate) fn settings_event_message(event: impl Into<SettingsEvent>) -> Message {
+    Message::ModelSettings(ModelSettingsEvent::Settings(event.into()))
+}
+
+/// Click callback posting a settings or sub-page event after the callback returns.
+pub(crate) fn settings_click(
+    root: &WeakEntity<AppView>,
+    event: impl Into<SettingsEvent>,
+) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
+    on_message(root, settings_event_message(event))
+}
+
+macro_rules! settings_event_from {
+    ($($variant:ident($ty:ty)),+ $(,)?) => {
+        $(impl From<$ty> for SettingsEvent {
+            fn from(event: $ty) -> Self {
+                Self::$variant(event)
+            }
+        })+
+    };
+}
+
+settings_event_from! {
+    Models(ai_models::ModelsEvent),
+    Recipes(prompt_recipes::RecipesEvent),
+    BuiltinTools(builtin_tools::BuiltinToolsEvent),
+    CustomTools(custom_tools::CustomToolsEvent),
+    Mcp(mcp_servers::McpEvent),
+    Playground(tool_playground::PlaygroundEvent),
+    About(about::AboutEvent),
+}
+
+pub(crate) fn settings_input(key: &FieldKey, bindings: &Bindings, label: &str) -> Option<Input> {
+    let entity = bindings.input(key)?;
+    Some(Input::new(&entity).small().aria_label(label.to_string()))
+}
+
+pub(crate) fn settings_textarea(
+    key: &FieldKey,
+    bindings: &Bindings,
+    label: &str,
+) -> Option<Textarea> {
+    let entity = bindings.textarea(key)?;
+    Some(Textarea::new(&entity).small().aria_label(label.to_string()))
+}
+
+pub(crate) fn settings_select(key: &SelectKey, bindings: &Bindings) -> Option<PlainSelect> {
+    let entity = bindings.select(key)?;
+    Some(Select::new(&entity).small().w_full())
+}
+
+pub(crate) fn settings_select_or_empty(key: &SelectKey, bindings: &Bindings) -> AnyElement {
+    settings_select(key, bindings)
+        .map(|select| select.into_any_element())
+        .unwrap_or_else(|| div().into_any_element())
+}
+
+/// Key/value input row with a trailing delete button for editable list entries.
+pub(crate) fn key_value_row(
+    id: impl Into<gpui_kit::ElementId>,
+    key_input: Option<Input>,
+    value_input: Option<Input>,
+    delete: Button,
+) -> Div {
+    div().w_full().child(
+        GroupBox::new().id(id).outline().child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(key_input.map(|i| i.w_full())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(value_input.map(|i| i.w_full())),
+                )
+                .child(delete),
+        ),
+    )
+}
+
+/// Unique element id tied to the caller location so repeated labels don't collide.
+#[track_caller]
+fn caller_id() -> gpui_kit::ElementId {
+    gpui_kit::ElementId::CodeLocation(*std::panic::Location::caller())
+}
+
+#[track_caller]
+pub(crate) fn hint_label(text: impl Into<gpui_kit::SharedString>) -> Label {
+    Label::new(text.into()).id(caller_id()).text_xs()
+}
+
+#[track_caller]
+fn field_with_control(label: &str, hint: &str, control: Option<AnyElement>) -> Field {
+    let mut col = v_flex().w_full().gap_1();
+    if let Some(control) = control {
+        col = col.child(control);
+    }
+    if !hint.is_empty() {
+        col = col.child(hint_label(hint));
+    }
+    Field::new().label(label.to_string()).child(col)
+}
+
+#[track_caller]
+pub(crate) fn input_field(label: &str, hint: &str, input: Option<Input>) -> Field {
+    field_with_control(
+        label,
+        hint,
+        input.map(|input| input.w_full().into_any_element()),
+    )
+}
+
+#[track_caller]
+pub(crate) fn textarea_field(label: &str, hint: &str, area: Option<Textarea>) -> Field {
+    field_with_control(
+        label,
+        hint,
+        area.map(|area| area.w_full().into_any_element()),
+    )
+}
+
+pub(crate) fn save_action_row(
+    state: &SettingsState,
+    tab: SettingsTab,
+    on_save: SettingsEvent,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let lang = state.language;
+    let label = if state.save_feedback == Some(tab) {
+        lang.tr("Saved ✓")
+    } else {
+        lang.tr("Save")
+    };
+    div()
+        .w_full()
+        .flex()
+        .justify_end()
+        .pt_2()
+        .child(
+            Button::new(("settings-save", tab as usize))
+                .primary()
+                .label(label)
+                .on_click(on_message(root, settings_event_message(on_save))),
+        )
+        .into_any_element()
+}
+
+#[track_caller]
+pub(crate) fn settings_heading(title: impl Into<gpui_kit::SharedString>) -> Label {
+    Label::new(title.into())
+        .id(caller_id())
+        .font_weight(FontWeight::BOLD)
+}
+
+// ── Persistent dialog content entity ─────────────────────────────────
+
+/// Long-lived content rendered inside the Settings `Dialog`.
+///
+/// Reconstructed never: created once on `AppView` and cloned into `open_dialog`.
+pub(crate) struct SettingsDialogContent {
+    pub(crate) root: WeakEntity<AppView>,
+}
+
+impl SettingsDialogContent {
+    pub(crate) fn new(root: WeakEntity<AppView>) -> Self {
+        Self { root }
+    }
+}
+
+impl Render for SettingsDialogContent {
+    fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let Some(root_entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let root = self.root.clone();
+
+        root_entity.update(cx, |root_ref, vcx| {
+            let state = &root_ref.app.settings_dialog;
+            let bindings_snapshot = root_ref.bindings.clone();
+            let lang = state.language;
+
+            let tabs = [
+                SettingsTab::UserInterface,
+                SettingsTab::AiModels,
+                SettingsTab::PromptRecipes,
+                SettingsTab::BuiltinTools,
+                SettingsTab::CustomTools,
+                SettingsTab::McpServers,
+                SettingsTab::ToolPlayground,
+                SettingsTab::About,
+            ];
+            let mut side = v_flex().w(px(170.0)).flex_shrink_0().gap_1().p_1();
+            for (index, tab) in tabs.into_iter().enumerate() {
+                side = side.child(
+                    Button::new(("settings-nav", index))
+                        .ghost()
+                        .small()
+                        .label(tab_title(tab, lang))
+                        .selected(state.selected_tab == tab)
+                        .w_full()
+                        .on_click(on_message(
+                            &root,
+                            settings_event_message(SettingsEvent::SelectTab(tab)),
+                        )),
+                );
+            }
+
+            let page: AnyElement = match state.selected_tab {
+                SettingsTab::UserInterface => user_interface::user_interface_page(
+                    state,
+                    &root,
+                    &bindings_snapshot,
+                    window,
+                    vcx,
+                ),
+                SettingsTab::AiModels => {
+                    ai_models::ai_models_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+                SettingsTab::PromptRecipes => prompt_recipes::prompt_recipes_page(
+                    state,
+                    &root,
+                    &bindings_snapshot,
+                    window,
+                    vcx,
+                ),
+                SettingsTab::BuiltinTools => {
+                    builtin_tools::builtin_tools_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+                SettingsTab::CustomTools => {
+                    custom_tools::custom_tools_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+                SettingsTab::McpServers => {
+                    mcp_servers::mcp_servers_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+                SettingsTab::ToolPlayground => {
+                    tool_playground::playground_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+                SettingsTab::About => {
+                    about::about_page(state, &root, &bindings_snapshot, window, vcx)
+                }
+            };
+
+            let scroll_body = div()
+                .id("settings-page-scroll")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(page)
+                .overflow_y_scrollbar();
+
+            // Prefer a 640px body, shrinking with small windows so Dialog's title, close
+            // button and max-height bound never clip off the bottom of this content.
+            let viewport_height = f32::from(window.viewport_size().height);
+            let content_height = (viewport_height - 140.0).clamp(320.0, 640.0);
+
+            v_flex()
+                .w_full()
+                .h(px(content_height))
+                .min_h_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .gap_3()
+                        .child(side)
+                        .child(Separator::vertical())
+                        .child(scroll_body),
+                )
+                .into_any_element()
+        })
+    }
 }

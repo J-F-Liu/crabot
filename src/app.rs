@@ -1,93 +1,70 @@
-//! Application state, message routing, and the Iced Program implementation.
+//! Application domain state and message routing.
 //!
-//! This module owns the root [`App`] state, the nested domain [`Message`] enum,
-//! and the boot / update / view / subscription methods that drive the GUI.
+//! [`App`] is plain Rust domain state; the root GPUI `AppView` drives
+//! [`App::boot`] / [`App::update`] and executes the returned [`AppTask`]s.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use iced::widget::scrollable::Viewport;
-use iced::widget::{Space, column, container, row};
-use iced::{Element, Length, Point, Size, Subscription, Task, Theme, Widget as _};
-
-use crate::system::{self, FilepathEntry};
 use crabot::model::{self, ModelConfig, ModelList};
 use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, ThemePreset};
 use crabot::setup;
 use crabot::tools;
 use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 
-use crate::views::{
-    DividerState, PanePinned, PaneSection, PaneSections, center_pane, divider, left_pane,
-    model_config::MultiModelState,
-    right_pane,
-    session_list::{OlderSessions, SessionEntry},
-    theme,
-    tool_list::ToolListState,
-};
-use crate::widgets::selection_scope::selection_scope;
-use crate::widgets::textarea::{self, TextArea};
+use crate::system::{self, FilepathEntry};
+use crate::views::model_config::MultiModelState;
+use crate::views::right_pane::{PaneSection, PaneSections};
+use crate::views::session_list::{OlderSessions, SessionEntry};
+use crate::views::settings::SettingsState;
+use crate::views::tool_list::ToolListState;
 
-mod attention;
 pub(crate) mod conversation;
 pub(crate) mod diff;
 mod layout;
-mod notice;
 mod overlay;
-pub(crate) mod paste;
 pub(crate) mod prompt;
 pub(crate) mod prompt_options;
 pub(crate) mod session_state;
-mod session_tab;
-mod settings;
+pub(crate) mod session_tab;
+pub(crate) mod settings;
 pub(crate) mod snapshot;
-mod subscription;
-mod tool_state;
+pub(crate) mod subscription;
+pub(crate) mod task;
+pub(crate) mod tool_state;
+
+pub(crate) mod attention;
+pub(crate) mod notice;
+pub(crate) mod paste;
 
 pub(crate) use prompt_options::PromptOptions;
 pub(crate) use session_state::QueuedTask;
 pub(crate) use session_tab::{
     AttachmentPreview, PreviewContent, SessionEndStatus, SessionTab, SourceBody,
 };
+pub(crate) use task::{AppTask, InputFocus};
 
-// ── App ───────────────────────────────────────────────────────────
+/// Minimum width of a side pane (px).
+pub(crate) const MIN_PANE_WIDTH: f32 = 240.0;
 
-/// Which widget currently holds keyboard focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusedTarget {
-    /// The user prompt text area.
-    UserPrompt,
-    /// The session pick_list in the left pane.
-    SessionPicker,
-}
+/// Clear a drag highlight whose final OS event was lost.
+const DROP_HOVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ── Domain state groups ────────────────────────────────────────────
 
-/// Window geometry, cursor, dividers, modifier keys, focus, and scroll state.
+/// Window focus and side-pane restore geometry.
 #[derive(Debug)]
 pub(crate) struct LayoutState {
-    pub(crate) window_size: Size,
-    pub(crate) window_pos: Point,
-    pub(crate) cursor: Point,
-    pub(crate) left_divider: DividerState,
-    pub(crate) right_divider: DividerState,
     /// Last visible width, restored when the right pane is shown again.
     pub(crate) right_pane_restore_width: f32,
-    /// Active widget theme; the matching dark flag lives in `views::theme`.
-    pub(crate) theme: Theme,
-    /// Span-only derivative of `theme`; hides inline-code fills without cloning spans.
-    pub(crate) markdown_theme: Theme,
-    pub(crate) shift_held: bool,
-    pub(crate) ctrl_held: bool,
-    pub(crate) scroll_viewport_height: f32,
-    pub(crate) focused: Option<FocusedTarget>,
-    /// Press position of the current text selection; other regions clear theirs.
-    pub(crate) selection_origin: Option<Point>,
     /// Whether the window has OS focus (gates taskbar attention).
     pub(crate) window_focused: bool,
+    /// Live preset displayed on screen (may differ from `settings.theme` after a dark preview).
+    pub(crate) live_theme: ThemePreset,
 }
 
 /// Collapsible read-only preview of the workspace files tree.
@@ -121,26 +98,47 @@ pub(crate) struct PromptWorkspaceState {
     pub(crate) workspace_options: Vec<FilepathEntry>,
     pub(crate) agents_md_exists: bool,
     pub(crate) files: FileTreePane,
-    pub(crate) user_prompt: TextArea,
+    /// Prompt editor draft text (canonical domain copy).
+    pub(crate) user_prompt: String,
     pub(crate) workmode: WorkMode,
     pub(crate) workmode_enabled: bool,
     pub(crate) recipe_dropdown_expanded: bool,
     /// Files picked for the next prompt, cleared after sending.
     pub(crate) attachments: Vec<UserAttachment>,
-    /// Whether the attachment menu is open.
-    pub(crate) attachment_menu_expanded: bool,
-    /// When the current drag highlight started; `None` when no drag is active.
+    /// Whether dragged files are currently over the main window.
+    pub(crate) drop_hover: bool,
+    /// Last time a drag was seen over the window.
     pub(crate) drop_hover_at: Option<Instant>,
-    /// Paths from one drop, gathered before validation.
-    pub(crate) pending_drops: Vec<PathBuf>,
-    /// Whether the skills multi-select dropdown is open.
+    /// Whether the skills multi-select popover is open.
     pub(crate) skills_menu_expanded: bool,
 }
 
 impl PromptWorkspaceState {
-    /// Hide the drag highlight (drop, leave, cancel, or timeout).
+    /// Hide the drag highlight (drop, leave, escape, or window blur).
     pub(crate) fn clear_drop_hover(&mut self) {
+        self.drop_hover = false;
         self.drop_hover_at = None;
+    }
+
+    /// Show the drag highlight and refresh its activity timestamp.
+    pub(crate) fn mark_drop_hover(&mut self) {
+        self.drop_hover = true;
+        self.drop_hover_at = Some(Instant::now());
+    }
+
+    /// Refresh the drag highlight timestamp while the drag stays over the window.
+    pub(crate) fn touch_drop_hover(&mut self) {
+        if self.drop_hover {
+            self.drop_hover_at = Some(Instant::now());
+        }
+    }
+
+    /// Whether a drag highlight has outlived its timeout without activity.
+    pub(crate) fn drop_hover_expired(&self) -> bool {
+        self.drop_hover
+            && self
+                .drop_hover_at
+                .is_some_and(|at| at.elapsed() >= DROP_HOVER_TIMEOUT)
     }
 
     pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut (bool, String)> {
@@ -150,6 +148,13 @@ impl PromptWorkspaceState {
             _ => None,
         }
     }
+}
+
+/// Prompt-area popup menu tracked by domain state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptMenu {
+    Skills,
+    Recipe,
 }
 
 /// Tool registry, enabled-tool sets.
@@ -202,10 +207,10 @@ impl ToolState {
     }
 
     /// Start discovery for `server`, superseding any in-flight one.
-    pub(crate) fn start_discovery(&mut self, server: tools::mcp::McpServer) -> Task<Message> {
+    pub(crate) fn start_discovery(&mut self, server: tools::mcp::McpServer) -> AppTask {
         let epoch = self.next_epoch(&server.name);
         self.mcp_pending.insert(server.name.clone());
-        Task::perform(
+        AppTask::perform(
             async move { tools::mcp::discover_mcp_server(server, epoch).await },
             move |(name, result)| {
                 Message::Tools(ToolEvent::McpToolsDiscovered((name, epoch, result)))
@@ -215,59 +220,18 @@ impl ToolState {
 
     /// Discovery task for `server` when it needs a connection: none while one
     /// is in flight, and none after a failure unless `retry`.
-    pub(crate) fn ensure_connection(&mut self, server: &str, retry: bool) -> Task<Message> {
+    pub(crate) fn ensure_connection(&mut self, server: &str, retry: bool) -> AppTask {
         if self.mcp_pending.contains(server) {
-            return Task::none();
+            return AppTask::none();
         }
         let failed = self.mcp_errors.contains_key(server);
         if (failed && !retry) || (!failed && tools::mcp::has_connection(server)) {
-            return Task::none();
+            return AppTask::none();
         }
         let Some(config) = self.tool_registry.find_mcp_server(server) else {
-            return Task::none();
+            return AppTask::none();
         };
         self.start_discovery(config)
-    }
-}
-
-/// Scroll offsets and sizes of the tab bar, updated on scroll and arrow clicks.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TabBarScrollState {
-    /// Current absolute horizontal scroll offset.
-    pub offset: f32,
-    /// Width of the viewport (visible area).
-    pub viewport_w: f32,
-    /// Total width of the scrollable content.
-    pub content_w: f32,
-}
-
-impl TabBarScrollState {
-    pub fn from_viewport(vp: &Viewport) -> Self {
-        Self {
-            offset: vp.absolute_offset().x,
-            viewport_w: vp.bounds.width,
-            content_w: vp.content.width,
-        }
-    }
-
-    /// Whether the content overflows the viewport horizontally.
-    pub fn has_overflow(&self) -> bool {
-        self.content_w > self.viewport_w
-    }
-
-    /// Maximum possible horizontal scroll offset.
-    pub fn max_offset(&self) -> f32 {
-        (self.content_w - self.viewport_w).max(0.0)
-    }
-
-    /// Whether there is room to scroll further left.
-    pub fn can_scroll_left(&self) -> bool {
-        self.offset > 1.0
-    }
-
-    /// Whether there is room to scroll further right.
-    pub fn can_scroll_right(&self) -> bool {
-        self.offset < self.max_offset() - 1.0
     }
 }
 
@@ -280,10 +244,9 @@ pub(crate) struct ConversationState {
     next_tab_number: usize,
     pub(crate) session_list: Vec<SessionEntry>,
     /// True while a workspace's session list is being re-scanned off-thread
-    /// after a workspace switch; the picker shows a loading placeholder meanwhile.
+    /// after a workspace switch.
     pub(crate) session_list_loading: bool,
     /// Per-workspace cached session lists, keyed by workspace path.
-    /// Refreshed on explicit workspace switch; reused on tab-switch workspace sync.
     pub(crate) session_list_cache: HashMap<PathBuf, Vec<SessionEntry>>,
     /// Queue of tab numbers whose ask-tool requests arrived while the viewing tab already had an unanswered ask.
     pub(crate) pending_ask_queue: VecDeque<usize>,
@@ -291,16 +254,8 @@ pub(crate) struct ConversationState {
     pub(crate) task_queue: VecDeque<QueuedTask>,
     /// Sub-agent spawns between dequeue and their tab going live; each holds a slot.
     pub(crate) task_spawns_in_flight: usize,
-    /// Current scroll state of the tab bar: offset, viewport width, content width.
-    pub(crate) tab_bar_scroll: TabBarScrollState,
-    /// Direction being held for tab-bar scroll auto-repeat, if any.
-    pub(crate) tab_bar_held_direction: Option<conversation::TabBarDirection>,
-    /// Which arrow is currently hovered, for visual feedback.
-    pub(crate) tab_bar_hovered_direction: Option<conversation::TabBarDirection>,
-    /// Dialog header currently under the cursor; shows its delete action.
-    pub(crate) hovered_dialog: Option<usize>,
-    /// True while the session-header actions popup menu is expanded.
-    pub(crate) header_menu_open: bool,
+    /// Whether the session picker popover is open.
+    pub(crate) session_menu_open: bool,
 }
 
 impl ConversationState {
@@ -315,11 +270,7 @@ impl ConversationState {
             pending_ask_queue: VecDeque::new(),
             task_queue: VecDeque::new(),
             task_spawns_in_flight: 0,
-            tab_bar_scroll: TabBarScrollState::default(),
-            tab_bar_held_direction: None,
-            tab_bar_hovered_direction: None,
-            hovered_dialog: None,
-            header_menu_open: false,
+            session_menu_open: false,
         }
     }
 
@@ -438,13 +389,13 @@ pub(crate) struct DeleteDialogConfirm {
     pub(crate) ask: bool,
 }
 
-/// Overlays: empty-workspace confirmation, restart button, update banner.
+/// Overlays: empty-workspace confirmation, revert-all/delete/stop confirms, update banner.
 pub(crate) struct OverlayState {
     pub(crate) show_workspace_dialog: bool,
     pub(crate) default_workspace_path: PathBuf,
     /// Revert-All confirmation dialog visibility.
     pub(crate) show_revert_all_confirm: bool,
-    /// Owning tab number captured when the dialog opened (Ctrl+1..9 still works under the modal).
+    /// Owning tab number captured when the dialog opened.
     pub(crate) revert_all_tab: usize,
     /// Pending dialog deletion confirmation.
     pub(crate) delete_dialog: Option<DeleteDialogConfirm>,
@@ -455,10 +406,6 @@ pub(crate) struct OverlayState {
 }
 
 pub(crate) struct App {
-    /// The application window; all others are transient notice overlays.
-    pub(crate) main_window: iced::window::Id,
-    /// Screen-feedback windows shown while `send_input` drives the desktop.
-    pub(crate) notice: notice::NoticeState,
     /// Persisted model/provider list (source of truth for model selection).
     pub models: ModelList,
     /// Persisted configuration shared across domains.
@@ -469,46 +416,38 @@ pub(crate) struct App {
     pub prompt: PromptWorkspaceState,
     pub tools: ToolState,
     pub conversation: ConversationState,
-    /// Settings-dialog visibility and working state.
-    pub settings_dialog: crate::views::SettingsState,
+    /// Settings-dialog working state (`open` controls dialog visibility).
+    pub settings_dialog: SettingsState,
     /// Right-pane section expand/collapse state, shared across all tabs.
     pub pane_sections: PaneSections,
-    /// Right-pane headers scrolled past the top, mirrored as pinned summaries.
-    pub pane_pinned: PanePinned,
-    /// Running-process snapshot shown in the right pane, refreshed once per
-    /// registry change via [`Message::ProcessTick`].
+    /// Running-process snapshot shown in the right pane, refreshed via `ProcessTick`.
     pub running_processes: Vec<tools::process::RunningProcess>,
     /// ACP HTTP server state (toggle, bind address, shutdown handle).
     pub(crate) acp: crate::acp::AcpState,
     pub overlay: OverlayState,
-    /// Per-workspace shared snapshot locks held until exit (see `snapshot::retain_workspace_lock`).
+    /// Per-workspace shared snapshot locks held until exit.
     pub(crate) snapshot_locks: HashMap<PathBuf, File>,
+    /// Set when the domain asks GPUI to quit the application after cleanup.
+    pub(crate) quit_requested: bool,
+    /// Guards one-time process cleanup (`save_settings`, snapshot cleanup, process stop).
+    shutdown_cleanup_done: bool,
+    /// Incremented when composer text is replaced programmatically with undo.
+    pub(crate) composer_undoable_epoch: u64,
 }
 
 // ── Domain event types ────────────────────────────────────────────
 
-/// Events related to window geometry, input, and scrolling.
+/// Events related to window focus, scrolling, and zoom.
 #[derive(Clone)]
 pub(crate) enum LayoutEvent {
-    CursorMoved(Point),
-    /// A left press; `ignored` means no widget consumed it.
-    LeftPressed {
-        ignored: bool,
-    },
-    LeftReleased,
-    WindowResized(Size),
-    WindowMoved(Point),
     WindowFocusChanged(bool),
-    ShiftHeld(bool),
-    CtrlHeld(bool),
-    SessionViewScrolled(Viewport),
-    TabBarScrolled(Viewport),
     ScrollPageDown,
     ScrollPageUp,
     ScrollToHome,
     ScrollToEnd,
     EscapePressed,
     Zoom(f32),
+    /// Preview dark (`true`) or light (`false`) mode of the live color family.
     ToggleTheme(bool),
     /// Show or hide the right pane.
     ToggleRightPane,
@@ -519,52 +458,32 @@ pub(crate) enum LayoutEvent {
 pub(crate) enum PromptEvent {
     ToggleEnabled(&'static str, bool),
     ToggleExpanded(&'static str),
-    EditTextField(&'static str, String),
     /// A freshly built files tree for the expanded preview pane.
     FileTreeReady(String),
-    EditTextArea(FocusedTarget, textarea::Message),
     SelectWorkspace(FilepathEntry),
     WorkspaceDialogResult(Option<PathBuf>),
     SelectPreamble(FilepathEntry),
-    /// Preamble pick list opened; rescan its options.
+    /// Preamble options refreshed (e.g. before opening its selector).
     RefreshPreambleOptions,
     /// Toggle a skill file in the multi-selection.
     ToggleSkill(String, bool),
-    /// Open/close the skills multi-select dropdown.
-    ToggleSkillsMenu,
-    /// Dismiss the skills dropdown (outside click / Escape).
-    DismissSkillsMenu,
+    /// Idempotent open/close of one prompt-area popup menu.
+    MenuOpenChanged(PromptMenu, bool),
     SelectWorkMode(WorkMode),
     ToggleWorkMode(bool),
-    ToggleRecipeDropdown,
     SelectRecipe(usize),
-    DismissRecipeDropdown,
-    /// Open/close the attachment type menu.
-    ToggleAttachmentMenu,
-    /// Dismiss the attachment menu (outside click / Escape).
-    DismissAttachmentMenu,
     /// Open the file picker for the given attachment type.
     AttachFile(AttachmentKind),
     /// Returned by the attachment file picker (None when cancelled).
     AttachmentDialogResult(AttachmentKind, Option<Vec<PathBuf>>),
     /// Returned by the attachment validator: accepted files and rejection reasons.
     AttachmentsValidated(Vec<UserAttachment>, Vec<String>),
-    /// Files entered the window during a drag.
-    FilesHovered,
-    /// The dragged files left the window or the drag was cancelled.
-    FilesHoveredLeft,
-    /// Timeout fallback when the end-of-drag event is lost.
-    DropHoverCheck,
-    /// A file was dropped; the OS emits one event per file.
-    FileDropped(PathBuf),
-    /// A dropped-file batch is ready to validate.
-    DroppedFilesReady,
-    /// Ctrl/Cmd+V in the prompt editor; images are checked first.
-    PasteClipboard,
-    /// Clipboard text read through iced.
-    ClipboardText(Option<String>),
-    /// A saved clipboard image or why it could not be attached.
-    ClipboardImage(Result<UserAttachment, String>),
+    /// Files are currently hovering the window (`true`) or left it (`false`).
+    DropHoverChanged(bool),
+    /// Clipboard images pasted into the composer.
+    PasteImages(Vec<Arc<gpui_kit::Image>>),
+    /// Saved clipboard images (or why each could not be attached).
+    ClipboardImagesProcessed(Vec<Result<UserAttachment, String>>),
     /// Remove the selected attachment at the given index.
     RemoveAttachment(usize),
     SendPrompt,
@@ -591,50 +510,38 @@ pub(crate) enum ConversationEvent {
     LoadSession(SessionEntry),
     /// A finished workspace session-list scan, tagged with the workspace it scanned.
     SessionListLoaded(PathBuf, Vec<SessionEntry>),
+    /// Load the next batch of older months before the given `YYYY-MM` cutoff.
+    LoadEarlierSessions(String),
+    /// Idempotent open/close of the session picker popover.
+    SessionMenuOpenChanged(bool),
     /// Older-month batch finished off-thread; `None` clears loading without changing the list.
     EarlierSessionsLoaded(PathBuf, Option<OlderSessions>),
     /// A finished off-thread AGENTS.md scan, tagged with the workspace it scanned.
     WorkspaceContentReady(Box<system::WorkspaceScan>),
-    /// A prepared task-tool spawn whose blocking workspace scan finished — the
-    /// sub-agent session can now be launched.
+    /// A prepared task-tool spawn whose blocking workspace scan finished.
     TaskSpawnReady(Box<session_state::SuccessorSpawn>),
-    /// A prepared renew spawn whose blocking workspace scan finished — the
-    /// continuation session can now be launched.
+    /// A prepared renew spawn whose blocking workspace scan finished.
     RenewSpawnReady(Box<session_state::SuccessorSpawn>),
-    /// A validated prompt whose fresh workspace-tree scan finished — it can now
-    /// be injected or launched.
+    /// A validated prompt whose fresh workspace-tree scan finished.
     SendWithFreshTree(Box<conversation::PendingSend>),
     /// A validated multi-model prompt whose fresh workspace-tree scan finished.
     SendMultiWithFreshTree(Box<conversation::PendingMultiSend>),
     ToggleTurnExpand(usize, usize),
-    /// Pin the viewport, then set a (turn, body)'s raw source view to `show`.
     SetMarkdownSource(usize, SourceBody, bool),
-    /// (tab number, change) — apply a source-view change; `None` clears all.
-    ApplyMarkdownSource(usize, Option<(usize, SourceBody, bool)>),
     /// Toggle the inline preview for a file attachment.
     ToggleAttachmentPreview(String, AttachmentKind),
     /// A decoded preview for (tab number, attachment path, request id).
     AttachmentPreviewLoaded(usize, String, u64, Result<PreviewContent, String>),
-    /// Pin the message viewport, then expand or collapse one dialog.
     ToggleDialogExpand(usize),
-    /// (tab number, dialog index) — the viewport is pinned; apply the toggle.
-    ApplyDialogExpand(usize, usize),
     ToggleAllDialogsExpand,
-    /// Cursor entered a dialog header.
-    DialogHoverEnter(usize),
-    /// Cursor left a dialog header.
-    DialogHoverExit(usize),
     /// Open the delete confirmation for a dialog.
     RequestDeleteDialog(usize),
-    SessionPickerFocused,
     NavigateSession(bool),
-    DefocusSessionPicker,
     ResendSessionHistory,
     /// Clone the viewing session into a new tab.
     CloneSession,
     /// Compact the viewing session into a new tab.
     CompactSession,
-    AskInputChanged(String),
     AskAction(session_state::AskAction),
     /// A session-streaming event tagged with the tab number that owns the stream.
     SessionEvent(usize, session_state::SessionEvent),
@@ -646,7 +553,7 @@ pub(crate) enum ConversationEvent {
     SwitchTabByDigit(usize),
     /// Close the tab with the given number.
     CloseTab(usize),
-    /// Close the currently-viewed tab (Ctrl+W).
+    /// Close the currently-viewed tab (Ctrl/Cmd+W).
     CloseCurrentTab,
     CopySessionTitle,
     /// Copy text to the clipboard; `markdown` strips Markdown syntax first.
@@ -658,22 +565,9 @@ pub(crate) enum ConversationEvent {
     ExportSessionHtml,
     /// Result of the HTML export.
     ExportSessionHtmlDone(crate::views::export::ExportOutcome),
-    AppClosing,
     SearchEvent(crate::views::SearchEvent),
-    /// (tab_number, generation, offsets, target_y) — target_y scrolls only if that tab is still viewing.
-    TurnOffsetsMeasured(usize, u64, Vec<f32>, Option<f32>),
-    /// Mouse pressed on left scroll arrow — starts press-and-hold auto-repeat.
-    TabBarScrollLeftHold,
-    /// Mouse pressed on right scroll arrow — starts press-and-hold auto-repeat.
-    TabBarScrollRightHold,
-    /// Timer tick for auto-repeat scrolling while an arrow is held.
-    TabBarScrollTick,
-    /// Toggle the session-header actions popup menu.
-    ToggleHeaderActionsMenu,
-    /// Cursor entered a tab-bar arrow.
-    TabBarArrowEnter(conversation::TabBarDirection),
-    /// Cursor left a tab-bar arrow.
-    TabBarArrowExit,
+    /// Files dropped onto the main window in one OS drop batch.
+    FilesDropped(Vec<PathBuf>),
 }
 
 /// Events for model configuration and settings dialog.
@@ -706,53 +600,9 @@ pub(crate) enum OverlayEvent {
     StopSubtaskConfirm(bool),
 }
 
-// ── Pane-level event types ─────────────────────────────────────────
-
-/// Events emitted by the left pane (model config + prompt + conversation + tools).
-#[derive(Clone)]
-pub(crate) enum LeftPaneEvent {
-    ModelConfig(crate::views::model_config::Event),
-    Prompt(PromptEvent),
-    Conversation(ConversationEvent),
-    Tools(ToolEvent),
-}
-
-/// Events emitted by the center pane (conversation + scroll + links).
-#[derive(Clone)]
-pub(crate) enum CenterPaneEvent {
-    Conversation(ConversationEvent),
-    SessionViewScrolled(Viewport),
-    LinkClicked(String),
-    /// Tab bar scrollable viewport changed.
-    TabBarScrolled(Viewport),
-    /// Show or hide the right pane.
-    ToggleRightPane,
-}
-
-/// Events emitted by the right pane.
-#[derive(Clone)]
-pub(crate) enum RightPaneEvent {
-    /// Toggle the ACP HTTP server.
-    ToggleAcpServer(bool),
-    ToggleTheme(bool),
-    Restart,
-    /// Restore the file from its snapshot.
-    RevertFile(String),
-    /// Restore all snapshotted files of the current session.
-    RevertAll,
-    /// Open the snapshot ↔ current diff of a modified file in VS Code.
-    OpenDiff(String),
-    /// Dismiss the transient revert error message.
-    DismissRevertError,
-    /// Expand or collapse a right-pane section.
-    ToggleSection(PaneSection),
-    /// A section header crossed the scroll viewport's top edge.
-    SectionPinned(PaneSection, bool),
-}
-
 // ── Root Message ──────────────────────────────────────────────────
 
-/// Root message type dispatched through the Iced event loop.
+/// Root domain message dispatched through `AppView::dispatch_batch`.
 #[derive(Clone)]
 pub(crate) enum Message {
     Layout(LayoutEvent),
@@ -775,37 +625,27 @@ pub(crate) enum Message {
     DismissRevertError,
     /// Expand or collapse a right-pane section.
     TogglePaneSection(PaneSection),
-    /// Pin or unpin a right-pane section header scrolled past the top.
-    PaneSectionPinned(PaneSection, bool),
     /// Managed process started/exited; refresh the cached right-pane list.
     ProcessTick,
     /// Emitted at each local midnight to refresh date-dependent state.
     DateTick,
-    /// A background math formula render finished; redraw the view.
-    MathRendered,
     /// ACP HTTP server bridge events.
     Acp(crate::acp::AcpMessage),
-    /// Screen-feedback windows for `send_input`.
-    Notice(notice::NoticeEvent),
 }
 
 // ── App impl ──────────────────────────────────────────────────────
 
 impl App {
-    pub(crate) fn boot(
-        mut saved: crabot::settings::Settings,
-        window: iced::window::Settings,
-    ) -> (Self, Task<Message>) {
-        // Open explicitly to distinguish the main window from notice overlays.
-        let (main_window, open_window) = iced::window::open(window);
-        subscription::set_main_window(main_window);
-        // Probe the real backend to distinguish native Wayland from XWayland.
-        let notice_probe = open_window.then(move |_| {
-            iced::window::run(main_window, |window| {
-                crabot::tools::notice::set_overlay_supported(notice::supports_overlay(window));
-            })
-        });
+    pub(crate) fn boot(saved: crabot::settings::Settings) -> (Self, AppTask) {
         crabot::tools::notice::activate();
+        let mut app = Self::from_saved(saved);
+        let mcp_servers = app.tools.tool_registry.mcp_servers.clone();
+        let boot_task = app.build_boot_tasks(mcp_servers);
+        (app, boot_task)
+    }
+
+    /// Build domain state from saved settings without spawning background work.
+    pub(crate) fn from_saved(mut saved: crabot::settings::Settings) -> Self {
         let models = model::load_models();
         // Baseline before boot-time fixups, so those count as local changes.
         let settings_saved = saved.clone();
@@ -862,10 +702,7 @@ impl App {
             .cloned();
 
         let workspace_options = system::build_workspace_options(&saved.recent_workspaces);
-        let window_size = Size::new(saved.window_size.0, saved.window_size.1);
-        let window_pos = Point::new(saved.window_pos.0, saved.window_pos.1);
         let acp_server_enabled = saved.acp_server_enabled;
-        theme::set_theme_preset(saved.theme);
 
         let initial_selected_model = saved.selected_model.clone();
         let initial_selected_preamble = if preamble_options.iter().any(|e| e.display == "crabot") {
@@ -889,20 +726,18 @@ impl App {
             skills_options,
             workspace_options,
             agents_md_exists: false,
-            // Tree is fetched fresh from disk whenever the pane is expanded.
             files: FileTreePane {
                 enabled: true,
                 expanded: false,
                 tree: String::new(),
             },
-            user_prompt: TextArea::with_text(&saved.user_prompt),
+            user_prompt: saved.user_prompt.clone(),
             workmode: WorkMode::default_mode(),
             workmode_enabled: true,
             recipe_dropdown_expanded: false,
             attachments: Vec::new(),
-            attachment_menu_expanded: false,
+            drop_hover: false,
             drop_hover_at: None,
-            pending_drops: Vec::new(),
             skills_menu_expanded: false,
         };
 
@@ -910,36 +745,22 @@ impl App {
         let initial_options = PromptOptions::from_live(&prompt, &tools);
 
         let models_count = models.models.len();
-        let right_pane_restore_width = saved.right_pane_width.max(theme::MIN_W);
-        let (app_theme, markdown_theme) = theme::current_themes();
-        let mut app = Self {
-            main_window,
-            notice: notice::NoticeState::default(),
+        let right_pane_restore_width = saved.right_pane_width.max(MIN_PANE_WIDTH);
+        let initial_theme = saved.theme;
+        let app = Self {
             settings: saved,
             layout: LayoutState {
-                window_size,
-                window_pos,
-                cursor: Point::ORIGIN,
-                left_divider: DividerState::default(),
-                right_divider: DividerState::default(),
                 right_pane_restore_width,
-                theme: app_theme,
-                markdown_theme,
-                shift_held: false,
-                ctrl_held: false,
-                scroll_viewport_height: 0.0,
-                focused: None,
-                selection_origin: None,
                 window_focused: true,
+                live_theme: initial_theme,
             },
             prompt,
             tools,
             conversation: ConversationState::new(initial_options),
             models,
             settings_saved,
-            settings_dialog: crate::views::SettingsState::default(),
+            settings_dialog: SettingsState::default(),
             pane_sections: PaneSections::default(),
-            pane_pinned: PanePinned::default(),
             running_processes: Vec::new(),
             acp: crate::acp::AcpState::new(acp_server_enabled),
             snapshot_locks: HashMap::new(),
@@ -953,56 +774,55 @@ impl App {
                 update_available,
                 download_state: crate::views::update::UpdateDownloadState::Idle,
             },
+            quit_requested: false,
+            shutdown_cleanup_done: false,
+            composer_undoable_epoch: 0,
         };
         tracing::info!(
             workspace = %workspace_path.display(),
             models = models_count,
             enabled_tools = enabled_tools_count,
             enabled_mcp_server_count = enabled_mcp_count,
-            dark_mode = theme::is_dark(),
             "crabot boot complete"
         );
+        app
+    }
+
+    fn build_boot_tasks(&mut self, mcp_servers: Vec<tools::mcp::McpServer>) -> AppTask {
         // Boot-time session list scan: show the loading placeholder until it lands.
-        app.conversation.session_list_loading = !workspace_path.as_os_str().is_empty();
+        let workspace_path = self.prompt.workspace.1.clone();
+        self.conversation.session_list_loading = !workspace_path.as_os_str().is_empty();
         let session_task = conversation::refresh_session_list(workspace_path.clone());
         let workspace_task = system::scan_workspace_content(workspace_path, None);
-        let discover_task = mcp_list
-            .servers
+        let discover_task = mcp_servers
             .into_iter()
-            .map(|server| app.tools.start_discovery(server))
-            .fold(Task::none(), Task::chain);
-        // Skip the network check when auto-check is disabled or a cached update is already available.
+            .map(|server| self.tools.start_discovery(server))
+            .fold(AppTask::none(), |acc, next| acc.chain(next));
         let update_task =
-            if app.settings.auto_check_updates && app.overlay.update_available.is_none() {
-                Task::perform(crate::views::update::check_for_updates(), |result| {
+            if self.settings.auto_check_updates && self.overlay.update_available.is_none() {
+                AppTask::perform(crate::views::update::check_for_updates(), |result| {
                     Message::Overlay(OverlayEvent::VersionCheckResult(result))
                 })
             } else {
-                Task::none()
+                AppTask::none()
             };
-        // HTTP mode resumes from settings; stdio mode starts its own transport.
-        let acp_task = if app.acp.stdio {
-            crate::acp::start_stdio(&mut app)
-        } else if app.settings.acp_server_enabled {
-            crate::acp::start_http(&mut app)
+        let acp_task = if self.acp.stdio {
+            crate::acp::start_stdio(self)
+        } else if self.settings.acp_server_enabled {
+            crate::acp::start_http(self)
         } else {
-            Task::none()
+            AppTask::none()
         };
-        // Run workspace scan, session refresh, MCP discovery, and version check in parallel.
-        (
-            app,
-            Task::batch([
-                session_task,
-                workspace_task,
-                discover_task,
-                update_task,
-                acp_task,
-                notice_probe.discard(),
-            ]),
-        )
+        AppTask::batch([
+            session_task,
+            workspace_task,
+            discover_task,
+            update_task,
+            acp_task,
+        ])
     }
 
-    pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
+    pub(crate) fn update(&mut self, msg: Message) -> AppTask {
         match msg {
             Message::Layout(event) => layout::update(self, event),
             Message::Prompt(event) => prompt::update(self, event),
@@ -1020,37 +840,10 @@ impl App {
                 ModelSettingsEvent::Settings(e) => settings::handle_event(self, e),
             },
             Message::RestartApp => {
-                self.conversation.stop();
-                crate::acp::stop(self);
-                self.save_settings();
-                snapshot::cleanup_snapshots(self);
-                tools::process::shutdown();
-                let workspace_path = &self.prompt.workspace.1;
-                tracing::info!("restarting crabot");
-                match std::env::current_exe() {
-                    Ok(exe) => {
-                        // A workspace-local exe means a dev build — relaunch via
-                        // cargo so the latest source changes take effect.
-                        if !workspace_path.as_os_str().is_empty() && exe.starts_with(workspace_path)
-                        {
-                            tracing::info!("relaunching via cargo run --release");
-                            if let Err(e) = std::process::Command::new("cargo")
-                                .args(["run", "--release"])
-                                .env_remove("RUST_RECURSION_COUNT") // repeated `cargo run` relaunches would exhaust it, max value is 20
-                                .spawn()
-                            {
-                                tracing::error!("failed to spawn cargo run --release: {e}");
-                            }
-                        } else {
-                            tracing::info!(exe = %exe.display(), "relaunching current executable");
-                            if let Err(e) = spawn_detached(&exe, &[]) {
-                                tracing::error!("failed to spawn replacement process: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => tracing::error!("cannot determine current exe for restart: {e}"),
-                }
-                iced::exit()
+                self.shutdown_cleanup();
+                self.relaunch_current_exe();
+                self.quit_requested = true;
+                AppTask::none()
             }
             Message::RevertFile(path) => snapshot::revert(self, path),
             Message::RevertAll => snapshot::request_revert_all(self),
@@ -1062,7 +855,7 @@ impl App {
             Message::DiffDone(number, outcome) => diff::diff_done(self, number, outcome),
             Message::DismissRevertError => {
                 self.conversation.viewing_mut().modified_files_error = None;
-                Task::none()
+                AppTask::none()
             }
             Message::TogglePaneSection(section) => {
                 let expanded = match section {
@@ -1074,81 +867,97 @@ impl App {
                     PaneSection::ModifiedFiles => &mut self.pane_sections.modified_files,
                 };
                 *expanded = !*expanded;
-                Task::none()
+                AppTask::none()
             }
-            Message::PaneSectionPinned(section, pinned) => {
-                self.pane_pinned.set(section, pinned);
-                Task::none()
-            }
-            // Refresh the cached list once per registry change; the view
-            // only reads the snapshot.
+            // Refresh the cached list once per registry change; the view only reads it.
             Message::ProcessTick => {
                 self.running_processes = tools::process::running_processes();
-                Task::none()
+                AppTask::none()
             }
             Message::DateTick => {
                 system::refresh_date(self);
-                Task::none()
+                AppTask::none()
             }
-            Message::MathRendered => Task::none(),
             Message::Acp(event) => crate::acp::update(self, event),
-            Message::Notice(event) => notice::update(self, event),
+        }
+    }
+
+    /// One-time domain cleanup run before quit, restart, or app-quit.
+    pub(crate) fn shutdown_cleanup(&mut self) {
+        if self.shutdown_cleanup_done {
+            return;
+        }
+        self.shutdown_cleanup_done = true;
+        self.conversation.stop();
+        crate::acp::stop(self);
+        self.save_settings();
+        snapshot::cleanup_snapshots(self);
+        tools::process::shutdown();
+    }
+
+    /// Spawn the replacement process for `RestartApp` (after cleanup/save).
+    fn relaunch_current_exe(&self) {
+        let workspace_path = &self.prompt.workspace.1;
+        tracing::info!("restarting crabot");
+        match std::env::current_exe() {
+            Ok(exe) => {
+                // A workspace-local exe means a dev build — relaunch via cargo.
+                if !workspace_path.as_os_str().is_empty() && exe.starts_with(workspace_path) {
+                    tracing::info!("relaunching via cargo run --release");
+                    if let Err(e) = std::process::Command::new("cargo")
+                        .args(["run", "--release"])
+                        .env_remove("RUST_RECURSION_COUNT")
+                        .spawn()
+                    {
+                        tracing::error!("failed to spawn cargo run --release: {e}");
+                    }
+                } else {
+                    tracing::info!(exe = %exe.display(), "relaunching current executable");
+                    if let Err(e) = spawn_detached(&exe, &[]) {
+                        tracing::error!("failed to spawn replacement process: {e}");
+                    }
+                }
+            }
+            Err(e) => tracing::error!("cannot determine current exe for restart: {e}"),
         }
     }
 
     // ── Settings helpers ──────────────────────────────────────────
 
-    /// Confirm a pending new-label input (Enter or focus loss).
-    pub(crate) fn confirm_pending_label(&mut self) {
-        settings::confirm_pending_label(self);
-    }
-
-    /// Apply a chat font scale; cached search highlight offsets depend on text sizes.
-    pub(crate) fn set_font_scale(&mut self, scale: f32) {
-        self.settings.font_scale = scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
-        for tab in &mut self.conversation.session_tabs {
-            tab.search.invalidate_offsets();
+    /// Programmatic composer draft update; `undoable` records an undo step.
+    pub(crate) fn set_composer_text(&mut self, text: String, undoable: bool) {
+        self.prompt.user_prompt = text;
+        if undoable {
+            self.composer_undoable_epoch = self.composer_undoable_epoch.wrapping_add(1);
         }
     }
 
-    /// Switch live dark mode; the persisted theme preset is unchanged.
-    pub(crate) fn set_dark(&mut self, dark: bool) {
-        theme::set_dark(dark);
-        self.refresh_theme();
+    /// Apply a chat font scale.
+    pub(crate) fn set_font_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+        self.settings.font_scale = scale;
+        self.settings_dialog.font_scale = scale;
     }
 
-    /// Apply a theme preset to the live palette, refreshing once.
-    fn apply_theme(&mut self, preset: ThemePreset) {
-        theme::set_theme_preset(preset);
-        self.refresh_theme();
-    }
-
-    /// Persist and apply a theme preset, refreshing the palette once.
+    /// Select and persist-on-exit a theme preset, applying it live.
     pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.settings.theme = preset;
-        self.apply_theme(preset);
+        self.settings_dialog.theme = preset;
+        self.layout.live_theme = preset;
     }
 
-    /// Rebuild the widget and Markdown span themes.
-    fn refresh_theme(&mut self) {
-        (self.layout.theme, self.layout.markdown_theme) = theme::current_themes();
+    /// Preview the dark or light variant of the live color family without changing the saved preset.
+    pub(crate) fn set_dark(&mut self, dark: bool) {
+        self.layout.live_theme = self.layout.live_theme.with_dark(dark);
     }
 
-    /// `settings` with live UI values (window geometry, prompt text, tool
-    /// toggles, …) written back; these always win over the on-disk copy.
+    /// `settings` with live UI values written back.
     fn synced_settings(&self) -> crabot::settings::Settings {
         let mut settings = self.settings.clone();
         settings.selected_model = self.prompt.selected_model.clone();
         settings.selected_preamble = self.prompt.selected_preamble.clone();
         settings.selected_skills = self.prompt.selected_skills.clone();
-        settings.window_size = (
-            self.layout.window_size.width,
-            self.layout.window_size.height,
-        );
-        settings.window_pos = (
-            self.layout.window_pos.x.max(0.0),
-            self.layout.window_pos.y.max(0.0),
-        );
+        settings.user_prompt = self.prompt.user_prompt.clone();
         settings.preamble_enabled = self.prompt.preamble_enabled;
         settings.skills_enabled = self.prompt.skills_enabled;
         settings.workspace_enabled = self.prompt.workspace.0;
@@ -1167,7 +976,6 @@ impl App {
             };
             prefs.save_mcp_prefs(&server.name, setting);
         }
-        settings.user_prompt = self.prompt.user_prompt.text();
         // stdio mode is host-driven; don't persist the toggle into settings.
         if !self.acp.stdio {
             settings.acp_server_enabled = self.acp.enabled;
@@ -1175,12 +983,9 @@ impl App {
         settings
     }
 
-    /// Persist settings, merging other instances' concurrent edits, then
-    /// re-apply runtime state for values the merge adopted from disk. Called on
-    /// exit/restart and by explicit saves; there is no periodic auto-save.
+    /// Persist settings, merging other instances' concurrent edits.
     pub(crate) fn save_settings(&mut self) {
         self.settings = self.synced_settings();
-        // In-memory state already matches the last write.
         if self.settings == self.settings_saved {
             return;
         }
@@ -1195,11 +1000,7 @@ impl App {
         }
     }
 
-    /// Re-apply runtime state for settings `merged` adopted from disk, i.e. the
-    /// ones `ours` had not changed; live UI state stays per-instance. Runs once
-    /// `self.settings` already holds `merged`, so clamps applied here (font
-    /// scale) are what the next save persists. An adopted `acp_server_port`
-    /// takes effect only on the next manual ACP start.
+    /// Re-apply runtime state for settings `merged` adopted from disk.
     fn apply_merged_settings(
         &mut self,
         ours: &crabot::settings::Settings,
@@ -1212,7 +1013,8 @@ impl App {
             self.set_font_scale(merged.font_scale);
         }
         if merged.theme != ours.theme {
-            self.apply_theme(merged.theme);
+            self.layout.live_theme = merged.theme;
+            self.settings_dialog.theme = merged.theme;
         }
     }
 
@@ -1230,202 +1032,8 @@ impl App {
         self.models.get_config(&self.prompt.selected_model).cloned()
     }
 
-    // ── View composition ──────────────────────────────────────────
-
-    pub(crate) fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
-        if window != self.main_window {
-            return notice::view(&self.notice, window, self.settings.language);
-        }
-        crate::views::math::begin_frame();
-        let body = self.view_body();
-        self.view_with_banner(body)
-    }
-
-    /// Make macOS notice windows transparent inside the frame.
-    pub(crate) fn style(&self, theme: &Theme) -> iced::theme::Style {
-        let mut style = iced::theme::Base::base(theme);
-        if self.notice.is_active() && cfg!(target_os = "macos") {
-            style.background_color = iced::Color::TRANSPARENT;
-        }
-        style
-    }
-
-    /// The main three-pane layout with optional overlays.
-    fn view_body(&self) -> Element<'_, Message> {
-        let main = self.view_main_content();
-        if self.settings_dialog.open {
-            let backdrop = container(Space::new().width(Length::Fill).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_: &Theme| container::Style {
-                    background: Some(theme::color_scrim().into()),
-                    ..container::Style::default()
-                });
-            let dialog = crate::views::settings_dialog(&self.settings_dialog)
-                .map(|e| Message::ModelSettings(ModelSettingsEvent::Settings(e)));
-            iced::widget::stack![
-                main,
-                backdrop,
-                container(dialog)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            ]
-            .boxed()
-        } else if self.overlay.show_workspace_dialog {
-            iced::widget::stack![
-                main,
-                crate::views::workspace_modal(
-                    &self.overlay.default_workspace_path,
-                    self.settings.language,
-                )
-                .map(Message::Overlay),
-            ]
-            .boxed()
-        } else if self.overlay.show_revert_all_confirm {
-            iced::widget::stack![
-                main,
-                crate::views::revert_all_modal(self.settings.language).map(Message::Overlay)
-            ]
-            .boxed()
-        } else if let Some(confirm) = &self.overlay.delete_dialog {
-            iced::widget::stack![
-                main,
-                crate::views::delete_dialog_modal(confirm, self.settings.language)
-                    .map(Message::Overlay)
-            ]
-            .boxed()
-        } else if let Some(confirm) = &self.overlay.stop_subtask {
-            iced::widget::stack![
-                main,
-                crate::views::stop_subtask_modal(confirm, self.settings.language)
-                    .map(Message::Overlay)
-            ]
-            .boxed()
-        } else {
-            iced::widget::stack![main].boxed()
-        }
-    }
-
-    /// The three-pane layout (left, center, right) with dividers.
-    fn view_main_content(&self) -> Element<'_, Message> {
-        let model = self.get_current_model();
-        let right_pane_collapsed = self.settings.right_pane_width <= 0.0;
-        let right_side: Element<'_, Message> = if right_pane_collapsed {
-            // Collapsed: skip laying out the pane content entirely.
-            Space::new().boxed()
-        } else {
-            row![
-                divider(&self.layout.right_divider),
-                right_pane(
-                    self.settings.right_pane_width,
-                    model,
-                    self.conversation.viewing(),
-                    &self.pane_sections,
-                    &self.pane_pinned,
-                    &self.running_processes,
-                    &self.conversation.task_queue,
-                    theme::is_dark(),
-                    &self.acp,
-                    self.settings.language,
-                )
-                .map(|event| match event {
-                    RightPaneEvent::ToggleTheme(dark) => {
-                        Message::Layout(LayoutEvent::ToggleTheme(dark))
-                    }
-                    RightPaneEvent::Restart => Message::RestartApp,
-                    RightPaneEvent::RevertFile(path) => Message::RevertFile(path),
-                    RightPaneEvent::RevertAll => Message::RevertAll,
-                    RightPaneEvent::OpenDiff(path) => Message::OpenDiff(path),
-                    RightPaneEvent::DismissRevertError => Message::DismissRevertError,
-                    RightPaneEvent::ToggleSection(section) => Message::TogglePaneSection(section),
-                    RightPaneEvent::SectionPinned(section, pinned) => {
-                        Message::PaneSectionPinned(section, pinned)
-                    }
-                    RightPaneEvent::ToggleAcpServer(enabled) => {
-                        Message::Acp(crate::acp::AcpMessage::Toggle(enabled))
-                    }
-                }),
-            ]
-            .boxed()
-        };
-        let origin = self.layout.selection_origin;
-        let left = selection_scope(
-            left_pane(
-                &self.settings,
-                &self.prompt,
-                &self.conversation,
-                &self.tools,
-                &self.models,
-            )
-            .map(|event| match event {
-                LeftPaneEvent::ModelConfig(e) => {
-                    Message::ModelSettings(ModelSettingsEvent::ModelConfig(e))
-                }
-                LeftPaneEvent::Prompt(e) => Message::Prompt(e),
-                LeftPaneEvent::Conversation(e) => Message::Conversation(e),
-                LeftPaneEvent::Tools(e) => Message::Tools(e),
-            }),
-            origin,
-        );
-        let center = selection_scope(
-            center_pane(
-                &self.conversation,
-                &self.layout.markdown_theme,
-                self.settings.font_scale,
-                self.settings.language,
-                model,
-                right_pane_collapsed,
-                origin,
-            )
-            .map(|event| match event {
-                CenterPaneEvent::Conversation(e) => Message::Conversation(e),
-                CenterPaneEvent::SessionViewScrolled(vp) => {
-                    Message::Layout(LayoutEvent::SessionViewScrolled(vp))
-                }
-                CenterPaneEvent::LinkClicked(url) => {
-                    if self.layout.ctrl_held
-                        && let Err(e) = open::that_detached(&url)
-                    {
-                        tracing::warn!("failed to open link '{url}': {e}");
-                    }
-                    Message::Conversation(ConversationEvent::DefocusSessionPicker)
-                }
-                CenterPaneEvent::TabBarScrolled(vp) => {
-                    Message::Layout(LayoutEvent::TabBarScrolled(vp))
-                }
-                CenterPaneEvent::ToggleRightPane => Message::Layout(LayoutEvent::ToggleRightPane),
-            }),
-            origin,
-        );
-        let right = selection_scope(right_side, origin);
-        row![left, divider(&self.layout.left_divider), center, right]
-            .spacing(0)
-            .boxed()
-    }
-
-    /// Optionally prepend the update-available banner.
-    fn view_with_banner<'a>(&'a self, body: Element<'a, Message>) -> Element<'a, Message> {
-        if let Some(latest) = &self.overlay.update_available {
-            column![
-                crate::views::update::update_banner(
-                    latest,
-                    &self.overlay.download_state,
-                    self.settings.language,
-                )
-                .map(Message::Overlay),
-                body
-            ]
-            .spacing(0)
-            .boxed()
-        } else {
-            body
-        }
-    }
-
-    pub(crate) fn subscription(state: &Self) -> Subscription<Message> {
-        subscription::subscription(state)
+    pub(crate) fn current_model(&self) -> Option<&ModelConfig> {
+        self.get_current_model()
     }
 }
 
@@ -1450,7 +1058,6 @@ pub(crate) fn spawn_detached(
     {
         use std::os::unix::process::CommandExt;
         unsafe {
-            // New session: outlives the terminal, immune to SIGHUP.
             cmd.pre_exec(|| {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());

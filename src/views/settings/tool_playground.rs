@@ -1,20 +1,26 @@
-use iced::{
-    Alignment, Border, Color, Element, Length, Widget,
-    widget::{button, checkbox, column, container, row, text, text::Wrapping, text_input},
+use gpui_kit::base::{SelectableText, h_flex, v_flex};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::{
+    AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
+    WeakEntity, Window, div, px,
 };
 
+use super::{
+    SettingsEvent, SettingsState, settings_event_message, settings_heading, settings_input,
+};
+use crate::app_view::{AppView, Bindings, FieldKey, GroupSelectKey};
 use crate::tools::{Tool, ToolRegistry};
-use crate::views::styles::sel_default;
-use crate::views::theme::{
-    color_accent, color_border, color_danger_text, color_muted, color_success, color_text_strong,
-};
-use crate::views::tool_message::selectable;
-use crate::views::{primary_button, secondary_button, secondary_dropdown_style};
-use crate::widgets::dropdown::DropDown;
-use crate::widgets::scoped_scrollable::scrollable;
-use crabot::i18n::Lang;
-
-use super::{SettingsEvent, SettingsState, form_card_style};
+use crate::widgets::{on_bool_message, on_message};
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::component::Disableable as _;
 
 // ── Events ──────────────────────────────────────────────────────────
 
@@ -53,63 +59,6 @@ pub(crate) struct ToolInfo {
     pub schema_raw: serde_json::Value,
     /// Group label: "Builtin", "Custom", or "MCP: <server>".
     pub group: String,
-}
-
-// ── Dropdown entries ────────────────────────────────────────────────
-
-/// An entry in the [`DropDown`] tool list: either a category header or a tool.
-#[derive(Debug, Clone)]
-enum SelectorEntry {
-    Header(String),
-    Tool(usize, String),
-}
-
-impl SelectorEntry {
-    fn is_header(&self) -> bool {
-        matches!(self, SelectorEntry::Header(_))
-    }
-}
-
-impl std::fmt::Display for SelectorEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SelectorEntry::Header(label) => write!(f, "{label}"),
-            SelectorEntry::Tool(_idx, name) => write!(f, "{name}"),
-        }
-    }
-}
-
-impl PartialEq for SelectorEntry {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (SelectorEntry::Header(a), SelectorEntry::Header(b)) => a == b,
-            (SelectorEntry::Tool(ai, an), SelectorEntry::Tool(bi, bn)) => ai == bi && an == bn,
-            _ => false,
-        }
-    }
-}
-
-/// Build a flat list of [`SelectorEntry`] from the registry-ordered tool list,
-/// inserting group headers whenever the group changes.
-fn build_selector_entries(tools: &[ToolInfo], lang: Lang) -> Vec<SelectorEntry> {
-    let mut entries: Vec<SelectorEntry> = Vec::new();
-    let mut last_group: Option<&str> = None;
-
-    for (i, tool) in tools.iter().enumerate() {
-        if last_group.is_none_or(|g| g != tool.group) {
-            let label = match tool.group.as_str() {
-                "Builtin" => lang.tr("Builtin").to_string(),
-                "Custom" => lang.tr("Custom").to_string(),
-                // "MCP: <server>" keeps the server name untranslated.
-                other => other.to_string(),
-            };
-            entries.push(SelectorEntry::Header(label));
-            last_group = Some(&tool.group);
-        }
-        entries.push(SelectorEntry::Tool(i, tool.name.clone()));
-    }
-
-    entries
 }
 
 // ── Parameter definitions ──────────────────────────────────────────
@@ -162,16 +111,29 @@ fn collect_enum_values(schema: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// Resolve a property's effective JSON type, ignoring a `null` union branch.
+pub(crate) fn schema_param_type(prop: &serde_json::Value) -> &str {
+    prop.get("type")
+        .and_then(|v| {
+            // Handle "type": ["string", "null"] union types.
+            if let Some(arr) = v.as_array() {
+                arr.iter()
+                    .find_map(|t| t.as_str().filter(|s| *s != "null"))
+                    .or_else(|| v.as_str())
+            } else {
+                v.as_str()
+            }
+        })
+        .unwrap_or("string")
+}
+
 /// Extract top-level parameter definitions from a JSON Schema object.
 fn extract_params(schema: &serde_json::Value) -> Vec<ParamDef> {
-    let obj = match schema.as_object() {
-        Some(o) => o,
-        None => return vec![],
+    let Some(obj) = schema.as_object() else {
+        return vec![];
     };
-
-    let properties = match obj.get("properties").and_then(|v| v.as_object()) {
-        Some(props) => props,
-        None => return vec![],
+    let Some(properties) = obj.get("properties").and_then(|v| v.as_object()) else {
+        return vec![];
     };
 
     let required: Vec<&str> = obj
@@ -183,20 +145,7 @@ fn extract_params(schema: &serde_json::Value) -> Vec<ParamDef> {
     properties
         .iter()
         .map(|(name, prop)| {
-            let param_type = prop
-                .get("type")
-                .and_then(|v| {
-                    // Handle "type": ["string", "null"] union types
-                    if let Some(arr) = v.as_array() {
-                        arr.iter()
-                            .find_map(|t| t.as_str().filter(|s| *s != "null"))
-                            .or_else(|| v.as_str())
-                    } else {
-                        v.as_str()
-                    }
-                })
-                .unwrap_or("string")
-                .to_string();
+            let param_type = schema_param_type(prop).to_string();
 
             let description = prop
                 .get("description")
@@ -321,37 +270,261 @@ pub(crate) fn coerce_value(raw: &str, param_type: &str) -> serde_json::Value {
     }
 }
 
-// ── Parameter field rendering ───────────────────────────────────
+// ── View ────────────────────────────────────────────────────────────
 
-/// Muted helper text shown under a parameter name.
-fn param_note(content: String) -> Element<'static, SettingsEvent> {
-    text(content)
-        .size(11)
-        .color(color_muted())
-        .wrapping(Wrapping::Word)
-        .boxed()
+pub(crate) fn playground_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    cx: &mut GpuiApp,
+) -> AnyElement {
+    let lang = state.language;
+
+    let mut selector_col = v_flex()
+        .w_full()
+        .gap_2()
+        .child(settings_heading(lang.tr("Tool Playground")));
+    selector_col = selector_col.child(
+        div()
+            .text_color(cx.theme().muted_foreground)
+            .child(lang.tr("Select a tool, fill in parameters, and execute it directly.")),
+    );
+    if let Some(e) = bindings.group_select(GroupSelectKey::PlaygroundTool) {
+        selector_col = selector_col.child(
+            Select::new(&e)
+                .small()
+                .w_full()
+                .placeholder(lang.tr("Choose a tool to test…"))
+                .accessibility_label(lang.tr("Choose a tool to test…")),
+        );
+    }
+
+    let selected_tool = state
+        .playground_selected_index
+        .and_then(|i| state.playground_tools.get(i));
+
+    let tool_detail: AnyElement = if let Some(info) = selected_tool {
+        let params = extract_params(&info.schema_raw);
+        let mut detail = v_flex().w_full().gap_3();
+
+        let desc_text = if info.description.is_empty() {
+            lang.tr("(no description)").to_string()
+        } else {
+            info.description.clone()
+        };
+        detail = detail.child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(90.0))
+                        .flex_shrink_0()
+                        .child(Label::new(lang.tr("Description:"))),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        SelectableText::new(format!("pg-desc-{}", info.name), desc_text)
+                            .in_paint_order(),
+                    ),
+                ),
+        );
+
+        if params.is_empty() {
+            detail = detail.child(lang.tr("This tool takes no parameters."));
+        } else {
+            let mut fields_col = v_flex().w_full().gap_3();
+            for p in &params {
+                fields_col = fields_col.child(
+                    div()
+                        .id(format!("pg-param-{}", p.name))
+                        .w_full()
+                        .child(param_field_card(
+                            p,
+                            state
+                                .playground_param_values
+                                .get(&p.name)
+                                .map(String::as_str)
+                                .unwrap_or(""),
+                            state
+                                .array_item_row_uids
+                                .get(&p.name)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            bindings,
+                            root,
+                            lang,
+                            cx,
+                        )),
+                );
+            }
+            detail = detail.child(fields_col);
+        }
+
+        let exec_row: AnyElement = if state.playground_running {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    Button::new("pg-running")
+                        .secondary()
+                        .label(lang.tr("⏳ Running…"))
+                        .loading(true)
+                        .disabled(true),
+                )
+                .child(
+                    Button::new("pg-cancel")
+                        .secondary()
+                        .label(lang.tr("✕ Cancel"))
+                        .on_click(on_message(
+                            root,
+                            settings_event_message(SettingsEvent::Playground(
+                                PlaygroundEvent::CancelPlaygroundTool,
+                            )),
+                        )),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    Button::new("pg-execute")
+                        .primary()
+                        .label(lang.tr("▶ Execute"))
+                        .on_click(on_message(
+                            root,
+                            settings_event_message(SettingsEvent::Playground(
+                                PlaygroundEvent::ExecutePlaygroundTool,
+                            )),
+                        )),
+                )
+                .into_any_element()
+        };
+        detail = detail.child(exec_row);
+
+        detail = detail.child(Label::new(lang.tr("Result:")));
+        let result_body: AnyElement = match &state.playground_result {
+            Some(Ok(output)) => div()
+                .id("pg-result-scroll-ok")
+                .w_full()
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(
+                    SelectableText::new("pg-result-ok-text", pretty_json_or_raw(output))
+                        .in_paint_order(),
+                )
+                .into_any_element(),
+            Some(Err(err)) => v_flex()
+                .w_full()
+                .gap_1()
+                .child(Tag::danger().child(lang.tr("Error")).xsmall())
+                .child(
+                    div()
+                        .id("pg-result-scroll-err")
+                        .w_full()
+                        .max_h(px(240.0))
+                        .overflow_y_scroll()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(
+                            SelectableText::new("pg-result-err-text", pretty_json_or_raw(err))
+                                .in_paint_order(),
+                        ),
+                )
+                .into_any_element(),
+            None => div()
+                .text_color(cx.theme().muted_foreground)
+                .child(if state.playground_running {
+                    lang.tr("Executing…")
+                } else {
+                    lang.tr("Result will appear here.")
+                })
+                .into_any_element(),
+        };
+        detail = detail.child(
+            GroupBox::new()
+                .id("settings-playground-result")
+                .outline()
+                .w_full()
+                .child(result_body),
+        );
+        detail.into_any_element()
+    } else {
+        GroupBox::new()
+            .id("settings-playground-empty")
+            .outline()
+            .w_full()
+            .child(lang.tr(
+                "Select a tool from the list above to see its description and test it with custom arguments.",
+            ))
+            .into_any_element()
+    };
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(selector_col)
+        .child(tool_detail)
+        .into_any_element()
 }
 
-fn render_param_field<'a>(
+#[allow(clippy::too_many_arguments)]
+fn param_field_card(
     p: &ParamDef,
     current_value: &str,
-    array_drafts: &ArrayDrafts,
-    lang: Lang,
-) -> Element<'a, SettingsEvent> {
+    row_uids: &[u64],
+    bindings: &Bindings,
+    root: &WeakEntity<AppView>,
+    lang: crabot::i18n::Lang,
+    cx: &mut GpuiApp,
+) -> AnyElement {
+    let mut badges = h_flex()
+        .items_center()
+        .gap_1()
+        .child(Tag::new().child(format!("[{}]", p.param_type)).xsmall());
+    if p.required {
+        badges = badges.child(Tag::danger().child(lang.tr("required")).xsmall());
+    }
+
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(Label::new(p.name.clone()).font_weight(FontWeight::BOLD))
+        .child(badges);
+
+    let mut col = v_flex().w_full().gap_1().child(header);
+    if !p.description.is_empty() {
+        col = col.child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(p.description.clone()),
+        );
+    }
+    if !p.enum_values.is_empty() {
+        col = col.child(div().text_color(cx.theme().muted_foreground).child(format!(
+            "{} {}",
+            lang.tr("Allowed values:"),
+            p.enum_values.join(" · ")
+        )));
+    }
+
     match p.param_type.as_str() {
         "boolean" => {
-            let checked = current_value == "true";
             let name = p.name.clone();
-            checkbox(checked)
-                .label(p.name.clone())
-                .text_size(13)
-                .on_toggle(move |v| {
-                    SettingsEvent::Playground(PlaygroundEvent::EditPlaygroundParam(
-                        name.clone(),
-                        v.to_string(),
-                    ))
-                })
-                .boxed()
+            col = col.child(
+                Checkbox::new(format!("pg-bool-{}", p.name))
+                    .label(p.name.clone())
+                    .checked(current_value == "true")
+                    .on_change(on_bool_message(root, move |v| {
+                        settings_event_message(SettingsEvent::Playground(
+                            PlaygroundEvent::EditPlaygroundParam(name.clone(), v.to_string()),
+                        ))
+                    })),
+            );
         }
         "array" => {
             let items: Vec<String> = serde_json::from_str(current_value)
@@ -361,73 +534,66 @@ fn render_param_field<'a>(
                         .map(|v| match v {
                             serde_json::Value::String(s) => s.clone(),
                             other => {
-                                serde_json::to_string(&other).unwrap_or_else(|_| other.to_string())
+                                serde_json::to_string(other).unwrap_or_else(|_| other.to_string())
                             }
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-
-            let items_type = p.items_type.clone();
-            let is_object_item = items_type.as_deref() == Some("object");
-
-            let name = p.name.clone();
-            let mut item_rows: Vec<Element<'_, SettingsEvent>> = Vec::new();
-            for (i, item_text) in items.iter().enumerate() {
-                let del_name = name.clone();
-                let edit_name = name.clone();
-                let edit_itype = items_type.clone();
-                // Show raw draft if present so partially-typed values aren't
-                // re-serialized with quotes.
-                let display = array_drafts
-                    .get(&(name.clone(), i))
-                    .cloned()
-                    .unwrap_or_else(|| item_text.clone());
-                let mut input = text_input("", display)
-                    .on_input(move |v| {
-                        SettingsEvent::Playground(PlaygroundEvent::EditPlaygroundArrayItem(
-                            edit_name.clone(),
-                            i,
-                            v,
-                            edit_itype.clone(),
-                        ))
-                    })
-                    .padding(4)
-                    .size(13)
-                    .width(Length::Fill);
+            let is_object_item = p.items_type.as_deref() == Some("object");
+            let mut items_col = v_flex().w_full().gap_1();
+            for i in 0..items.len() {
+                let item_label = format!("{} item {}", p.name, i + 1);
+                let input = row_uids
+                    .get(i)
+                    .copied()
+                    .map(FieldKey::PlaygroundArrayItem)
+                    .and_then(|key| settings_input(&key, bindings, &item_label));
+                let mut input_wrap = div().flex_1().min_w_0().children(input);
                 if is_object_item {
-                    input = input.font(iced::Font::MONOSPACE);
+                    input_wrap = input_wrap.font_family(cx.theme().mono_font_family.clone());
                 }
-                item_rows.push(
-                    row![
-                        input,
-                        button(
-                            text("×")
-                                .size(13)
-                                .color(color_danger_text())
-                                .font(super::BOLD),
-                        )
-                        .style(secondary_button)
-                        .padding([2, 6])
-                        .on_press(SettingsEvent::Playground(
-                            PlaygroundEvent::RemovePlaygroundArrayItem(del_name.clone(), i,),
-                        )),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .boxed(),
+                items_col = items_col.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(input_wrap)
+                        .child(
+                            Button::new(format!("pg-arr-del-{}-{i}", p.name))
+                                .secondary()
+                                .small()
+                                .label("×")
+                                .accessibility_label(lang.tr("Delete"))
+                                .on_click(on_message(
+                                    root,
+                                    settings_event_message(SettingsEvent::Playground(
+                                        PlaygroundEvent::RemovePlaygroundArrayItem(
+                                            p.name.clone(),
+                                            i,
+                                        ),
+                                    )),
+                                )),
+                        ),
                 );
             }
-
-            let add_name = name.clone();
-            let add_btn = button(text(lang.tr("＋ Add item")).size(12).color(color_muted()))
-                .style(secondary_button)
-                .padding([2, 8])
-                .on_press(SettingsEvent::Playground(
-                    PlaygroundEvent::AddPlaygroundArrayItem(add_name, items_type),
-                ));
-
-            column(item_rows).spacing(4).push(add_btn.boxed()).boxed()
+            let items_type = p.items_type.clone();
+            let add_name = p.name.clone();
+            items_col = items_col.child(
+                div().pt_1().child(
+                    Button::new(format!("pg-arr-add-{}", p.name))
+                        .secondary()
+                        .small()
+                        .label(lang.tr("＋ Add item"))
+                        .on_click(on_message(
+                            root,
+                            settings_event_message(SettingsEvent::Playground(
+                                PlaygroundEvent::AddPlaygroundArrayItem(add_name, items_type),
+                            )),
+                        )),
+                ),
+            );
+            col = col.child(items_col);
         }
         _ => {
             let placeholder = if p.required {
@@ -435,274 +601,25 @@ fn render_param_field<'a>(
             } else {
                 lang.tr("optional")
             };
-            let name = p.name.clone();
-            let is_mono = p.param_type == "object";
-            let mut input = text_input(placeholder, current_value.to_string())
-                .on_input(move |v| {
-                    SettingsEvent::Playground(PlaygroundEvent::EditPlaygroundParam(name.clone(), v))
-                })
-                .padding(4)
-                .size(13)
-                .width(Length::Fill);
-            if is_mono {
-                input = input.font(iced::Font::MONOSPACE);
+            let label = format!("{} ({placeholder})", p.name);
+            let mut input_wrap = div().w_full().children(settings_input(
+                &FieldKey::PlaygroundParam(p.name.clone()),
+                bindings,
+                &label,
+            ));
+            if p.param_type == "object" {
+                input_wrap = input_wrap.font_family(cx.theme().mono_font_family.clone());
             }
-            input.boxed()
+            col = col.child(input_wrap);
         }
     }
-}
 
-// ── Result widget ───────────────────────────────────────────────
-
-/// Monospace scrollable result text.
-fn result_text(output: String) -> Element<'static, SettingsEvent> {
-    scrollable(
-        selectable(output, None)
-            .size(12)
-            .font(iced::Font::MONOSPACE)
-            .style(sel_default),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(160.0))
-    .boxed()
-}
-
-/// Box with a colored border and a matching translucent background.
-fn result_box<'a>(
-    content: impl Widget<SettingsEvent, iced::Theme, iced::Renderer> + 'a,
-    color: Color,
-) -> Element<'a, SettingsEvent> {
-    container(content)
-        .style(move |_: &iced::Theme| container::Style {
-            background: Some(color.scale_alpha(0.12).into()),
-            border: Border::default().rounded(6).width(1).color(color),
-            ..container::Style::default()
-        })
-        .padding(8)
-        .width(Length::Fill)
-        .boxed()
-}
-
-fn render_result_widget<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    match &state.playground_result {
-        Some(Ok(output)) => result_box(result_text(pretty_json_or_raw(output)), color_success()),
-        Some(Err(err)) => result_box(result_text(err.clone()), color_danger_text()),
-        None => result_box(
-            text(if state.playground_running {
-                lang.tr("Executing…")
-            } else {
-                lang.tr("Result will appear here.")
-            })
-            .size(13)
-            .color(color_muted()),
-            color_border(),
-        ),
-    }
-}
-
-// ── View ────────────────────────────────────────────────────────────
-
-pub(crate) fn playground_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    // Build selector entries with group headers.
-    let entries = build_selector_entries(&state.playground_tools, lang);
-
-    // Determine the currently selected entry (for the trigger display).
-    let selected_entry = state
-        .playground_selected_index
-        .and_then(|idx| {
-            entries
-                .iter()
-                .find(|e| matches!(e, SelectorEntry::Tool(i, _) if *i == idx))
-        })
-        .cloned();
-
-    // Build a parallel array of header flags for the item_is_header predicate.
-    let header_flags: Vec<bool> = entries.iter().map(|e| e.is_header()).collect();
-
-    // Tool selector dropdown with treeview-style overlay.
-    let selector: Element<_> = DropDown::new(entries, selected_entry, move |entry| {
-        if let SelectorEntry::Tool(idx, _) = entry {
-            SettingsEvent::Playground(PlaygroundEvent::SelectPlaygroundTool(Some(idx)))
-        } else {
-            // Headers are never selectable, this branch is a defensive fallback.
-            SettingsEvent::Playground(PlaygroundEvent::SelectPlaygroundTool(None))
-        }
-    })
-    .width(Length::Fill)
-    .placeholder(lang.tr("Choose a tool to test…"))
-    .text_size(13)
-    .menu_width(300.0)
-    .item_is_header(move |i| header_flags.get(i).copied().unwrap_or(false))
-    .item_indent(16.0)
-    .header_font(super::BOLD)
-    .style(secondary_dropdown_style)
-    .boxed();
-
-    let selected_tool = state
-        .playground_selected_index
-        .and_then(|i| state.playground_tools.get(i));
-
-    let tool_detail: Element<_> = if let Some(info) = selected_tool {
-        // Parse parameter definitions from schema.
-        let params = extract_params(&info.schema_raw);
-
-        // Tool description
-        let desc = if info.description.is_empty() {
-            text(lang.tr("(no description)"))
-                .size(13)
-                .color(color_muted())
-        } else {
-            text(info.description.clone())
-                .size(13)
-                .color(color_text_strong())
-                .wrapping(Wrapping::Word)
-        };
-
-        let desc_row = row![
-            text(lang.tr("Description:"))
-                .size(13)
-                .color(color_muted())
-                .width(80),
-            desc,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Start);
-
-        // Parameter form fields
-        let param_section: Element<_> = if params.is_empty() {
-            container(
-                text(lang.tr("This tool takes no parameters."))
-                    .size(13)
-                    .color(color_muted()),
-            )
-            .style(form_card_style)
-            .padding(12)
-            .width(Length::Fill)
-            .boxed()
-        } else {
-            let param_label = text(lang.tr("Parameters:"))
-                .size(13)
-                .color(color_text_strong());
-
-            let fields: Vec<Element<'_, SettingsEvent>> = params
-                .iter()
-                .map(|p| {
-                    let p_name = p.name.clone();
-                    let p_type = p.param_type.clone();
-                    let p_desc = p.description.clone();
-
-                    let current_value = state
-                        .playground_param_values
-                        .get(&p_name)
-                        .cloned()
-                        .unwrap_or_default();
-
-                    let field =
-                        render_param_field(p, &current_value, &state.playground_array_drafts, lang);
-
-                    let type_badge = text(format!("[{}]", p_type)).size(11).color(color_muted());
-
-                    let mut col = column![
-                        row![
-                            text(p_name).size(13).color(color_text_strong()).width(120),
-                            type_badge,
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(2);
-
-                    if !p_desc.is_empty() {
-                        col = col.push(param_note(p_desc));
-                    }
-                    if !p.enum_values.is_empty() {
-                        let allowed = format!(
-                            "{} {}",
-                            lang.tr("Allowed values:"),
-                            p.enum_values.join(" · ")
-                        );
-                        col = col.push(param_note(allowed));
-                    }
-                    col = col.push(field);
-
-                    container(col).padding(8).width(Length::Fill).boxed()
-                })
-                .collect();
-
-            column![param_label, column(fields).spacing(6)]
-                .spacing(8)
-                .boxed()
-        };
-
-        // Execute / Cancel buttons
-        let exec_row: Element<_> = if state.playground_running {
-            row![
-                button(text(lang.tr("⏳ Running…")).size(13)).style(secondary_button),
-                button(text(lang.tr("✕ Cancel")).size(13))
-                    .style(secondary_button)
-                    .on_press(SettingsEvent::Playground(
-                        PlaygroundEvent::CancelPlaygroundTool,
-                    )),
-            ]
-            .spacing(8)
-            .boxed()
-        } else {
-            row![
-                button(text(lang.tr("▶ Execute")).size(13))
-                    .style(primary_button)
-                    .on_press(SettingsEvent::Playground(
-                        PlaygroundEvent::ExecutePlaygroundTool,
-                    )),
-                iced::widget::Space::new().width(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .boxed()
-        };
-
-        // Result area
-        let result_widget = render_result_widget(state);
-
-        let result_label = text(lang.tr("Result:")).size(13).color(color_text_strong());
-
-        column![
-            desc_row,
-            param_section,
-            exec_row,
-            result_label,
-            result_widget,
-        ]
-        .spacing(10)
-        .boxed()
-    } else {
-        container(
-            text(lang.tr(
-                "Select a tool from the list above to see its description and test it with custom arguments.",
-            ))
-            .size(13)
-            .color(color_muted())
-            .wrapping(Wrapping::Word),
-        )
-        .style(form_card_style)
-        .padding(16)
-        .width(Length::Fill)
-        .boxed()
-    };
-
-    column![
-        text(lang.tr("Tool Playground"))
-            .size(16)
-            .font(super::BOLD)
-            .color(color_accent()),
-        text(lang.tr("Select a tool, fill in parameters, and execute it directly."))
-            .size(12)
-            .color(color_muted()),
-        selector,
-        tool_detail,
-    ]
-    .spacing(12)
-    .boxed()
+    GroupBox::new()
+        .id(format!("settings-playground-param-{}", p.name))
+        .outline()
+        .w_full()
+        .child(col)
+        .into_any_element()
 }
 
 /// Build [`ToolInfo`] snapshots from the live tool registry for the playground,
@@ -758,9 +675,14 @@ pub(super) fn update(state: &mut SettingsState, event: PlaygroundEvent) {
                 && index < state.playground_tools.len()
             {
                 state.playground_selected_index = Some(index);
+                // Cancel any in-flight execution and invalidate its result so it
+                // cannot land on the newly selected tool.
+                state.reset_playground_cancel();
+                state.playground_generation = state.playground_generation.wrapping_add(1);
                 // Reset param values when switching tools.
                 state.playground_param_values.clear();
                 state.playground_array_drafts.clear();
+                state.array_item_row_uids.clear();
                 state.playground_result = None;
                 state.playground_running = false;
             }
@@ -783,7 +705,27 @@ pub(super) fn update(state: &mut SettingsState, event: PlaygroundEvent) {
                     items.remove(index);
                 }
             });
+            // Shift remaining raw drafts down with their items so other rows keep
+            // their in-progress text and bound input state.
+            let old_drafts: Vec<(usize, String)> = state
+                .playground_array_drafts
+                .iter()
+                .filter(|((param, _), _)| param == &name)
+                .map(|((_, i), text)| (*i, text.clone()))
+                .collect();
             state.clear_array_drafts(&name);
+            for (i, text) in old_drafts {
+                if i < index {
+                    state
+                        .playground_array_drafts
+                        .insert((name.clone(), i), text);
+                } else if i > index {
+                    state
+                        .playground_array_drafts
+                        .insert((name.clone(), i - 1), text);
+                }
+            }
+            super::fields::remove_row_uid(&mut state.array_item_row_uids, &name, index);
         }
         PlaygroundEvent::EditPlaygroundArrayItem(name, index, value, items_type) => {
             // Remember raw text so the input shows exactly what was typed.

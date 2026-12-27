@@ -1,29 +1,29 @@
 use std::sync::LazyLock;
 
-use super::{
-    NEW_LABEL_INPUT_ID, NEW_MODEL_ID_INPUT_ID, NEW_PROVIDER_NAME_INPUT_ID, SettingsEvent,
-    SettingsState, SettingsTab, card_rule, delete_button_style, field_row, form_card_style, hint,
-    label_col, section_header, section_title, sub_card_style,
-};
-use crate::views::styles::{primary_button, secondary_button, styled_pick_list};
-use crate::views::theme::{
-    color_accent, color_border, color_card, color_danger_text, color_muted, color_selection,
-    color_surface, color_text_strong,
-};
-use crate::widgets::scoped_scrollable::scrollable;
-use crabot::i18n::Lang;
+use super::{SettingsEvent, SettingsState, SettingsTab, input_field, settings_event_message};
+use crate::app_view::{AppView, Bindings, FieldKey, ModelParamKind, SelectKey};
+use crate::widgets::{dispatch_deferred, on_bool_message, on_message};
 use crabot::model::{Cost, Model, currency_symbol};
 use crabot::model_database::ModelDatabase;
 use genai::adapter::AdapterKind;
-use iced::{
-    Alignment, Border, Color, Element, Length, Widget as _, mouse,
-    widget::{
-        PickList, Row, button, checkbox, column, container, mouse_area, row,
-        scrollable::{Direction, Scrollbar},
-        text,
-        text::Wrapping,
-        text_input, toggler,
-    },
+use gpui_kit::AppContext as _;
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::form::Field;
+use gpui_kit::component::group_box::GroupBox;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::{
+    AnyElement, App as GpuiApp, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 
 // Adapters that need a special auth flow (GCP/AWS/OAuth) and cannot run on a
@@ -32,7 +32,7 @@ const API_TYPES_EXCLUDED: &[&str] = &["vertex", "github_copilot", "bedrock_sigv4
 
 /// Provider-form API-type choices, derived from genai's registry so new
 /// adapters show up without a second list to maintain.
-static API_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+pub(crate) static API_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     AdapterKind::all()
         .iter()
         .map(AdapterKind::as_lower_str)
@@ -89,12 +89,8 @@ pub(crate) enum ModelsEvent {
     NewLabelName(String),
     /// Confirm the new-label input (Enter or focus loss).
     AddLabel,
-    /// Begin dragging the label capsule at the given index.
-    LabelDragStart(usize),
-    /// Cursor entered the capsule at the given index mid-drag.
-    LabelDragEnter(usize),
-    /// End the capsule drag, saving if the order changed.
-    LabelDragEnd,
+    /// Move a label from its current position to another label's position.
+    MoveLabelByName(String, String),
     /// Result of a focus check on the new-label input; `false` means the
     /// input lost focus and the pending label should be confirmed.
     LabelInputFocus(bool),
@@ -212,44 +208,6 @@ fn can_fetch_models(state: &SettingsState) -> bool {
     !state.provider_base_url.trim().is_empty()
 }
 
-/// Compact action button with a single-line label.
-fn action_button(
-    label: &'static str,
-    style: fn(&iced::Theme, button::Status) -> button::Style,
-    on_press: Option<SettingsEvent>,
-) -> Element<'static, SettingsEvent> {
-    button(text(label).size(12).wrapping(Wrapping::None))
-        .padding([3, 10])
-        .style(style)
-        .on_press_maybe(on_press)
-        .boxed()
-}
-
-/// Stack an optional error message under a body element.
-fn with_error<'a>(
-    body: Element<'a, SettingsEvent>,
-    error: Option<&'a str>,
-) -> Element<'a, SettingsEvent> {
-    let mut items = vec![body];
-    if let Some(err) = error {
-        items.push(text(err).size(11).color(color_danger_text()).boxed());
-    }
-    column(items).spacing(4).width(Length::Fill).boxed()
-}
-
-/// Height of the empty detail hint card, roughly matching a short model list.
-const MODEL_PLACEHOLDER_HEIGHT: f32 = 130.0;
-
-/// Maximum height of the model list before it scrolls; short lists hug their rows.
-const MODEL_LIST_MAX_HEIGHT: f32 = 220.0;
-
-/// List and detail panes share the row in a 2:3 ratio.
-const MODEL_LIST_WIDTH: Length = Length::FillPortion(2);
-const MODEL_DETAIL_WIDTH: Length = Length::FillPortion(3);
-
-/// Rows visible in the model list; longer lists show the search box.
-const MODEL_LIST_SCROLL_ROWS: usize = 9;
-
 /// IDs shown: checked models first, then unchecked, then fetched.
 fn display_model_ids(state: &SettingsState) -> Vec<&str> {
     let mut ids: Vec<&str> = provider_models(state)
@@ -339,19 +297,8 @@ fn active_offer<'a>(state: &SettingsState, model: &'a Model) -> &'a Cost {
 }
 
 /// Pricing offers known for a model ID; empty for unknown (custom) IDs.
-fn offers_for<'a>(state: &'a SettingsState, id: &str) -> &'a [Cost] {
+pub(crate) fn offers_for<'a>(state: &'a SettingsState, id: &str) -> &'a [Cost] {
     state.model_db.get(id).map_or(&[], |m| m.offers.as_slice())
-}
-
-/// Pick list of a model's pricing offers, wired to [`ModelsEvent::SelectOfferSource`].
-fn offer_picker(
-    offers: &[Cost],
-    selected: Option<String>,
-) -> PickList<'static, String, Vec<String>, String, SettingsEvent> {
-    let sources: Vec<String> = offers.iter().map(|o| o.source.clone()).collect();
-    styled_pick_list(sources, selected, |src| {
-        SettingsEvent::Models(ModelsEvent::SelectOfferSource(src))
-    })
 }
 
 /// Whether two costs carry the same prices and currency.
@@ -365,7 +312,7 @@ fn same_prices(a: &Cost, b: &Cost) -> bool {
 
 /// The offer behind a model's prices: the one named by `cost.source` when its
 /// prices match, else any offer with the same prices; `None` means custom.
-fn current_offer<'a>(offers: &'a [Cost], cost: &Cost) -> Option<&'a Cost> {
+pub(crate) fn current_offer<'a>(offers: &'a [Cost], cost: &Cost) -> Option<&'a Cost> {
     offers
         .iter()
         .find(|o| o.source == cost.source && same_prices(o, cost))
@@ -491,581 +438,448 @@ fn add_manual_model(state: &mut SettingsState) {
     }
 }
 
-// ── Provider entry for pick list ──────────────────────────────────
+// ── GPUI view helpers ───────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq)]
-struct ProviderPickEntry {
-    id: String,
-    name: String,
+fn param_input(kind: ModelParamKind, label: &str, bindings: &Bindings) -> Option<Input> {
+    super::settings_input(&FieldKey::ModelParam(kind), bindings, label)
 }
 
-impl std::fmt::Display for ProviderPickEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name)
-    }
+fn error_alert(id: &'static str, message: &str) -> Alert {
+    Alert::error(id, message.to_string())
 }
 
 // ── Provider section ────────────────────────────────────────────────
 
-pub(super) fn provider_tab_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+fn provider_section(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> GroupBox {
     let lang = state.language;
-    let entries: Vec<ProviderPickEntry> = state
-        .working_models
-        .providers
-        .iter()
-        .map(|(id, p)| ProviderPickEntry {
-            id: id.clone(),
-            name: p.name.clone(),
-        })
-        .collect();
+    let mut provider_tabs = h_flex().w_full().flex_wrap().gap_2().items_center();
+    for (idx, (id, p)) in state.working_models.providers.iter().enumerate() {
+        provider_tabs = provider_tabs.child(
+            Button::new(("settings-provider-btn", idx))
+                .small()
+                .selected(state.selected_provider_id == *id)
+                .label(p.name.clone())
+                .on_click(on_message(
+                    root,
+                    settings_event_message(ModelsEvent::SelectProvider(id.clone())),
+                )),
+        );
+    }
 
-    let selected = entries
-        .iter()
-        .find(|e| e.id == state.selected_provider_id)
-        .cloned();
-
-    let picker = styled_pick_list(entries, selected, |e: ProviderPickEntry| {
-        SettingsEvent::Models(ModelsEvent::SelectProvider(e.id))
-    })
-    .width(Length::Fill);
+    let mut header_actions = h_flex().gap_2().items_center().child(
+        Button::new("settings-provider-new")
+            .small()
+            .label(lang.tr("New"))
+            .on_click(on_message(
+                root,
+                settings_event_message(ModelsEvent::NewProvider),
+            )),
+    );
+    if state.is_new_provider {
+        header_actions = header_actions.child(
+            Button::new("settings-provider-cancel")
+                .small()
+                .label(lang.tr("Cancel"))
+                .on_click(on_message(
+                    root,
+                    settings_event_message(ModelsEvent::CancelNewProvider),
+                )),
+        );
+    } else if !state.selected_provider_id.is_empty() {
+        header_actions = header_actions.child(
+            Button::new("settings-provider-delete")
+                .small()
+                .danger()
+                .label(lang.tr("Delete"))
+                .on_click(on_message(
+                    root,
+                    settings_event_message(ModelsEvent::DeleteProvider(
+                        state.selected_provider_id.clone(),
+                    )),
+                )),
+        );
+    }
 
     let is_editing = !state.selected_provider_id.is_empty() || state.is_new_provider;
+    let mut body = v_flex()
+        .w_full()
+        .gap_3()
+        .child(provider_tabs)
+        .child(h_flex().w_full().justify_end().child(header_actions));
 
-    let form: Element<_> = if is_editing {
-        let selected_api_type = API_TYPES
-            .iter()
-            .find(|&&t| t == state.provider_api_type)
-            .copied();
+    if !is_editing {
+        body = body.child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(Label::new(
+                    lang.tr("Select a provider to edit, or create a new one."),
+                )),
+        );
+        return GroupBox::new()
+            .id("settings-provider-section")
+            .title(lang.tr("Model Providers"))
+            .child(body);
+    }
 
-        const AUTH_TYPES: &[&str] = &["apiKey", "none"];
-        let selected_auth = AUTH_TYPES
-            .iter()
-            .find(|&&t| t == state.provider_auth)
-            .copied();
-
-        let mut form_body = column![
-            field_row(
-                lang.tr("Name"),
-                &state.provider_name,
-                lang.tr("Provider name"),
-                false,
-                Some(NEW_PROVIDER_NAME_INPUT_ID),
-                None,
-                move |v| SettingsEvent::Models(ModelsEvent::EditProviderName(v)),
-            ),
-            field_row(
-                lang.tr("Base URL"),
-                &state.provider_base_url,
-                lang.tr("Base URL of the provider"),
-                false,
-                None,
-                None,
-                move |v| SettingsEvent::Models(ModelsEvent::EditProviderBaseUrl(v)),
-            ),
-            {
-                row![
-                    label_col(lang.tr("API Type")),
-                    styled_pick_list(API_TYPES.as_slice(), selected_api_type, |v| {
-                        SettingsEvent::Models(ModelsEvent::EditProviderApiType(v.to_string()))
-                    })
-                    .width(Length::Fill),
-                    container(text(lang.tr("Auth Type")).size(14)).padding(iced::padding::left(12)),
-                    styled_pick_list(AUTH_TYPES, selected_auth, |v| {
-                        SettingsEvent::Models(ModelsEvent::EditProviderAuth(v.to_string()))
-                    })
-                    .width(Length::Fill),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-            },
-            api_key_row(state),
-        ]
-        .spacing(12);
-
-        // Extra Body and Headers stay hidden until "More" is clicked.
-        if state.provider_advanced {
-            form_body = form_body
-                .push(field_row(
-                    lang.tr("Extra Body (JSON)"),
-                    &state.provider_extra_body,
-                    lang.tr("Extra request body merged into every request"),
-                    false,
-                    None,
-                    None,
-                    move |v| SettingsEvent::Models(ModelsEvent::EditProviderExtraBody(v)),
-                ))
-                .push(field_row(
-                    lang.tr("Headers (JSON)"),
-                    &state.provider_headers,
-                    lang.tr("Extra HTTP headers, e.g. {\"X-Foo\":\"bar\"}"),
-                    false,
-                    None,
-                    None,
-                    move |v| SettingsEvent::Models(ModelsEvent::EditProviderHeaders(v)),
-                ));
-        }
-
-        form_body = form_body.push(strict_mode_row(state));
-
-        // Invalid JSON keeps the stored value; say so instead of showing "Saved".
-        let form_body = match &state.provider_form_error {
-            Some(message) => form_body.push(form_error_row(message, lang)),
-            None => form_body,
-        };
-        let form_body = form_body.push(card_rule()).push(models_section_view(state));
-
-        container(form_body)
-            .padding(16)
-            .style(form_card_style)
-            .width(Length::Fill)
-            .boxed()
-    } else {
-        column![
-            text(lang.tr("Select a provider to edit, or create a new one."))
-                .size(13)
-                .color(color_muted()),
-            iced::widget::Space::new().height(Length::Fill),
-            button(text(lang.tr("New")))
-                .style(crate::views::styles::primary_button)
-                .on_press(SettingsEvent::Models(ModelsEvent::NewProvider)),
-        ]
-        .spacing(12)
-        .align_x(Alignment::Center)
-        .width(Length::Fill)
-        .boxed()
-    };
-
-    let action_button: Element<'_, SettingsEvent> = if state.is_new_provider {
-        button(text(lang.tr("Cancel")))
-            .style(crate::views::styles::secondary_button)
-            .on_press(SettingsEvent::Models(ModelsEvent::CancelNewProvider))
-            .boxed()
-    } else if !state.selected_provider_id.is_empty() {
-        button(text(lang.tr("Delete")))
-            .style(|theme: &iced::Theme, status| {
-                let mut s = crate::views::styles::secondary_button(theme, status);
-                s.text_color = color_danger_text();
-                s
-            })
-            .on_press(SettingsEvent::Models(ModelsEvent::DeleteProvider(
-                state.selected_provider_id.clone(),
-            )))
-            .boxed()
-    } else {
-        iced::widget::Space::new().width(0).boxed()
-    };
-
-    column![
-        row![
-            section_header(lang.tr("Model Providers")),
-            picker,
-            row![
-                button(text(lang.tr("New")))
-                    .style(crate::views::styles::primary_button)
-                    .on_press(SettingsEvent::Models(ModelsEvent::NewProvider)),
-                action_button,
-            ]
-            .spacing(8),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        form,
-    ]
-    .spacing(12)
-    .boxed()
-}
-
-// ── Label section ──────────────────────────────────────────────────
-
-/// Inline validation message for the provider form's JSON fields.
-fn form_error_row<'a>(message: &'a str, lang: Lang) -> Element<'a, SettingsEvent> {
-    text(lang.tr(message))
-        .size(12)
-        .color(color_danger_text())
-        .boxed()
-}
-
-/// Labels are shown as draggable capsules on a single (scrollable) row.
-/// The trailing "+" capsule opens a blank input capsule; the new label is
-/// confirmed with Enter or when the input loses focus.
-pub(super) fn label_tab_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let header = section_header(lang.tr("Model Labels"));
-
-    let dragging = state.dragging_label();
-
-    let mut chips: Vec<Element<'a, SettingsEvent>> = state
-        .working_models
-        .models
-        .keys()
-        .enumerate()
-        .map(|(i, name)| {
-            let chip = container(
-                row![
-                    text(name).size(13),
-                    button(text("✕").size(10))
-                        .padding(0)
-                        .style(delete_button_style)
-                        .on_press(SettingsEvent::Models(ModelsEvent::DeleteLabel(
-                            name.clone(),
-                        ))),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 12])
-            .style(chip_style(dragging == Some(i)));
-
-            mouse_area(chip)
-                .on_press(SettingsEvent::Models(ModelsEvent::LabelDragStart(i)))
-                .on_enter(SettingsEvent::Models(ModelsEvent::LabelDragEnter(i)))
-                .interaction(if dragging.is_some() {
-                    mouse::Interaction::Grabbing
-                } else {
-                    mouse::Interaction::Grab
-                })
-                .boxed()
-        })
-        .collect();
-
-    if chips.is_empty() && !state.is_adding_label() {
-        chips.push(
-            text(lang.tr("No labels yet. Click + to add one."))
-                .size(13)
-                .color(color_muted())
-                .boxed(),
+    let mut form = v_flex().w_full().gap_3();
+    if let Some(input) = super::settings_input(&FieldKey::ProviderName, bindings, lang.tr("Name")) {
+        form = form.child(
+            Field::new()
+                .label(lang.tr("Name").to_string())
+                .child(input.w_full()),
+        );
+    }
+    if let Some(input) =
+        super::settings_input(&FieldKey::ProviderBaseUrl, bindings, lang.tr("Base URL"))
+    {
+        form = form.child(
+            Field::new()
+                .label(lang.tr("Base URL").to_string())
+                .child(input.w_full()),
         );
     }
 
-    if state.is_adding_label() {
-        chips.push(
-            text_input(lang.tr("Label name"), &state.new_label_name)
-                .id(NEW_LABEL_INPUT_ID)
-                .on_input(move |v| SettingsEvent::Models(ModelsEvent::NewLabelName(v)))
-                .on_submit(SettingsEvent::Models(ModelsEvent::AddLabel))
-                .size(13)
-                .padding([5, 12])
-                .width(140)
-                .style(chip_input_style)
-                .boxed(),
-        );
-    } else {
-        chips.push(
-            mouse_area(
-                container(text("+").size(13).color(color_accent()))
-                    .padding([5, 12])
-                    .style(add_chip_style),
-            )
-            .on_press(SettingsEvent::Models(ModelsEvent::StartAddLabel))
-            .boxed(),
-        );
+    let mut type_row = h_flex().w_full().gap_3().items_start();
+    let mut api_cell = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(Label::new(lang.tr("API Type")));
+    if let Some(select) = super::settings_select(&SelectKey::ProviderApiType, bindings) {
+        api_cell = api_cell.child(select);
     }
-
-    let labels_section = scrollable(row(chips).spacing(8).align_y(Alignment::Center))
-        .direction(Direction::Horizontal(Scrollbar::default()))
-        .width(Length::Fill);
-
-    let hint = text(lang.tr("Drag labels to reorder · Click + to add a new label"))
-        .size(12)
-        .color(color_muted());
-    column![
-        header,
-        container(column![labels_section, hint].spacing(6))
-            .padding([10, 12])
-            .style(form_card_style)
-            .width(Length::Fill)
-    ]
-    .spacing(8)
-    .boxed()
-}
-
-// ── Capsule styles ────────────────────────────────────────────────
-
-/// Filled capsule for an existing label; the border highlights while dragged.
-fn chip_style(dragged: bool) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_: &iced::Theme| container::Style {
-        background: Some(color_surface().into()),
-        border: Border::default().rounded(999).width(1).color(if dragged {
-            color_accent()
-        } else {
-            color_border()
-        }),
-        ..container::Style::default()
+    let mut auth_cell = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(Label::new(lang.tr("Auth Type")));
+    if let Some(select) = super::settings_select(&SelectKey::ProviderAuth, bindings) {
+        auth_cell = auth_cell.child(select);
     }
-}
+    type_row = type_row.child(api_cell).child(auth_cell);
+    form = form.child(type_row);
 
-/// Outlined "+" capsule that starts a new label.
-fn add_chip_style(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(color_card().into()),
-        border: Border::default()
-            .rounded(999)
-            .width(1)
-            .color(color_accent()),
-        ..container::Style::default()
-    }
-}
-
-/// Capsule-shaped style for the new-label text input.
-fn chip_input_style(_theme: &iced::Theme, _status: text_input::Status) -> text_input::Style {
-    text_input::Style {
-        background: color_card().into(),
-        border: Border::default()
-            .rounded(999)
-            .width(1)
-            .color(color_accent()),
-        placeholder: color_muted(),
-        value: color_text_strong(),
-        selection: color_selection(),
-    }
-}
-
-// ── Form helpers ──────────────────────────────────────────────────
-
-/// API Key input row with a trailing "More"/"Less" button that expands or
-/// collapses the advanced provider fields (extra body, headers).
-fn api_key_row<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let input = text_input(
-        lang.tr("API Key or its enviroment variable name"),
-        &state.provider_api_key,
-    )
-    .width(Length::Fill)
-    .padding(4)
-    .size(13)
-    .on_input(|v| SettingsEvent::Models(ModelsEvent::EditProviderApiKey(v)));
-
-    let toggle_label = if state.provider_advanced {
+    let more_label = if state.provider_advanced {
         lang.tr("Less")
     } else {
         lang.tr("More")
     };
-    let more = action_button(
-        toggle_label,
-        secondary_button,
-        Some(SettingsEvent::Models(ModelsEvent::ToggleProviderAdvanced)),
+    let mut api_key_input = h_flex().flex_1().min_w_0();
+    if let Some(entity) = bindings.input(&FieldKey::ProviderApiKey) {
+        api_key_input = api_key_input.child(Input::new(&entity).small().mask_toggle().w_full());
+    }
+    form = form.child(
+        Field::new().label(lang.tr("API Key").to_string()).child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(api_key_input)
+                .child(
+                    Button::new("settings-provider-more")
+                        .small()
+                        .label(more_label)
+                        .on_click(on_message(
+                            root,
+                            settings_event_message(ModelsEvent::ToggleProviderAdvanced),
+                        )),
+                ),
+        ),
     );
 
-    row![label_col(lang.tr("API Key")), input, more]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .boxed()
+    if state.provider_advanced {
+        if let Some(ta) = super::settings_textarea(
+            &FieldKey::ProviderExtraBody,
+            bindings,
+            lang.tr("Extra Body (JSON)"),
+        ) {
+            form = form.child(
+                Field::new()
+                    .label(lang.tr("Extra Body (JSON)").to_string())
+                    .child(ta.w_full().h(px(90.0))),
+            );
+        }
+        if let Some(ta) = super::settings_textarea(
+            &FieldKey::ProviderHeaders,
+            bindings,
+            lang.tr("Headers (JSON)"),
+        ) {
+            form = form.child(
+                Field::new()
+                    .label(lang.tr("Headers (JSON)").to_string())
+                    .child(ta.w_full().h(px(90.0))),
+            );
+        }
+    }
+
+    form = form.child(
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(Label::new(lang.tr("Strict Mode")))
+                    .child(
+                        Checkbox::new("settings-provider-strict")
+                            .label(lang.tr("Strict Mode"))
+                            .checked(state.provider_strict_mode)
+                            .on_change(on_bool_message(root, |checked| {
+                                settings_event_message(ModelsEvent::ToggleProviderStrictMode(
+                                    checked,
+                                ))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Label::new(lang.tr(
+                        "Strict tool parameter schemas; disable if a provider rejects tools.",
+                    ))),
+            ),
+    );
+
+    if let Some(message) = &state.provider_form_error {
+        form = form.child(error_alert("provider-form-error", lang.tr(message)));
+    }
+
+    form = form
+        .child(Separator::horizontal())
+        .child(models_section(state, root, bindings, cx));
+
+    GroupBox::new()
+        .id("settings-provider-section")
+        .title(lang.tr("Model Providers"))
+        .child(body.child(form))
 }
 
-/// Strict-mode switch with an inline hint instead of a bare checkbox row.
-fn strict_mode_row<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    row![
-        label_col(lang.tr("Strict Mode")),
-        toggler(state.provider_strict_mode)
-            .size(16)
-            .on_toggle(|v| SettingsEvent::Models(ModelsEvent::ToggleProviderStrictMode(v)))
-            .style(crate::views::primary_toggler),
-        hint(lang.tr("Strict tool parameter schemas; disable if a provider rejects tools.")),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .boxed()
-}
+// ── Models section ──────────────────────────────────────────────────
 
-/// Inline editor that adds a model by typing its ID; Enter or Add commits.
-fn manual_add_editor<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+fn manual_add_editor(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
     let lang = state.language;
-    // Committing needs an ID; a new provider also needs a name first.
     let can_commit = !state.new_model_id.trim().is_empty() && provider_named(state);
-
-    let input = text_input(lang.tr("Model ID"), &state.new_model_id)
-        .id(NEW_MODEL_ID_INPUT_ID)
-        .font(iced::Font::MONOSPACE)
-        .size(12)
-        .padding([2, 6])
-        .width(Length::Fill)
-        .on_input(|v| SettingsEvent::Models(ModelsEvent::EditNewModelId(v)))
-        .on_submit_maybe(can_commit.then_some(SettingsEvent::Models(ModelsEvent::AddModel)));
-
-    let actions = row![
-        action_button(
-            lang.tr("Add Model"),
-            primary_button,
-            can_commit.then_some(SettingsEvent::Models(ModelsEvent::AddModel)),
-        ),
-        action_button(
-            lang.tr("Cancel"),
-            secondary_button,
-            Some(SettingsEvent::Models(ModelsEvent::CancelAddModel)),
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    with_error(
-        column![input, actions]
-            .spacing(4)
-            .width(Length::Fill)
-            .boxed(),
-        state.model_add_error.as_deref(),
-    )
+    let mut col = v_flex().w_full().gap_2();
+    if let Some(input) = super::settings_input(&FieldKey::NewModelId, bindings, lang.tr("Model ID"))
+    {
+        col = col.child(input.w_full());
+    }
+    col = col.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("settings-manual-model-add")
+                    .small()
+                    .primary()
+                    .label(lang.tr("Add Model"))
+                    .disabled(!can_commit)
+                    .on_click(on_message(
+                        root,
+                        settings_event_message(ModelsEvent::AddModel),
+                    )),
+            )
+            .child(
+                Button::new("settings-manual-model-cancel")
+                    .small()
+                    .label(lang.tr("Cancel"))
+                    .on_click(on_message(
+                        root,
+                        settings_event_message(ModelsEvent::CancelAddModel),
+                    )),
+            ),
+    );
+    if let Some(err) = &state.model_add_error {
+        col = col.child(error_alert("model-add-error", err));
+    }
+    col.into_any_element()
 }
 
-/// One checkbox + model ID row in the model list.
-fn model_row(state: &SettingsState, id: &str) -> Element<'static, SettingsEvent> {
+fn model_row(
+    state: &SettingsState,
+    id: &str,
+    idx: usize,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
     let checked = provider_models(state).is_some_and(|ms| ms.iter().any(|m| m.id == id));
     let is_selected = state.selected_model_id.as_deref() == Some(id);
-    let id = id.to_string();
+    let toggle_id = id.to_string();
+    let detail_id = id.to_string();
 
-    let mut cb = checkbox(checked).style(crate::views::primary_checkbox);
+    let mut cb = Checkbox::new(("model-check", idx))
+        .checked(checked)
+        .accessibility_label(id.to_string())
+        .disabled(!provider_named(state));
     if provider_named(state) {
-        let toggle_id = id.clone();
-        cb = cb.on_toggle(move |v| {
-            SettingsEvent::Models(ModelsEvent::ToggleModel(toggle_id.clone(), v))
-        });
+        cb = cb.on_change(on_bool_message(root, move |v| {
+            settings_event_message(ModelsEvent::ToggleModel(toggle_id.clone(), v))
+        }));
     }
 
-    let id_cell = mouse_area(
-        container(text(id.clone()).size(12).wrapping(Wrapping::None))
-            .padding([3, 6])
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_: &iced::Theme| {
-                let accent = color_accent();
-                container::Style {
-                    background: is_selected.then(|| accent.scale_alpha(0.12).into()),
-                    border: Border::default().rounded(4).width(1).color(if is_selected {
-                        accent.scale_alpha(0.3)
-                    } else {
-                        Color::TRANSPARENT
-                    }),
-                    ..container::Style::default()
-                }
-            }),
-    )
-    .on_press(SettingsEvent::Models(ModelsEvent::SelectModelDetail(id)));
-
-    container(
-        row![cb, id_cell]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-    )
-    .padding([2, 4])
-    .width(Length::Fill)
-    .boxed()
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .child(cb)
+        .child(
+            div().flex_1().min_w_0().child(
+                Button::new(("model-detail-btn", idx))
+                    .ghost()
+                    .small()
+                    .selected(is_selected)
+                    .label(id.to_string())
+                    .on_click(on_message(
+                        root,
+                        settings_event_message(ModelsEvent::SelectModelDetail(detail_id)),
+                    )),
+            ),
+        )
+        .into_any_element()
 }
 
-/// Left-hand card: optional search, scrollable rows, and the add/refresh footer.
-fn model_list_card<'a>(
-    state: &'a SettingsState,
-    total_count: usize,
+fn model_list_card(
+    state: &SettingsState,
     display_ids: &[&str],
-) -> Element<'a, SettingsEvent> {
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    let mut items: Vec<Element<'a, SettingsEvent>> = Vec::new();
-
-    // Keep search visible so an empty filter result can be cleared.
-    if !state.model_filter.is_empty() || total_count > MODEL_LIST_SCROLL_ROWS {
-        let search = text_input(lang.tr("Search models…"), &state.model_search)
-            .on_input(|v| SettingsEvent::Models(ModelsEvent::EditModelSearch(v)))
-            .on_submit(SettingsEvent::Models(ModelsEvent::ApplyModelFilter))
-            .size(12)
-            .padding([3, 8])
-            .width(Length::Fill);
-        items.push(container(search).padding([6, 8]).boxed());
-        items.push(card_rule());
+    let mut list_col = v_flex().w_full().gap_1();
+    if display_ids.is_empty() {
+        list_col = list_col.child(
+            div()
+                .p_2()
+                .text_color(cx.theme().muted_foreground)
+                .child(Label::new(lang.tr("No models match the search filter."))),
+        );
+    } else {
+        for (idx, &id) in display_ids.iter().enumerate() {
+            list_col = list_col.child(model_row(state, id, idx, root));
+        }
     }
 
-    let rows_view: Element<'_, SettingsEvent> = if display_ids.is_empty() {
-        container(
-            text(lang.tr("No models match the search filter."))
-                .size(11)
-                .color(color_muted()),
-        )
-        .padding([8, 4])
-        .width(Length::Fill)
-        .boxed()
+    let footer: AnyElement = if state.adding_model {
+        manual_add_editor(state, root, bindings)
     } else {
-        let rows: Vec<Element<'_, SettingsEvent>> =
-            display_ids.iter().map(|&id| model_row(state, id)).collect();
-        column(rows).spacing(1).width(Length::Fill).boxed()
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("settings-start-add-model")
+                    .small()
+                    .label(lang.tr("+ Add Model"))
+                    .disabled(!provider_named(state))
+                    .on_click(on_message(
+                        root,
+                        settings_event_message(ModelsEvent::StartAddModel),
+                    )),
+            )
+            .into_any_element()
     };
 
-    items.push(
-        container(
-            scrollable(rows_view)
-                .height(Length::Fit.max(MODEL_LIST_MAX_HEIGHT))
-                .width(Length::Fill),
-        )
-        .padding([4, 6])
-        .width(Length::Fill)
-        .boxed(),
-    );
-    items.push(card_rule());
-
-    let footer: Element<'a, SettingsEvent> = if state.adding_model {
-        manual_add_editor(state)
-    } else {
-        row![
-            action_button(
-                lang.tr("+ Add Model"),
-                secondary_button,
-                provider_named(state).then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
-            ),
-            action_button(
-                lang.tr("Refresh List"),
-                secondary_button,
-                can_fetch_models(state)
-                    .then_some(SettingsEvent::Models(ModelsEvent::RefreshModels)),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .boxed()
-    };
-    items.push(
-        container(with_error(footer, state.models_fetch_error.as_deref()))
-            .padding([6, 8])
-            .width(Length::Fill)
-            .boxed(),
-    );
-
-    container(column(items).spacing(0).width(Length::Fill))
-        .width(MODEL_LIST_WIDTH)
-        .style(sub_card_style)
-        .boxed()
+    let list_scroll = div()
+        .id("models-list-scroll")
+        .w_full()
+        .max_h(px(260.0))
+        .overflow_y_scroll()
+        .child(list_col);
+    let mut card = v_flex()
+        .w_full()
+        .gap_2()
+        .child(list_scroll)
+        .child(Separator::horizontal())
+        .child(footer);
+    if let Some(err) = &state.models_fetch_error {
+        card = card.child(error_alert("models-fetch-error", err));
+    }
+    card.into_any_element()
 }
 
-/// Renders the models section with the model list card and detail panel.
-fn models_section_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
+fn models_section(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> AnyElement {
     let lang = state.language;
-    // All IDs, narrowed by the applied filter when set.
     let all_ids = display_model_ids(state);
 
-    let body: Element<'_, SettingsEvent> = if state.fetching_models {
-        text(lang.tr("Loading models…"))
-            .size(12)
-            .color(color_muted())
-            .boxed()
+    let header = h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .child(Label::new(lang.tr("Models")).font_weight(gpui_kit::FontWeight::BOLD));
+    let mut search_row = h_flex().w_full().gap_2().items_center().child(
+        Button::new("settings-refresh-models")
+            .small()
+            .label(lang.tr("Refresh List"))
+            .loading(state.fetching_models)
+            .disabled(!can_fetch_models(state))
+            .on_click(on_message(
+                root,
+                settings_event_message(ModelsEvent::RefreshModels),
+            )),
+    );
+    if let Some(input) =
+        super::settings_input(&FieldKey::ModelSearch, bindings, lang.tr("Search models…"))
+    {
+        search_row = search_row.child(div().flex_1().min_w_0().child(input.w_full()));
+    }
+
+    let body: AnyElement = if state.fetching_models {
+        div()
+            .text_color(cx.theme().muted_foreground)
+            .child(Label::new(lang.tr("Loading models…")))
+            .into_any_element()
     } else if all_ids.is_empty() {
         if state.adding_model {
-            manual_add_editor(state)
+            manual_add_editor(state, root, bindings)
         } else {
-            let actions = row![
-                action_button(
-                    lang.tr("Fetch Models"),
-                    primary_button,
-                    can_fetch_models(state)
-                        .then_some(SettingsEvent::Models(ModelsEvent::RefreshModels)),
-                ),
-                action_button(
-                    lang.tr("Add Model"),
-                    secondary_button,
-                    provider_named(state)
-                        .then_some(SettingsEvent::Models(ModelsEvent::StartAddModel)),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .boxed();
-            with_error(actions, state.models_fetch_error.as_deref())
+            let mut col = v_flex().w_full().gap_2().child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("settings-fetch-models-empty")
+                            .small()
+                            .primary()
+                            .label(lang.tr("Fetch Models"))
+                            .disabled(!can_fetch_models(state))
+                            .on_click(on_message(
+                                root,
+                                settings_event_message(ModelsEvent::RefreshModels),
+                            )),
+                    )
+                    .child(
+                        Button::new("settings-add-model-empty")
+                            .small()
+                            .label(lang.tr("Add Model"))
+                            .disabled(!provider_named(state))
+                            .on_click(on_message(
+                                root,
+                                settings_event_message(ModelsEvent::StartAddModel),
+                            )),
+                    ),
+            );
+            if let Some(err) = &state.models_fetch_error {
+                col = col.child(error_alert("models-fetch-error", err));
+            }
+            col.into_any_element()
         }
     } else {
         let display_ids: Vec<&str> = all_ids
@@ -1076,87 +890,87 @@ fn models_section_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEven
                     || model_matches_filter(id, &state.model_filter, &state.model_db)
             })
             .collect();
-        row![
-            model_list_card(state, all_ids.len(), &display_ids),
-            model_details_view(state)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Start)
-        .width(Length::Fill)
-        .boxed()
+        h_flex()
+            .w_full()
+            .gap_3()
+            .items_start()
+            .child(div().w(px(280.0)).flex_shrink_0().child(model_list_card(
+                state,
+                &display_ids,
+                root,
+                bindings,
+                cx,
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(model_details_view(state, root, bindings)),
+            )
+            .into_any_element()
     };
 
-    column![section_title(lang.tr("Models")), body]
-        .spacing(8)
-        .width(Length::Fill)
-        .boxed()
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(header)
+        .child(search_row)
+        .child(body)
+        .into_any_element()
 }
 
-/// Right-hand panel: editable form for a checked model, preview otherwise.
-fn model_details_view<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let lang = state.language;
-    let Some(selected_id) = &state.selected_model_id else {
-        return detail_placeholder(lang.tr("Click a model ID to see details."));
-    };
-    if let Some(model) =
-        provider_models(state).and_then(|ms| ms.iter().find(|m| &m.id == selected_id))
-    {
-        let offers = offers_for(state, &model.id);
-        return match state.model_edit.as_ref() {
-            Some(draft) => model_edit_panel(model, draft, offers, lang),
-            None => readonly_model_detail(model, lang),
-        };
-    }
-    let Some(details) = state.model_db.get(selected_id) else {
-        return detail_placeholder(
-            lang.tr("Check the box to add this model,\nthen save to see parameters."),
-        );
-    };
+// ── Model detail panel ──────────────────────────────────────────────
 
-    let active_cost = active_offer(state, details);
-    let header = base_header(lang, &details.name, details.thinking, &[]);
-    let detail = model_detail_panel(
-        active_cost,
-        &details.input,
-        details.context_window,
-        details.max_tokens,
-        header,
-        lang,
-    );
-    if details.offers.len() <= 1 {
-        return detail;
-    }
-    column![
-        container(
-            row![
-                text(lang.tr("Offer"))
-                    .size(12)
-                    .color(color_muted())
-                    .width(60),
-                offer_picker(&details.offers, Some(active_cost.source.clone()))
-                    .text_size(12)
-                    .width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+fn detail_placeholder(message: &str) -> AnyElement {
+    GroupBox::new()
+        .id("settings-model-detail-placeholder")
+        .child(
+            div()
+                .w_full()
+                .min_h(px(130.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_3()
+                .child(Label::new(message.to_string())),
         )
-        .padding([4, 0]),
-        detail,
-    ]
-    .spacing(6)
-    .width(MODEL_DETAIL_WIDTH)
-    .boxed()
+        .into_any_element()
 }
 
-/// Renders the common lower half of the model detail panel.
-fn model_detail_panel<'a>(
-    cost: &crabot::model::Cost,
+#[track_caller]
+fn detail_row(label: &'static str, value: String) -> AnyElement {
+    let row_id = gpui_kit::ElementId::CodeLocation(*std::panic::Location::caller());
+    h_flex()
+        .id(row_id.clone())
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .w(px(110.0))
+                .flex_shrink_0()
+                .child(Label::new(label).id((row_id.clone(), "label"))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Label::new(value).id((row_id, "value"))),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_detail_panel(
+    cost: &Cost,
     input: &[String],
     context_window: u32,
     max_tokens: u32,
-    header: Vec<Element<'a, SettingsEvent>>,
-    lang: Lang,
-) -> Element<'a, SettingsEvent> {
+    name: &str,
+    thinking: bool,
+    levels: &[String],
+    lang: crabot::i18n::Lang,
+) -> gpui_kit::Div {
     let sym = currency_symbol(&cost.currency);
     let ctx = if context_window > 0 {
         context_window.to_string()
@@ -1169,269 +983,414 @@ fn model_detail_panel<'a>(
         "—".to_string()
     };
 
-    let mut rows = header;
-    if !input.is_empty() {
-        rows.push(detail_row(lang.tr("Input Modes"), input.join(", ")));
-    }
-    rows.push(detail_row(lang.tr("Context"), ctx));
-    rows.push(detail_row(lang.tr("Max Output Tokens"), max_tok));
-    rows.push(detail_row(
-        lang.tr("Cost (in)"),
-        format!("{sym}{:.4}/M", cost.input),
-    ));
-    rows.push(detail_row(
-        lang.tr("Cost (out)"),
-        format!("{sym}{:.4}/M", cost.output),
-    ));
-    if cost.cache_read > 0.0 || cost.cache_write > 0.0 {
-        rows.push(detail_row(
-            lang.tr("Cache read"),
-            format!("{sym}{:.4}/M", cost.cache_read),
-        ));
-        rows.push(detail_row(
-            lang.tr("Cache write"),
-            format!("{sym}{:.4}/M", cost.cache_write),
-        ));
-    }
-
-    container(column(rows).spacing(2))
-        .padding(8)
-        .style(sub_card_style)
-        .width(MODEL_DETAIL_WIDTH)
-        .boxed()
-}
-
-/// Muted placeholder shown when no model detail is available.
-fn detail_placeholder(message: &'static str) -> Element<'static, SettingsEvent> {
-    container(text(message).size(12).color(color_muted()))
-        .padding(12)
-        .style(sub_card_style)
-        .width(MODEL_DETAIL_WIDTH)
-        .height(Length::Fixed(MODEL_PLACEHOLDER_HEIGHT))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .boxed()
-}
-
-/// Shared Name/Thinking(/Levels) rows for model detail panels.
-fn base_header(
-    lang: Lang,
-    name: &str,
-    thinking: bool,
-    levels: &[String],
-) -> Vec<Element<'static, SettingsEvent>> {
-    let mut header = vec![
-        detail_row(
+    let mut col = v_flex()
+        .w_full()
+        .gap_1()
+        .child(detail_row(
             lang.tr("Name"),
             if name.is_empty() {
                 "—".to_string()
             } else {
                 name.to_string()
             },
-        ),
-        detail_row(
+        ))
+        .child(detail_row(
             lang.tr("Thinking"),
             if thinking {
                 lang.tr("yes").to_string()
             } else {
                 lang.tr("no").to_string()
             },
-        ),
-    ];
+        ));
     if !levels.is_empty() {
-        header.push(detail_row(lang.tr("Think Levels"), levels.join(", ")));
+        col = col.child(detail_row(lang.tr("Think Levels"), levels.join(", ")));
     }
-    header
+    if !input.is_empty() {
+        col = col.child(detail_row(lang.tr("Input Modes"), input.join(", ")));
+    }
+    col = col
+        .child(detail_row(lang.tr("Context"), ctx))
+        .child(detail_row(lang.tr("Max Output Tokens"), max_tok))
+        .child(detail_row(
+            lang.tr("Cost (in)"),
+            format!("{sym}{:.4}/M", cost.input),
+        ))
+        .child(detail_row(
+            lang.tr("Cost (out)"),
+            format!("{sym}{:.4}/M", cost.output),
+        ));
+    if cost.cache_read > 0.0 || cost.cache_write > 0.0 {
+        col = col
+            .child(detail_row(
+                lang.tr("Cache read"),
+                format!("{sym}{:.4}/M", cost.cache_read),
+            ))
+            .child(detail_row(
+                lang.tr("Cache write"),
+                format!("{sym}{:.4}/M", cost.cache_write),
+            ));
+    }
+    col
 }
 
-/// Read-only fallback for a checked model whose editor drafts aren't seeded.
-fn readonly_model_detail(model: &Model, lang: Lang) -> Element<'static, SettingsEvent> {
-    let header = base_header(lang, &model.name, model.thinking, &model.thinking_levels);
-    model_detail_panel(
-        &model.cost,
-        &model.input,
-        model.context_window,
-        model.max_tokens,
-        header,
-        lang,
-    )
+fn model_details_view(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
+    let lang = state.language;
+    let Some(selected_id) = &state.selected_model_id else {
+        return detail_placeholder(lang.tr("Click a model ID to see details."));
+    };
+    if let Some(model) =
+        provider_models(state).and_then(|ms| ms.iter().find(|m| &m.id == selected_id))
+    {
+        let offers = offers_for(state, &model.id);
+        return match state.model_edit.as_ref() {
+            Some(_) => model_edit_panel(model, offers, root, bindings, lang),
+            None => GroupBox::new()
+                .id("settings-model-detail-card")
+                .child(model_detail_panel(
+                    &model.cost,
+                    &model.input,
+                    model.context_window,
+                    model.max_tokens,
+                    &model.name,
+                    model.thinking,
+                    &model.thinking_levels,
+                    lang,
+                ))
+                .into_any_element(),
+        };
+    }
+    let Some(details) = state.model_db.get(selected_id) else {
+        return detail_placeholder(
+            lang.tr("Check the box to add this model,\nthen save to see parameters."),
+        );
+    };
+
+    let active_cost = active_offer(state, details);
+    let detail = GroupBox::new()
+        .id("settings-model-detail-card")
+        .child(model_detail_panel(
+            active_cost,
+            &details.input,
+            details.context_window,
+            details.max_tokens,
+            &details.name,
+            details.thinking,
+            &[],
+            lang,
+        ));
+    if details.offers.len() <= 1 {
+        return detail.into_any_element();
+    }
+    let mut offer_cell = v_flex()
+        .w_full()
+        .gap_1()
+        .child(Label::new(lang.tr("Offer")));
+    if let Some(select) = super::settings_select(&SelectKey::ModelOffer, bindings) {
+        offer_cell = offer_cell.child(select);
+    }
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(offer_cell)
+        .child(detail)
+        .into_any_element()
 }
 
-/// Editable parameter form shown on the right for a checked model.
-fn model_edit_panel<'a>(
-    model: &'a Model,
-    d: &'a ModelEditDraft,
-    offers: &'a [Cost],
-    lang: Lang,
-) -> Element<'a, SettingsEvent> {
-    // Right-aligned muted tag of fixed width (row labels and sub-labels).
-    let tag = |t: &'static str, w: f32| {
-        container(text(t).size(11).color(color_muted()))
-            .width(Length::Fixed(w))
-            .align_x(Alignment::End)
-    };
-    let input = |val: &'a str, ph: &'static str, w: Length, mk: fn(String) -> ModelParam| {
-        text_input(ph, val)
-            .on_input(move |v| SettingsEvent::Models(ModelsEvent::EditModelParam(mk(v))))
-            .size(11)
-            .padding([2, 4])
-            .width(w)
-    };
-    let cb = |checked: bool, mk: fn(bool) -> ModelParam| {
-        checkbox(checked)
-            .label("")
-            .on_toggle(move |v| SettingsEvent::Models(ModelsEvent::EditModelParam(mk(v))))
-            .style(crate::views::primary_checkbox)
-    };
-    // One form row: leading label + widget body.
-    let form_row = |label: &'static str, body: Row<Element<'a, SettingsEvent>>| {
-        row![tag(label, 74.0), body.spacing(6).align_y(Alignment::Center)]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .boxed()
-    };
-    let num = |val: &'a str, mk: fn(String) -> ModelParam| input(val, "0", Length::Fixed(72.0), mk);
+fn model_edit_panel(
+    model: &Model,
+    offers: &[Cost],
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    lang: crabot::i18n::Lang,
+) -> AnyElement {
+    let mut col = v_flex().w_full().gap_2();
 
-    // Known currencies first; keep any custom value already on the model.
-    let mut currencies: Vec<String> = ["USD", "CNY", "EUR", "GBP"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if !d.currency.is_empty() && !currencies.contains(&d.currency) {
-        currencies.push(d.currency.clone());
+    if let Some(input) = param_input(ModelParamKind::Name, lang.tr("Name"), bindings) {
+        col = col.child(
+            Field::new()
+                .label(lang.tr("Name").to_string())
+                .child(input.w_full()),
+        );
     }
-    let selected_currency = currencies.iter().find(|c| **c == d.currency).cloned();
 
-    // Offer selector: the price fields below follow the chosen offer (which
-    // may use another currency); custom prices match no offer.
-    let offer_row = (offers.len() > 1).then(|| {
-        let selected = current_offer(offers, &model.cost).map(|o| o.source.clone());
-        form_row(
-            lang.tr("Offer"),
-            row![
-                offer_picker(offers, selected)
-                    .placeholder(lang.tr("Custom"))
-                    .text_size(11)
-                    .padding([2, 4])
-                    .width(Length::Fixed(120.0))
-            ],
-        )
-    });
+    if let Some(levels) = param_input(
+        ModelParamKind::ThinkingLevels,
+        lang.tr("Think Levels"),
+        bindings,
+    ) {
+        col = col.child(
+            Field::new().label(lang.tr("Thinking").to_string()).child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Checkbox::new("model-param-thinking")
+                            .label(lang.tr("Thinking"))
+                            .checked(model.thinking)
+                            .on_change(on_bool_message(root, |v| {
+                                settings_event_message(ModelsEvent::EditModelParam(
+                                    ModelParam::Thinking(v),
+                                ))
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().child(levels.w_full())),
+            ),
+        );
+    }
 
-    let rows = [
-        form_row(
-            lang.tr("Name"),
-            row![input(
-                &d.name,
-                lang.tr("Display name"),
-                Length::Fill,
-                ModelParam::Name
-            )],
-        ),
-        form_row(
-            lang.tr("Thinking"),
-            row![
-                cb(model.thinking, ModelParam::Thinking),
-                text(lang.tr("Levels")).size(11).color(color_muted()),
-                input(
-                    &d.thinking_levels,
-                    lang.tr("comma separated"),
-                    Length::Fill,
-                    ModelParam::ThinkingLevels
-                ),
-            ],
-        ),
-        form_row(
-            lang.tr("Input Modes"),
-            row![input(
-                &d.input,
-                lang.tr("comma separated"),
-                Length::Fill,
-                ModelParam::Input
-            )],
-        ),
-        form_row(
-            lang.tr("Context"),
-            row![
-                num(&d.context_window, ModelParam::ContextWindow),
-                text(lang.tr("Max Output Tokens"))
-                    .size(11)
-                    .color(color_muted()),
-                num(&d.max_tokens, ModelParam::MaxTokens),
-            ],
-        ),
-    ]
-    .into_iter()
-    .chain(offer_row)
-    .chain([
-        form_row(
-            lang.tr("Cost /M"),
-            row![
-                tag(lang.tr("Input"), 46.0),
-                num(&d.cost_input, ModelParam::CostInput),
-                tag(lang.tr("Output"), 46.0),
-                num(&d.cost_output, ModelParam::CostOutput),
-            ],
-        ),
-        form_row(
-            lang.tr("Cache /M"),
-            row![
-                tag(lang.tr("Read"), 46.0),
-                num(&d.cost_cache_read, ModelParam::CostCacheRead),
-                tag(lang.tr("Write"), 46.0),
-                num(&d.cost_cache_write, ModelParam::CostCacheWrite),
-            ],
-        ),
-        form_row(
-            lang.tr("Currency"),
-            row![
-                styled_pick_list(currencies, selected_currency, |c: String| {
-                    SettingsEvent::Models(ModelsEvent::EditModelParam(ModelParam::Currency(c)))
+    if let Some(input) = param_input(ModelParamKind::Input, lang.tr("Input Modes"), bindings) {
+        col = col.child(
+            Field::new()
+                .label(lang.tr("Input Modes").to_string())
+                .child(input.w_full()),
+        );
+    }
+
+    let ctx_input = param_input(ModelParamKind::ContextWindow, lang.tr("Context"), bindings);
+    let max_input = param_input(
+        ModelParamKind::MaxTokens,
+        lang.tr("Max Output Tokens"),
+        bindings,
+    );
+    col = col.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_start()
+            .child(input_field(lang.tr("Context"), "", ctx_input))
+            .child(input_field(lang.tr("Max Output Tokens"), "", max_input)),
+    );
+
+    if offers.len() > 1 {
+        let mut offer_cell = v_flex()
+            .w_full()
+            .gap_1()
+            .child(Label::new(lang.tr("Offer")));
+        if let Some(select) = super::settings_select(&SelectKey::ModelOffer, bindings) {
+            offer_cell = offer_cell.child(select.placeholder(lang.tr("Custom")));
+        }
+        col = col.child(offer_cell);
+    }
+
+    let cost_in = param_input(ModelParamKind::CostInput, lang.tr("Input"), bindings);
+    let cost_out = param_input(ModelParamKind::CostOutput, lang.tr("Output"), bindings);
+    col = col.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_start()
+            .child(input_field(lang.tr("Cost Input"), "", cost_in))
+            .child(input_field(lang.tr("Cost Output"), "", cost_out)),
+    );
+
+    let cache_r = param_input(
+        ModelParamKind::CostCacheRead,
+        lang.tr("Cache read"),
+        bindings,
+    );
+    let cache_w = param_input(
+        ModelParamKind::CostCacheWrite,
+        lang.tr("Cache write"),
+        bindings,
+    );
+    col = col.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .items_start()
+            .child(input_field(lang.tr("Cache read"), "", cache_r))
+            .child(input_field(lang.tr("Cache write"), "", cache_w)),
+    );
+
+    let mut currency_row = h_flex().w_full().gap_3().items_center();
+    if let Some(select) = super::settings_select(&SelectKey::ModelCurrency, bindings) {
+        currency_row = currency_row.child(div().w(px(110.0)).child(select));
+    }
+    currency_row = currency_row.child(
+        Checkbox::new("model-param-peak")
+            .label(lang.tr("Peak ×2"))
+            .checked(model.cost.double_on_peak_hour)
+            .on_change(on_bool_message(root, |v| {
+                settings_event_message(ModelsEvent::EditModelParam(ModelParam::DoubleOnPeakHour(v)))
+            })),
+    );
+    col = col.child(
+        Field::new()
+            .label(lang.tr("Currency").to_string())
+            .child(currency_row),
+    );
+
+    GroupBox::new()
+        .id("settings-model-edit-card")
+        .child(col)
+        .into_any_element()
+}
+
+// ── Label section ──────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct LabelDragPayload(String);
+
+struct LabelDragPreview(String);
+
+impl Render for LabelDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().p_2().child(Tag::new().child(self.0.clone()))
+    }
+}
+
+fn label_section(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> GroupBox {
+    let lang = state.language;
+    let mut chips = h_flex().w_full().gap_2().items_center().flex_wrap();
+    for (i, name) in state.working_models.models.keys().enumerate() {
+        let chip_name = name.clone();
+        let target_name = name.clone();
+        let drop_root = root.clone();
+        let drag_root = root.clone();
+        let drag_name = name.clone();
+
+        let chip_row = h_flex()
+            .items_center()
+            .gap_1()
+            .child(Tag::new().child(name.clone()))
+            .child(
+                Button::new(("label-delete", i))
+                    .ghost()
+                    .xsmall()
+                    .label("✕")
+                    .accessibility_label(format!("Delete {chip_name}"))
+                    .on_click(on_message(
+                        &drag_root,
+                        settings_event_message(ModelsEvent::DeleteLabel(drag_name)),
+                    )),
+            );
+
+        chips = chips.child(
+            div()
+                .id(("label-chip", i))
+                .p_1()
+                .on_drag(
+                    LabelDragPayload(name.clone()),
+                    |payload: &LabelDragPayload, _, _, cx: &mut GpuiApp| {
+                        let label = payload.0.clone();
+                        cx.new(|_| LabelDragPreview(label))
+                    },
+                )
+                .on_drop::<LabelDragPayload>(move |dragged, window, cx| {
+                    let msg = settings_event_message(ModelsEvent::MoveLabelByName(
+                        dragged.0.clone(),
+                        target_name.clone(),
+                    ));
+                    dispatch_deferred(&drop_root, window, cx, vec![msg]);
                 })
-                .text_size(11)
-                .padding([2, 4])
-                .width(Length::Fixed(90.0)),
-                text(lang.tr("Peak ×2")).size(11).color(color_muted()),
-                cb(model.cost.double_on_peak_hour, ModelParam::DoubleOnPeakHour),
-            ],
-        ),
-    ]);
+                .child(chip_row),
+        );
+    }
 
-    // Fixed-size controls keep the natural height stable while typing.
-    container(column(rows).spacing(4))
-        .padding([6, 10])
-        .style(sub_card_style)
-        .width(MODEL_DETAIL_WIDTH)
-        .boxed()
+    if chips_children_empty(state) {
+        chips = chips.child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(Label::new(lang.tr("No labels yet. Click + to add one."))),
+        );
+    }
+
+    if state.adding_label {
+        if let Some(input) =
+            super::settings_input(&FieldKey::NewLabel, bindings, lang.tr("Label name"))
+        {
+            let label_root = root.clone();
+            chips = chips.child(
+                div()
+                    .id("settings-new-label-wrap")
+                    .w(px(160.0))
+                    // Escape inside the label input commits the pending label and keeps
+                    // Settings open (runs on propagated input::Escape before Dialog Cancel).
+                    // Dialog on_cancel stays a pure close for X / backdrop clicks.
+                    .on_action(
+                        move |_: &gpui_kit::component::input::Escape, window, cx: &mut GpuiApp| {
+                            let adding_label = label_root.upgrade().is_some_and(|view| {
+                                view.read(cx).app.settings_dialog.is_adding_label()
+                            });
+                            if adding_label {
+                                cx.stop_propagation();
+                                dispatch_deferred(
+                                    &label_root,
+                                    window,
+                                    cx,
+                                    vec![settings_event_message(ModelsEvent::AddLabel)],
+                                );
+                            } else {
+                                cx.propagate();
+                            }
+                        },
+                    )
+                    .child(input.w_full()),
+            );
+        }
+    } else {
+        chips = chips.child(
+            Button::new("settings-add-label-btn")
+                .small()
+                .label("+")
+                .accessibility_label(lang.tr("Add Label"))
+                .on_click(on_message(
+                    root,
+                    settings_event_message(ModelsEvent::StartAddLabel),
+                )),
+        );
+    }
+
+    GroupBox::new()
+        .id("settings-model-labels-card")
+        .title(lang.tr("Model Labels"))
+        .child(
+            v_flex().w_full().gap_2().child(chips).child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Label::new(
+                        lang.tr("Drag labels to reorder · Click + to add a new label"),
+                    )),
+            ),
+        )
 }
 
-/// Single label–value row for the model detail panel.
-fn detail_row(label: &'static str, value: String) -> Element<'static, SettingsEvent> {
-    row![
-        text(label).size(11).color(color_muted()).width(70),
-        text(value).size(11).color(color_text_strong()),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .boxed()
+fn chips_children_empty(state: &SettingsState) -> bool {
+    state.working_models.models.is_empty() && !state.adding_label
 }
 
 // ── Page ───────────────────────────────────────────────────────────
 
 /// Full "AI Models" tab page: provider editor, label editor, and action buttons.
-pub(super) fn ai_models_page<'a>(state: &'a SettingsState) -> Element<'a, SettingsEvent> {
-    let providers_section = provider_tab_view(state);
-    let labels_section = label_tab_view(state);
-
-    let action_row = super::save_action_row(
-        state,
-        SettingsTab::AiModels,
-        SettingsEvent::Models(ModelsEvent::SaveModels),
-    );
-
-    column![providers_section, labels_section, action_row]
-        .spacing(12)
-        .boxed()
+pub(super) fn ai_models_page(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    _window: &mut Window,
+    cx: &mut GpuiApp,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(provider_section(state, root, bindings, cx))
+        .child(label_section(state, root, bindings, cx))
+        .child(super::save_action_row(
+            state,
+            SettingsTab::AiModels,
+            SettingsEvent::Models(ModelsEvent::SaveModels),
+            root,
+        ))
+        .into_any_element()
 }
 
 // ── Update ─────────────────────────────────────────────────────────
@@ -1441,7 +1400,6 @@ pub(super) fn update(state: &mut SettingsState, event: ModelsEvent) {
     match event {
         ModelsEvent::SaveModels => {
             state.adding_label = false;
-            state.drag_label = None;
             state.flush_current_provider();
             // Also confirm any pending label input.
             state.commit_new_label();
@@ -1623,23 +1581,15 @@ pub(super) fn update(state: &mut SettingsState, event: ModelsEvent) {
             state.adding_label = false;
             state.commit_new_label();
         }
-        ModelsEvent::LabelDragStart(index) => {
-            state.drag_label = Some(index);
-            state.drag_reordered = false;
-        }
-        ModelsEvent::LabelDragEnter(index) => {
-            if let Some(from) = state.drag_label
-                && from != index
-                && index < state.working_models.models.len()
+        ModelsEvent::MoveLabelByName(from_name, to_name) => {
+            if from_name != to_name
+                && let (Some(from), Some(to)) = (
+                    state.working_models.models.get_index_of(&from_name),
+                    state.working_models.models.get_index_of(&to_name),
+                )
             {
-                state.working_models.models.move_index(from, index);
-                state.drag_label = Some(index);
-                state.drag_reordered = true;
+                state.working_models.models.move_index(from, to);
             }
-        }
-        ModelsEvent::LabelDragEnd => {
-            state.drag_label = None;
-            state.drag_reordered = false;
         }
         ModelsEvent::LabelInputFocus(focused) => {
             if !focused && state.adding_label {

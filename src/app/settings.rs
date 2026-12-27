@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use iced::Task;
-
+use crate::app::task::{AppTask, InputFocus, UiCommand};
 use crate::app::{App, Message, ModelSettingsEvent, session_state, tool_state};
 use crate::tools;
 use crate::views::model_config;
@@ -17,13 +16,10 @@ use crate::views::settings::{
     tool_playground::PlaygroundEvent,
 };
 use crate::views::update;
-use crate::views::{
-    NEW_LABEL_INPUT_ID, NEW_MODEL_ID_INPUT_ID, NEW_PROVIDER_NAME_INPUT_ID, SettingsEvent,
-    SettingsState,
-};
+use crate::views::{SettingsEvent, SettingsState};
 
 /// Open the settings dialog, loading working copies of all state.
-pub(crate) fn open_settings(app: &mut App) -> Task<Message> {
+pub(crate) fn open_settings(app: &mut App) -> AppTask {
     app.settings_dialog.working_models = app.models.clone();
     app.settings_dialog
         .load_prompt_recipes(app.settings.prompt_recipes.clone());
@@ -42,7 +38,6 @@ pub(crate) fn open_settings(app: &mut App) -> Task<Message> {
     app.settings_dialog.language = app.settings.language;
     app.settings_dialog.theme = app.settings.theme;
     app.settings_dialog.font_scale = app.settings.font_scale;
-    app.settings_dialog.iced_backend = app.settings.iced_backend.clone();
     app.settings_dialog.update_check = app
         .overlay
         .update_available
@@ -50,11 +45,11 @@ pub(crate) fn open_settings(app: &mut App) -> Task<Message> {
         .map(|v| UpdateCheck::Available(v.clone()))
         .unwrap_or(UpdateCheck::Idle);
     app.settings_dialog.open = true;
-    maybe_fetch_models(&app.settings_dialog).unwrap_or(Task::none())
+    maybe_fetch_models(&app.settings_dialog).unwrap_or_default()
 }
 
 /// Handle model-config events that don't open settings (selection changes).
-pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> Task<Message> {
+pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> AppTask {
     if model_config::update(
         event,
         &mut app.models,
@@ -63,11 +58,11 @@ pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> 
     ) {
         app.models.save();
     }
-    Task::none()
+    AppTask::none()
 }
 
 /// Handle a `SettingsEvent`, mutating form state and applying side effects.
-pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message> {
+pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> AppTask {
     match event {
         SettingsEvent::Close => {
             app.settings_dialog.update(event);
@@ -81,18 +76,16 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             for entries in app.conversation.session_list_cache.values_mut() {
                 relabel_actions(entries, lang);
             }
-        }
-        SettingsEvent::SetThemePreset(preset) => {
-            app.settings_dialog.update(event);
-            app.set_theme_preset(preset);
-        }
-        SettingsEvent::SetIcedBackend(_) => {
-            app.settings_dialog.update(event);
-            app.settings.iced_backend = app.settings_dialog.iced_backend.clone();
+            return AppTask::ui(UiCommand::RemeasureAll);
         }
         SettingsEvent::SetFontScale(_) => {
             app.settings_dialog.update(event);
             app.set_font_scale(app.settings_dialog.font_scale);
+            return AppTask::ui(UiCommand::RemeasureAll);
+        }
+        SettingsEvent::SetThemePreset(preset) => {
+            app.settings_dialog.update(event);
+            app.set_theme_preset(preset);
         }
         SettingsEvent::Models(ModelsEvent::SaveModels) => {
             app.settings_dialog.update(event);
@@ -122,7 +115,7 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             app.settings_dialog.update(event);
             // Validation failed: do not persist or register invalid tools.
             if app.settings_dialog.tool_form_error.is_some() {
-                return Task::none();
+                return AppTask::none();
             }
             // Persist custom tools and sync the tool registry.
             let old_names: HashSet<String> =
@@ -152,7 +145,7 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
         | SettingsEvent::Models(ModelsEvent::RefreshModels) => {
             app.settings_dialog.update(event);
 
-            return maybe_fetch_models(&app.settings_dialog).unwrap_or(Task::none());
+            return maybe_fetch_models(&app.settings_dialog).unwrap_or_default();
         }
         SettingsEvent::Playground(PlaygroundEvent::ExecutePlaygroundTool) => {
             return execute_playground_tool(app, event);
@@ -180,7 +173,7 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
         }
         SettingsEvent::About(AboutEvent::CheckForUpdate) => {
             app.settings_dialog.update(event);
-            return Task::perform(update::check_for_updates(), |result| {
+            return AppTask::perform(update::check_for_updates(), |result| {
                 Message::ModelSettings(ModelSettingsEvent::Settings(SettingsEvent::About(
                     AboutEvent::UpdateCheckResult(result),
                 )))
@@ -207,23 +200,24 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> Task<Message>
             }
         }
         _ => {
-            // Focus the input opened by these events, after the dialog updates.
-            let focus_id = match &event {
-                SettingsEvent::Models(ModelsEvent::StartAddLabel) => Some(NEW_LABEL_INPUT_ID),
-                SettingsEvent::Models(ModelsEvent::NewProvider) => Some(NEW_PROVIDER_NAME_INPUT_ID),
-                SettingsEvent::Models(ModelsEvent::StartAddModel) => Some(NEW_MODEL_ID_INPUT_ID),
+            let focus = match &event {
+                SettingsEvent::Models(ModelsEvent::StartAddLabel) => Some(InputFocus::NewLabel),
+                SettingsEvent::Models(ModelsEvent::NewProvider) => {
+                    Some(InputFocus::NewProviderName)
+                }
+                SettingsEvent::Models(ModelsEvent::StartAddModel) => Some(InputFocus::NewModelId),
                 _ => None,
             };
             app.settings_dialog.update(event);
-            if let Some(id) = focus_id {
-                return iced::widget::operation::focus(id);
+            if let Some(focus) = focus {
+                return AppTask::ui(UiCommand::focus(focus, None));
             }
         }
     }
-    Task::none()
+    AppTask::none()
 }
 
-fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> Task<Message> {
+fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> AppTask {
     // Clone data needed for execution *before* mutating state.
     let info = app
         .settings_dialog
@@ -232,10 +226,10 @@ fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> Task<Message>
     let param_values = app.settings_dialog.playground_param_values.clone();
 
     let Some(info) = info else {
-        return Task::none();
+        return AppTask::none();
     };
     let Some(tool) = app.tools.tool_registry.find_tool(&info.name) else {
-        return Task::done(Message::ModelSettings(ModelSettingsEvent::Settings(
+        return AppTask::done(Message::ModelSettings(ModelSettingsEvent::Settings(
             SettingsEvent::Playground(PlaygroundEvent::PlaygroundToolResult(
                 0,
                 Err(format!("Tool '{}' not found in registry", info.name)),
@@ -252,7 +246,7 @@ fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> Task<Message>
     let workspace = app.prompt.workspace.1.clone();
     let cancel = app.settings_dialog.playground_cancel.clone();
     let is_todo = info.name == "todo";
-    Task::perform(
+    AppTask::perform(
         async move {
             tokio::task::spawn_blocking(move || tool.execute(&args, &workspace, &cancel))
                 .await
@@ -266,16 +260,8 @@ fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> Task<Message>
     )
 }
 
-/// Confirm a pending new-label input (Enter or focus loss).
-pub(crate) fn confirm_pending_label(app: &mut App) {
-    if app.settings_dialog.is_adding_label() {
-        app.settings_dialog
-            .update(SettingsEvent::Models(ModelsEvent::AddLabel));
-    }
-}
-
-/// Return a model-fetch [`Task`] if provider needs refresh its model list.
-fn maybe_fetch_models(state: &SettingsState) -> Option<Task<Message>> {
+/// Return a model-fetch [`AppTask`] if provider needs refresh its model list.
+fn maybe_fetch_models(state: &SettingsState) -> Option<AppTask> {
     if !state.needs_fetch() {
         return None;
     }
@@ -286,7 +272,7 @@ fn maybe_fetch_models(state: &SettingsState) -> Option<Task<Message>> {
     let api_key = state.provider_api_key().to_string();
     let provider_id = state.current_provider_id().to_string();
     let generation = state.models_fetch_generation;
-    Some(Task::perform(
+    Some(AppTask::perform(
         async move {
             let models = crabot::model::fetch_available_models(&base_url, &api_key).await;
             (provider_id, generation, models)

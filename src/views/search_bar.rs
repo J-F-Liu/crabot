@@ -1,26 +1,29 @@
-use std::cell::{Ref, RefCell};
+//! Center-pane search bar state, domain updates, and GPUI view.
+
 use std::collections::HashSet;
 
-use iced::Task;
-use iced::widget::Id;
-use iced::widget::{button, container, row, text, text_input};
-use iced::{Alignment, Element, Length, Widget as _};
+use gpui_kit::base::h_flex;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::{
+    AnyElement, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div, px,
+};
+
+use crate::app::task::{AppTask, InputFocus, ScrollTarget, UiCommand};
+use crate::app::{ConversationEvent, Message, SessionTab};
+use crate::app_view::{Bindings, FieldKey};
+use crate::widgets::on_message;
 
 use super::search_highlight::{SearchMatcher, SearchRef};
-use super::styles::{bordered_bar_style, icon_button_style};
-use super::theme::color_muted;
-
-use crate::ConversationEvent;
-use crate::app::SessionTab;
-use crate::views::{SEARCH_INPUT, measure_turn_offsets, scroll_to};
 use crabot::chat::TurnBody;
 use crabot::i18n::Lang;
-use crabot::session::{SearchHit, Session};
+use crabot::session::{SearchHit, SearchHitKind, Session};
 
-/// UI state and widget bookkeeping for center-pane search.
-#[derive(Debug)]
+/// UI state for center-pane search.
+#[derive(Debug, Default)]
 pub(crate) struct SearchState {
-    /// Whether the search bar is visible (toggled via Ctrl+F).
+    /// Whether the search bar is visible (toggled via Ctrl/Cmd+F).
     pub(crate) visible: bool,
     /// Current search query text.
     pub(crate) query: String,
@@ -28,44 +31,11 @@ pub(crate) struct SearchState {
     pub(crate) results: Vec<SearchHit>,
     /// Index into `results` for the currently-highlighted match.
     pub(crate) current: usize,
-    /// Compiled matcher for `query`, reused by every view call.
+    /// Compiled matcher for `query`, reused by view calls.
     matcher: Option<SearchMatcher>,
-    /// Cached y-offsets for each turn in the scrollable content (pixels).
-    /// Indexed by flat turn index. Invalidated when the view changes.
-    turn_offsets: Vec<f32>,
-    /// Pre-built widget IDs for each turn (flat turn index -> widget ID).
-    /// Built once when the turn count changes, cloned cheaply in the view.
-    turn_ids: RefCell<Vec<Id>>,
-    /// Monotonic counter for in-flight `measure_and_scroll` calls.
-    /// Stale results (from earlier clicks) are discarded on arrival.
-    measure_generation: u64,
-}
-
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            visible: false,
-            query: String::new(),
-            results: Vec::new(),
-            current: 0,
-            matcher: None,
-            turn_offsets: Vec::new(),
-            turn_ids: RefCell::new(Vec::new()),
-            measure_generation: 0,
-        }
-    }
 }
 
 impl SearchState {
-    /// Clear cached layout measurements after content/layout changes.
-    ///
-    /// Bumps `measure_generation` so any in-flight measurement task that was
-    /// started against the old layout is discarded when its result arrives.
-    pub(crate) fn invalidate_offsets(&mut self) {
-        self.turn_offsets.clear();
-        self.measure_generation += 1;
-    }
-
     /// Replace the query and clear stale search results.
     pub(crate) fn set_query(&mut self, query: String) {
         self.matcher = SearchMatcher::new(&query);
@@ -74,8 +44,8 @@ impl SearchState {
         self.current = 0;
     }
 
-    /// Matcher for the visible query; `None` while the bar is hidden.
-    pub(super) fn matcher(&self) -> SearchRef<'_> {
+    /// Matcher for the visible query; `None` while the bar is hidden or blank.
+    pub(crate) fn matcher(&self) -> SearchRef<'_> {
         if self.visible {
             self.matcher.as_ref()
         } else {
@@ -99,77 +69,17 @@ impl SearchState {
         self.current = (self.current as i32 + delta).rem_euclid(len) as usize;
         Some(self.results[self.current].flat_idx)
     }
-
-    /// Scroll to a turn using stored offsets. Callers must ensure offsets have been measured.
-    pub(crate) fn scroll_to_target(&self, target: usize) -> Option<Task<ConversationEvent>> {
-        self.turn_offsets
-            .get(target)
-            .copied()
-            .map(|y| scroll_to(Some(y)).discard())
-    }
-
-    /// Store measured offsets if they are from the latest measurement task.
-    pub(crate) fn handle_offsets(&mut self, generation: u64, offsets: Vec<f32>) {
-        if generation == self.measure_generation {
-            self.turn_offsets = offsets;
-        }
-    }
-
-    /// Ensure `turn_ids` matches the current turn count: truncate stale IDs
-    /// beyond `total` and append new IDs as needed. Existing IDs keep their
-    /// identity so cached offsets stay valid.
-    pub(crate) fn ensure_turn_ids(&self, total: usize) {
-        let mut ids = self.turn_ids.borrow_mut();
-        if ids.len() > total {
-            ids.truncate(total);
-        } else if ids.len() < total {
-            let start = ids.len();
-            ids.extend((start..total).map(|_| Id::unique()));
-        }
-    }
-
-    /// Borrow current turn IDs for view construction.
-    pub(crate) fn turn_ids(&self) -> Ref<'_, Vec<Id>> {
-        self.turn_ids.borrow()
-    }
-
-    /// Measure all turn offsets, cache them, and scroll to `target`.
-    ///
-    /// `tab_number` tags the async result so the handler can discard it
-    /// if the user has already switched to a different tab.
-    pub(crate) fn measure_and_scroll(
-        &mut self,
-        tab_number: usize,
-        total: usize,
-        target: usize,
-    ) -> Task<ConversationEvent> {
-        self.ensure_turn_ids(total);
-        self.measure_generation += 1;
-        let generation = self.measure_generation;
-        let turn_ids = self.turn_ids.borrow().clone();
-        measure_turn_offsets(turn_ids).then(move |offsets| {
-            let y = offsets.get(target).copied();
-            Task::done(ConversationEvent::TurnOffsetsMeasured(
-                tab_number, generation, offsets, y,
-            ))
-        })
-    }
 }
 
 /// Events emitted by the search bar UI.
 #[derive(Debug, Clone)]
 pub(crate) enum SearchEvent {
     ToggleSearch,
-    QueryChanged(String),
     Navigate(i32),
 }
 
 /// Handle a search event, mutating the target tab's search/dialog/turn state.
-pub(crate) fn update_on(
-    event: SearchEvent,
-    tab: &mut SessionTab,
-    tab_number: usize,
-) -> Task<ConversationEvent> {
+pub(crate) fn update_on(event: SearchEvent, tab: &mut SessionTab, tab_number: usize) -> AppTask {
     let state = &mut tab.search;
     let session = &tab.session;
     let expanded_dialogs = &mut tab.expanded_dialogs;
@@ -178,48 +88,49 @@ pub(crate) fn update_on(
         SearchEvent::ToggleSearch => {
             state.visible = !state.visible;
             if state.visible {
-                return iced::widget::operation::focus(SEARCH_INPUT.clone());
+                return AppTask::ui(UiCommand::focus(InputFocus::Search, Some(tab_number)));
             }
-            // Re-measure after the re-render and keep the current match in view.
-            if let Some(target) = state.results.get(state.current).map(|h| h.flat_idx) {
-                let total = session.total_turns();
-                return state.measure_and_scroll(tab_number, total, target);
+            if let Some(hit) = state.results.get(state.current) {
+                let target = search_scroll_target(session, hit);
+                return AppTask::ui(UiCommand::scroll(tab_number, target));
             }
-        }
-        SearchEvent::QueryChanged(q) => {
-            state.set_query(q);
         }
         SearchEvent::Navigate(delta) => {
-            // With no results yet (e.g. right after typing), first run the search
-            // and jump to the first match; afterwards, move to the next/previous.
             let target = if state.results.is_empty() {
                 state.submit(session)
             } else {
                 state.navigate(delta)
             };
             if let Some(target) = target {
-                // Header hits land on the dialog's first turn; expand it so the
-                // target can be measured.
-                let changed = expand_result(
+                expand_result(
                     session,
                     expanded_dialogs,
                     expanded_turns,
                     target,
                     state.matcher(),
                 );
-                if !changed && let Some(task) = state.scroll_to_target(target) {
-                    return task;
-                }
-                let total = session.total_turns();
-                return state.measure_and_scroll(tab_number, total, target);
+                let scroll_target = state
+                    .results
+                    .get(state.current)
+                    .map(|hit| search_scroll_target(session, hit))
+                    .unwrap_or(ScrollTarget::RevealTurn(target));
+                return AppTask::ui(UiCommand::scroll(tab_number, scroll_target));
             }
         }
     }
-    Task::none()
+    AppTask::none()
 }
 
-/// Expand the dialog and turn body for `flat_idx`, so the matching content is
-/// visible. Only matching tool items are expanded; returns `true` on change.
+fn search_scroll_target(session: &Session, hit: &SearchHit) -> ScrollTarget {
+    if hit.kind == SearchHitKind::DialogHeader
+        && let Some(di) = super::center_pane::dialog_index_for_flat_turn(session, hit.flat_idx)
+    {
+        return ScrollTarget::RevealDialog(di);
+    }
+    ScrollTarget::RevealTurn(hit.flat_idx)
+}
+
+/// Expand the dialog and turn body for `flat_idx`, so the matching content is visible.
 fn expand_result(
     session: &Session,
     expanded_dialogs: &mut HashSet<usize>,
@@ -238,16 +149,12 @@ fn expand_result(
             let turn_changed = match &turn.body {
                 TurnBody::Text(tc) => {
                     if tc.reasoning.is_some() {
-                        // `expanded_turns` tracks collapsed reasoning; remove to expand.
                         expanded_turns.remove(&(flat_idx, 0))
                     } else {
                         false
                     }
                 }
                 TurnBody::Tool(trs) => {
-                    // `expanded_turns` tracks expanded tool items; insert matching items.
-                    // The "Tool - {name}" badge is matched too, so queries like
-                    // "Tool - read" find and expand the right tool items.
                     let mut changed = false;
                     for (idx, tr) in trs.iter().enumerate() {
                         let matched = search.is_match(&format!("Tool - {}", tr.name))
@@ -262,8 +169,7 @@ fn expand_result(
                     }
                     changed
                 }
-                TurnBody::Temp(_) => false,
-                TurnBody::Attachment(_) => false,
+                TurnBody::Temp(_) | TurnBody::Attachment(_) => false,
             };
             return dialog_changed || turn_changed;
         }
@@ -272,13 +178,19 @@ fn expand_result(
     false
 }
 
-/// Search bar widget displayed between the session header and the scrollable content.
-pub(crate) fn view<'a>(
-    query: &'a str,
+fn search_msg(event: SearchEvent) -> Message {
+    Message::Conversation(ConversationEvent::SearchEvent(event))
+}
+
+/// Search bar displayed between the session header and the conversation list.
+pub(crate) fn search_bar_view(
+    query: &str,
     results: &[SearchHit],
     current: usize,
     lang: Lang,
-) -> Element<'a, SearchEvent> {
+    root: &WeakEntity<crate::app_view::AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
     let total = results.len();
     let label = if query.is_empty() {
         String::new()
@@ -288,48 +200,48 @@ pub(crate) fn view<'a>(
         format!("{}/{}", current + 1, total)
     };
 
-    let input = text_input(lang.tr("Search…"), query)
-        .id(SEARCH_INPUT.clone())
-        .on_input(SearchEvent::QueryChanged)
-        .on_submit(SearchEvent::Navigate(1))
-        .padding([4, 8])
-        .size(13.0);
+    let mut bar = h_flex()
+        .w_full()
+        .p_2()
+        .gap_2()
+        .items_center()
+        .child(Icon::from(IconName::Search).size(px(14.0)));
 
-    let label_text = if !label.is_empty() {
-        text(label).size(12.0).color(color_muted())
-    } else {
-        text("").size(12.0)
-    };
+    if let Some(input_state) = bindings.input(&FieldKey::Search) {
+        bar = bar.child(
+            div().flex_1().min_w_0().child(
+                Input::new(&input_state)
+                    .small()
+                    .aria_label(lang.tr("Search…")),
+            ),
+        );
+    }
 
-    let prev_btn = button(text("▲").size(11.0))
-        .on_press(SearchEvent::Navigate(-1))
-        .padding([2, 6])
-        .style(icon_button_style);
+    if !label.is_empty() {
+        bar = bar.child(gpui_kit::component::label::Label::new(label).text_size(px(12.0)));
+    }
 
-    let next_btn = button(text("▼").size(11.0))
-        .on_press(SearchEvent::Navigate(1))
-        .padding([2, 6])
-        .style(icon_button_style);
+    let prev = Button::new("search-prev")
+        .icon(IconName::ChevronUp)
+        .ghost()
+        .xsmall()
+        .accessibility_label(lang.tr("Previous match"))
+        .tooltip(lang.tr("Previous match"))
+        .on_click(on_message(root, search_msg(SearchEvent::Navigate(-1))));
+    let next = Button::new("search-next")
+        .icon(IconName::ChevronDown)
+        .ghost()
+        .xsmall()
+        .accessibility_label(lang.tr("Next match"))
+        .tooltip(lang.tr("Next match"))
+        .on_click(on_message(root, search_msg(SearchEvent::Navigate(1))));
+    let close = Button::new("search-close")
+        .icon(IconName::Close)
+        .ghost()
+        .xsmall()
+        .accessibility_label(lang.tr("Close search"))
+        .tooltip(lang.tr("Close search"))
+        .on_click(on_message(root, search_msg(SearchEvent::ToggleSearch)));
 
-    let close_btn = button(text("✕").size(12.0))
-        .on_press(SearchEvent::ToggleSearch)
-        .padding([2, 6])
-        .style(icon_button_style);
-
-    container(
-        row![
-            text("🔍").size(12.0),
-            input.width(Length::Fill),
-            label_text,
-            prev_btn,
-            next_btn,
-            close_btn,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([6, 10])
-    .style(bordered_bar_style)
-    .boxed()
+    bar.child(prev).child(next).child(close).into_any_element()
 }

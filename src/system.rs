@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crabot::tools::ToolRegistry;
-use iced::Task;
 
+use crate::app::task::AppTask;
 use crate::app::{App, ConversationEvent, Message, PromptOptions, PromptWorkspaceState};
 
 /// Minimal prompt used when no section contributes any text.
@@ -153,8 +153,8 @@ pub(crate) struct WorkspaceScan {
 pub(crate) fn scan_workspace_content(
     workspace: PathBuf,
     agents_md_preferred: Option<bool>,
-) -> Task<Message> {
-    Task::perform(
+) -> AppTask {
+    AppTask::perform(
         async move {
             let path = workspace.clone();
             let (agents_md_exists, agents_md_content) =
