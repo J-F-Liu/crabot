@@ -8,10 +8,11 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
-    Anchor, AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    Anchor, AnyElement, App as GpuiApp, ElementId, IntoElement as _, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TextAlign, WeakEntity,
+    Window, div, px,
 };
 
 use crate::app::{Message, PromptEvent, PromptMenu};
@@ -38,6 +39,7 @@ pub(crate) fn expandable_header(
         .child(
             Checkbox::new(ElementId::from(format!("prompt-enable-{name}")))
                 .label(lang.tr(name).to_string())
+                .text_size(px(16.0))
                 .checked(checked)
                 .on_change(on_bool_message(root, move |v| {
                     Message::Prompt(PromptEvent::ToggleEnabled(name, v))
@@ -53,36 +55,60 @@ pub(crate) fn expandable_header(
         .into_any_element()
 }
 
+/// Two-column prompt row: leading label and trailing control.
+fn field_row(label: impl gpui_kit::IntoElement, control: impl gpui_kit::IntoElement) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .child(div().flex_1().min_w_0().child(label))
+        .child(div().flex_1().min_w_0().child(control))
+        .into_any_element()
+}
+
+/// Styled select cell shared by prompt file pickers.
+fn picker_control(key: &SelectKey, bindings: &Bindings, cx: &GpuiApp) -> AnyElement {
+    match bindings.select(key) {
+        Some(e) => Select::new(&e)
+            .small()
+            .w_full()
+            .h(px(30.0))
+            .text_size(px(16.0))
+            .bg(cx.theme().button)
+            .into_any_element(),
+        None => div().into_any_element(),
+    }
+}
+
 pub(crate) fn preamble_picker_view(
     checked: bool,
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
+    cx: &GpuiApp,
 ) -> AnyElement {
-    let mut row = h_flex().w_full().items_center().gap_1().child(
-        Checkbox::new("preamble-enable")
-            .label(lang.tr(PREAMBLE).to_string())
-            .checked(checked)
-            .on_change(on_bool_message(root, |v| {
-                Message::Prompt(PromptEvent::ToggleEnabled(PREAMBLE, v))
-            })),
-    );
-    if let Some(e) = bindings.select(&SelectKey::Preamble) {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Select::new(&e).small().w_full()),
-        );
-    }
-    row = row.child(icons::msg_icon_button(
-        "preamble-refresh",
-        IconName::RefreshCw,
-        lang.tr("Refresh"),
-        root,
-        Message::Prompt(PromptEvent::RefreshPreambleOptions),
-    ));
-    row.into_any_element()
+    let label = Checkbox::new("preamble-enable")
+        .label(lang.tr(PREAMBLE).to_string())
+        .text_size(px(16.0))
+        .checked(checked)
+        .on_change(on_bool_message(root, |v| {
+            Message::Prompt(PromptEvent::ToggleEnabled(PREAMBLE, v))
+        }));
+    // 1.6.0 refreshed the file list whenever the picker was opened.
+    let refresh_root = root.clone();
+    let picker = div()
+        .id("preamble-picker-wrap")
+        .w_full()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            dispatch_deferred(
+                &refresh_root,
+                window,
+                cx,
+                vec![Message::Prompt(PromptEvent::RefreshPreambleOptions)],
+            );
+        })
+        .child(picker_control(&SelectKey::Preamble, bindings, cx));
+    field_row(label, picker)
 }
 
 /// Skills checkbox + multi-select popover of skill files.
@@ -93,6 +119,7 @@ pub(crate) fn skills_picker_view(
     selected: &[String],
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let summary = if selected.is_empty() {
         lang.tr("None selected").to_string()
@@ -108,6 +135,7 @@ pub(crate) fn skills_picker_view(
     let content_root = root.clone();
     let popover = Popover::new("skills-popover")
         .anchor(Anchor::TopLeft)
+        .w(px(240.0))
         .open(expanded)
         .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
             dispatch_deferred(
@@ -124,6 +152,11 @@ pub(crate) fn skills_picker_view(
             Button::new("skills-trigger")
                 .small()
                 .w_full()
+                .h(px(30.0))
+                .text_size(px(16.0))
+                .dropdown_caret(true)
+                .border_1()
+                .border_color(cx.theme().border)
                 .label(summary),
         )
         .content(move |_, _, _| -> AnyElement {
@@ -143,27 +176,21 @@ pub(crate) fn skills_picker_view(
             }
             div()
                 .id("skills-popover-scroll")
+                .w_full()
                 .max_h(px(280.0))
-                .min_w(px(240.0))
                 .child(col)
                 .overflow_y_scroll()
                 .into_any_element()
         });
 
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_1()
-        .child(
-            Checkbox::new("skills-enable")
-                .label(lang.tr(SKILLS).to_string())
-                .checked(enabled)
-                .on_change(on_bool_message(root, |v| {
-                    Message::Prompt(PromptEvent::ToggleEnabled(SKILLS, v))
-                })),
-        )
-        .child(div().flex_1().min_w_0().child(popover))
-        .into_any_element()
+    let label = Checkbox::new("skills-enable")
+        .label(lang.tr(SKILLS).to_string())
+        .text_size(px(16.0))
+        .checked(enabled)
+        .on_change(on_bool_message(root, |v| {
+            Message::Prompt(PromptEvent::ToggleEnabled(SKILLS, v))
+        }));
+    field_row(label, popover.into_any_element())
 }
 
 pub(crate) fn workspace_field_view(
@@ -171,24 +198,16 @@ pub(crate) fn workspace_field_view(
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
+    cx: &GpuiApp,
 ) -> AnyElement {
-    let mut row = h_flex().w_full().items_center().gap_1().child(
-        Checkbox::new("workspace-enable")
-            .label(lang.tr(WORKSPACE).to_string())
-            .checked(field.0)
-            .on_change(on_bool_message(root, |v| {
-                Message::Prompt(PromptEvent::ToggleEnabled(WORKSPACE, v))
-            })),
-    );
-    if let Some(e) = bindings.select(&SelectKey::Workspace) {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Select::new(&e).small().w_full()),
-        );
-    }
-    row.into_any_element()
+    let label = Checkbox::new("workspace-enable")
+        .label(lang.tr(WORKSPACE).to_string())
+        .text_size(px(16.0))
+        .checked(field.0)
+        .on_change(on_bool_message(root, |v| {
+            Message::Prompt(PromptEvent::ToggleEnabled(WORKSPACE, v))
+        }));
+    field_row(label, picker_control(&SelectKey::Workspace, bindings, cx))
 }
 
 pub(crate) fn agents_md_field_view(
@@ -197,6 +216,7 @@ pub(crate) fn agents_md_field_view(
 ) -> AnyElement {
     Checkbox::new("agents-md-enable")
         .label(AGENTS_MD.to_string())
+        .text_size(px(16.0))
         .checked(field.0)
         .on_change(on_bool_message(root, |v| {
             Message::Prompt(PromptEvent::ToggleEnabled(AGENTS_MD, v))
@@ -209,10 +229,13 @@ pub(crate) fn date_field_view(
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let mut row = h_flex().w_full().items_center().gap_2().child(
         Checkbox::new("date-enable")
             .label(lang.tr(DATE).to_string())
+            .text_size(px(16.0))
+            .flex_1()
             .checked(field.0)
             .on_change(on_bool_message(root, |v| {
                 Message::Prompt(PromptEvent::ToggleEnabled(DATE, v))
@@ -220,10 +243,19 @@ pub(crate) fn date_field_view(
     );
     if let Some(e) = bindings.input(&FieldKey::PromptDate) {
         row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(&e).id("prompt-date-input").small()),
+            div().w(px(110.0)).child(
+                Input::new(&e)
+                    .id("prompt-date-input")
+                    .small()
+                    .w_full()
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .text_size(px(16.0))
+                    .rounded(px(2.0))
+                    .bg(cx.theme().button)
+                    .border_color(super::theme::active_colors(cx).border_strong)
+                    .text_align(TextAlign::Center),
+            ),
         );
     }
     row.into_any_element()

@@ -80,9 +80,6 @@ impl FieldKey {
         use FieldKind::*;
         match self {
             Self::Composer
-            | Self::Recipe(_)
-            | Self::ProviderExtraBody
-            | Self::ProviderHeaders
             | Self::CustomToolDescription(_)
             | Self::CustomToolBody(_)
             | Self::CustomToolResponseTemplate(_) => Textarea,
@@ -101,6 +98,7 @@ pub(crate) enum SelectKey {
     Workspace,
 
     Language,
+    ProviderSelect,
     ProviderApiType,
     ProviderAuth,
     ModelOffer,

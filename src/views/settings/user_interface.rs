@@ -3,15 +3,17 @@
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::{
     AnyElement, App as GpuiApp, Hsla, IntoElement as _, ParentElement as _, Styled as _,
-    WeakEntity, Window, div, px,
+    WeakEntity, Window, div, px, relative,
 };
 
-use super::{SettingsEvent, SettingsState, hint_label, settings_event_message, settings_heading};
+use super::{
+    SettingsEvent, SettingsState, hint, section_title, settings_card, settings_event_message,
+    settings_heading,
+};
 use crate::app_view::{AppView, Bindings, SelectKey, SliderKey};
 use crate::views::theme::{preset_preview, swatch_id};
 use crate::widgets::on_message;
@@ -28,44 +30,46 @@ pub(super) fn user_interface_page(
 ) -> AnyElement {
     let lang = state.language;
 
-    let mut language_box = GroupBox::new()
-        .id("settings-ui-language")
-        .title(lang.tr("Language"))
-        .outline()
-        .w_full();
-    if let Some(select) = super::settings_select(&SelectKey::Language, bindings) {
+    let mut language_box = settings_card(cx)
+        .py(px(6.0))
+        .child(section_title(lang.tr("Language"), cx));
+    if let Some(select) = super::settings_select(&SelectKey::Language, bindings, cx) {
         language_box = language_box.child(
-            select
-                .id("settings-language-select")
-                .placeholder(lang.tr("Language"))
-                .accessibility_label(lang.tr("Language")),
+            div().w(px(220.0)).child(
+                select
+                    .id("settings-language-select")
+                    .h(px(28.0))
+                    .text_size(px(13.0))
+                    .placeholder(lang.tr("Language"))
+                    .accessibility_label(lang.tr("Language")),
+            ),
         );
     }
 
-    let mut font_box = GroupBox::new()
-        .id("settings-ui-font-scale")
-        .title(lang.tr("Font scale"))
-        .outline()
-        .w_full();
     let mut scale_row = div().w_full().flex().items_center().gap_2();
     if let Some(e) = bindings.slider(SliderKey::FontScale) {
-        scale_row = scale_row.child(div().flex_1().child(Slider::new(&e).w_full()));
+        scale_row = scale_row.child(Slider::new(&e).w(px(220.0)));
     }
-    scale_row = scale_row.child(Label::new(format!(
-        "{}%",
-        (state.font_scale * 100.0).round() as i32
-    )));
-    font_box = font_box.child(
-        v_flex().w_full().gap_1().child(scale_row).child(
-            hint_label(lang.tr("Chat text size; Ctrl + and Ctrl - also zoom."))
-                .text_color(cx.theme().muted_foreground),
+    scale_row = scale_row.child(
+        div().w(px(44.0)).child(
+            Label::new(format!("{}%", (state.font_scale * 100.0).round() as i32))
+                .text_size(px(13.0))
+                .line_height(relative(1.375)),
         ),
     );
+    let font_box = settings_card(cx)
+        .py(px(6.0))
+        .child(section_title(lang.tr("Font scale"), cx))
+        .child(scale_row)
+        .child(hint(
+            cx,
+            lang.tr("Chat text size; Ctrl + and Ctrl - also zoom."),
+        ));
 
     v_flex()
         .w_full()
-        .gap_3()
-        .child(settings_heading(lang.tr("User Interface")))
+        .gap(px(8.0))
+        .child(settings_heading(lang.tr("User Interface"), cx))
         .child(language_box)
         .child(theme_style_card(state, root, cx))
         .child(font_box)
@@ -76,7 +80,11 @@ const SWATCH_PREVIEW_HEIGHT: f32 = 48.0;
 const SWATCH_LABEL_MIN_HEIGHT: f32 = 28.0;
 
 /// Six theme presets laid out as clickable palette previews.
-fn theme_style_card(state: &SettingsState, root: &WeakEntity<AppView>, cx: &GpuiApp) -> GroupBox {
+fn theme_style_card(
+    state: &SettingsState,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> gpui_kit::Div {
     let lang = state.language;
     let selected_theme = state.theme;
 
@@ -91,28 +99,15 @@ fn theme_style_card(state: &SettingsState, root: &WeakEntity<AppView>, cx: &Gpui
         ));
     }
 
-    GroupBox::new()
-        .id("settings-ui-theme-style")
-        .title(lang.tr("Theme style"))
-        .outline()
-        .w_full()
-        .child(
-            v_flex().w_full().gap_2().child(swatches).child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        hint_label(
-                            lang.tr("Choose the theme that best matches your surroundings."),
-                        )
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        hint_label(lang.tr(selected_theme.recommendation()))
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            ),
-        )
+    settings_card(cx)
+        .py(px(6.0))
+        .child(section_title(lang.tr("Theme style"), cx))
+        .child(swatches)
+        .child(hint(
+            cx,
+            lang.tr("Choose the theme that best matches your surroundings."),
+        ))
+        .child(hint(cx, lang.tr(selected_theme.recommendation())))
 }
 
 /// One clickable palette preview tile in the horizontal theme picker.
@@ -124,14 +119,27 @@ fn theme_swatch(
     cx: &GpuiApp,
 ) -> AnyElement {
     let preview = preset_preview(preset);
-    let fixed_line = |color: Hsla, w: f32| div().w(px(w)).h(px(3.0)).rounded(px(1.5)).bg(color);
-    let flex_line = |color: Hsla| div().flex_1().h(px(3.0)).rounded(px(1.5)).bg(color);
+    let fixed_line = |color: Hsla, w: f32| {
+        div()
+            .w(px(w))
+            .h(px(3.0))
+            .flex_shrink_0()
+            .rounded(px(1.5))
+            .bg(color)
+    };
+    let flex_line = |color: Hsla| {
+        div()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .h(px(3.0))
+            .rounded(px(1.5))
+            .bg(color)
+    };
 
     let mini_card = div()
         .w_full()
-        .flex_1()
-        .min_h_0()
-        .p_1()
+        .px(px(5.0))
+        .py(px(4.0))
         .rounded(px(3.0))
         .bg(preview.card)
         .border_1()
@@ -143,25 +151,25 @@ fn theme_swatch(
                 .child(
                     h_flex()
                         .w_full()
-                        .items_center()
-                        .gap_1()
-                        .child(flex_line(preview.text))
-                        .child(div().w(px(12.0))),
+                        .child(flex_line(preview.text).flex_grow(3.0))
+                        .child(div().flex_grow(2.0).flex_basis(px(0.0))),
                 )
                 .child(
                     h_flex()
                         .w_full()
-                        .items_center()
-                        .gap_1()
-                        .child(div().w(px(20.0)))
-                        .child(flex_line(preview.muted)),
+                        .child(flex_line(preview.muted).flex_grow(2.0))
+                        .child(div().flex_grow(3.0).flex_basis(px(0.0))),
                 ),
         );
 
     let preview_panel = div()
         .w_full()
         .h(px(SWATCH_PREVIEW_HEIGHT))
-        .p_1()
+        .px(px(6.0))
+        .py(px(5.0))
+        .flex()
+        .flex_col()
+        .justify_center()
         .rounded(px(6.0))
         .border_2()
         .bg(preview.bg)
@@ -173,13 +181,12 @@ fn theme_swatch(
         .child(
             v_flex()
                 .w_full()
-                .h_full()
-                .gap_1()
+                .gap(px(4.0))
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap_1()
+                        .gap(px(4.0))
                         .child(fixed_line(preview.accent, 16.0))
                         .child(flex_line(preview.muted)),
                 )
@@ -188,13 +195,14 @@ fn theme_swatch(
 
     let label = div()
         .w_full()
-        .min_h(px(SWATCH_LABEL_MIN_HEIGHT))
+        .h(px(SWATCH_LABEL_MIN_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
         .child(
             Label::new(lang.tr(preset.label()))
                 .text_size(px(11.0))
+                .line_height(relative(1.375))
                 .text_color(if selected {
                     cx.theme().primary
                 } else {
@@ -218,7 +226,7 @@ fn theme_swatch(
             v_flex()
                 .w_full()
                 .items_center()
-                .gap_1()
+                .gap(px(5.0))
                 .child(preview_panel)
                 .child(label),
         )

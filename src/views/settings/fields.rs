@@ -621,6 +621,21 @@ pub(crate) fn settings_select_spec(
                 .collect();
             Some((opts, Some(state.language.label().to_string())))
         }
+        SelectKey::ProviderSelect => {
+            let opts = state
+                .working_models
+                .providers
+                .iter()
+                .map(|(id, p)| SelectOption::new(id, p.name.clone()))
+                .collect();
+            let selected = (!state.selected_provider_id.is_empty()
+                && state
+                    .working_models
+                    .providers
+                    .contains_key(&state.selected_provider_id))
+            .then(|| state.selected_provider_id.clone());
+            Some((opts, selected))
+        }
         SelectKey::ProviderApiType => {
             let opts = ai_models::API_TYPES.iter().map(|t| pair(t)).collect();
             Some((opts, Some(state.provider_api_type.clone())))
@@ -753,6 +768,9 @@ pub(crate) fn settings_select_message(key: &SelectKey, value: &str) -> Option<Me
             let lang = Lang::ALL.into_iter().find(|l| l.label() == value)?;
             SettingsEvent::SetLanguage(lang)
         }
+        SelectKey::ProviderSelect => {
+            SettingsEvent::Models(ai_models::ModelsEvent::SelectProvider(value.to_string()))
+        }
         SelectKey::ProviderApiType => SettingsEvent::Models(
             ai_models::ModelsEvent::EditProviderApiType(value.to_string()),
         ),
@@ -802,6 +820,9 @@ pub(crate) fn active_settings_selects(state: &SettingsState) -> Vec<SelectKey> {
         SettingsTab::AiModels => {
             let is_editing = !state.selected_provider_id.is_empty() || state.is_new_provider;
             let mut keys = Vec::new();
+            if !state.working_models.providers.is_empty() {
+                keys.push(SelectKey::ProviderSelect);
+            }
             if is_editing {
                 keys.extend([SelectKey::ProviderApiType, SelectKey::ProviderAuth]);
             }

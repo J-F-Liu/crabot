@@ -56,6 +56,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ),
     // ── AI Models page (ai_models.rs) ──
     ("Model Providers", "模型服务商"),
+    ("Select a provider", "选择服务商"),
     ("Name", "名称"),
     ("Provider name", "服务商名称"),
     ("Base URL", "接口地址"),

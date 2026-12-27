@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, App as GpuiApp, AppContext as _, AsyncWindowContext, Context, Entity,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement as _, KeyBinding,
     ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
-    WindowId, div, px,
+    WindowId, div, px, relative,
 };
 
 use crate::app::attention::{self, Attention};
@@ -801,6 +801,7 @@ impl Render for AppView {
                         right_visible,
                         lang,
                         &self.weak_self,
+                        cx,
                     ))
                     .child(center_pane::session_header_block(
                         &self.app,
@@ -850,6 +851,7 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .size_full()
+            .line_height(relative(1.375))
             .child({
                 if let Some(latest) = &self.app.overlay.update_available {
                     update::update_banner(

@@ -3,20 +3,21 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::Selectable as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::form::Field;
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::button::{
+    Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _,
+};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::separator::Separator;
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, IntoElement as _, ParentElement as _, Render,
-    Styled as _, WeakEntity, Window, div, px,
+    AnyElement, App as GpuiApp, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TextAlign, WeakEntity, Window, div, px,
+    relative,
 };
+use indexmap::IndexMap;
+use tokio_util::sync::CancellationToken;
 
 use crate::app::{Message, ModelSettingsEvent};
 use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
@@ -24,14 +25,12 @@ use crate::tools::custom::{
     CustomTool, HttpHeader, HttpRequest, ToolKind, ToolList, ToolMode, ToolParameter,
 };
 use crate::tools::mcp::{McpList, McpServer, McpTransport};
+use crate::views::theme::{ModeColors, active_colors, input_background};
 use crate::widgets::{PlainSelect, on_message};
 use crabot::i18n::Lang;
 use crabot::model::{ModelConfig, ModelList, Provider, TaskModels};
 use crabot::model_database::ModelDatabase;
 use crabot::settings::ThemePreset;
-use gpui_kit::InteractiveElement as _;
-use indexmap::IndexMap;
-use tokio_util::sync::CancellationToken;
 
 pub mod about;
 pub mod ai_models;
@@ -783,100 +782,269 @@ settings_event_from! {
     About(about::AboutEvent),
 }
 
-pub(crate) fn settings_input(key: &FieldKey, bindings: &Bindings, label: &str) -> Option<Input> {
+pub(crate) fn settings_input_h(
+    key: &FieldKey,
+    bindings: &Bindings,
+    label: &str,
+    cx: &GpuiApp,
+    height: f32,
+) -> Option<Input> {
     let entity = bindings.input(key)?;
-    Some(Input::new(&entity).small().aria_label(label.to_string()))
+    let c = palette(cx);
+    let input = Input::new(&entity)
+        .small()
+        .text_size(px(13.0))
+        .aria_label(label.to_string());
+    Some(
+        gpui_kit::Styled::h(input, px(height))
+            .w_full()
+            .rounded(px(2.0))
+            .bg(input_background(cx))
+            .border_color(c.border_strong),
+    )
+}
+
+/// Standard 1.6.0 single-line field (`text_input` with 4px padding).
+pub(crate) fn settings_input(
+    key: &FieldKey,
+    bindings: &Bindings,
+    label: &str,
+    cx: &GpuiApp,
+) -> Option<Input> {
+    settings_input_h(key, bindings, label, cx, 26.0)
+}
+
+/// Compact field matching 1.6.0's 2px-padding numeric/utility inputs.
+pub(crate) fn settings_input_compact(
+    key: &FieldKey,
+    bindings: &Bindings,
+    label: &str,
+    cx: &GpuiApp,
+) -> Option<Input> {
+    settings_input_h(key, bindings, label, cx, 22.0)
 }
 
 pub(crate) fn settings_textarea(
     key: &FieldKey,
     bindings: &Bindings,
     label: &str,
+    cx: &GpuiApp,
 ) -> Option<Textarea> {
     let entity = bindings.textarea(key)?;
-    Some(Textarea::new(&entity).small().aria_label(label.to_string()))
+    let c = palette(cx);
+    Some(
+        Textarea::new(&entity)
+            .small()
+            .text_size(px(13.0))
+            .line_height(relative(1.375))
+            .rounded(px(2.0))
+            .bg(input_background(cx))
+            .border_color(c.border_strong)
+            .aria_label(label.to_string()),
+    )
 }
 
-pub(crate) fn settings_select(key: &SelectKey, bindings: &Bindings) -> Option<PlainSelect> {
+pub(crate) fn settings_select(
+    key: &SelectKey,
+    bindings: &Bindings,
+    cx: &GpuiApp,
+) -> Option<PlainSelect> {
     let entity = bindings.select(key)?;
-    Some(Select::new(&entity).small().w_full())
+    Some(
+        Select::new(&entity)
+            .w_full()
+            .bg(palette(cx).surface)
+            .rounded(px(6.0))
+            .text_size(px(16.0)),
+    )
 }
 
-pub(crate) fn settings_select_or_empty(key: &SelectKey, bindings: &Bindings) -> AnyElement {
-    settings_select(key, bindings)
-        .map(|select| select.into_any_element())
-        .unwrap_or_else(|| div().into_any_element())
+/// Active palette for the settings dialog chrome.
+pub(crate) fn palette(cx: &GpuiApp) -> &'static ModeColors {
+    active_colors(cx)
+}
+
+fn card_surface(cx: &GpuiApp, bg: gpui_kit::Rgba, radius: f32) -> Div {
+    v_flex()
+        .w_full()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(palette(cx).border)
+        .bg(bg)
+}
+
+/// Recessed settings card matching the 1.6.0 iced form cards.
+pub(crate) fn settings_card(cx: &GpuiApp) -> Div {
+    card_surface(cx, palette(cx).recessed, 8.0)
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(8.0))
+}
+
+/// Nested card used for model details and editable key/value rows.
+pub(crate) fn sub_card(cx: &GpuiApp) -> Div {
+    card_surface(cx, palette(cx).card, 6.0)
+        .gap(px(4.0))
+        .p(px(8.0))
+}
+
+fn hrule(color: gpui_kit::Rgba) -> Div {
+    div().w_full().h(px(1.0)).flex_shrink_0().bg(color)
+}
+
+/// Thin divider in the border color.
+pub(crate) fn card_rule(cx: &GpuiApp) -> Div {
+    hrule(palette(cx).border)
+}
+
+/// Thin divider in the accent color.
+pub(crate) fn accent_rule(cx: &GpuiApp) -> Div {
+    hrule(palette(cx).accent)
+}
+
+/// Label with a stable id derived from its text and a caller-supplied prefix.
+fn named_label(prefix: &str, text: impl Into<SharedString>) -> Label {
+    let text = text.into();
+    Label::new(text.clone())
+        .id(format!("{prefix}-{}", text.as_ref()))
+        .line_height(relative(1.375))
+}
+
+/// Bold muted title inside a settings card.
+pub(crate) fn section_title(title: impl Into<SharedString>, cx: &GpuiApp) -> Label {
+    named_label("settings-section-title", title)
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(12.0))
+        .text_color(cx.theme().muted_foreground)
+}
+
+/// Muted 11px hint line used throughout settings forms.
+pub(crate) fn hint(cx: &GpuiApp, text: impl Into<SharedString>) -> Label {
+    named_label("settings-hint", text)
+        .text_size(px(11.0))
+        .text_color(cx.theme().muted_foreground)
+}
+
+/// Small error text for settings forms and list footers.
+pub(crate) fn error_label(cx: &GpuiApp, text: impl Into<SharedString>, size: f32) -> Label {
+    named_label("settings-error", text)
+        .text_size(px(size))
+        .text_color(palette(cx).danger_text)
+}
+
+/// Right-aligned 90px label cell used by inline settings form rows.
+pub(crate) fn form_label(label: impl Into<SharedString>, cx: &GpuiApp) -> Div {
+    div()
+        .w(px(90.0))
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .child(
+            named_label("settings-form-label", label)
+                .w_full()
+                .text_align(TextAlign::Right)
+                .text_size(px(14.0))
+                .text_color(palette(cx).text),
+        )
+}
+
+/// One inline form row: right-aligned label column plus a fill-width control.
+pub(crate) fn form_row(
+    label: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &GpuiApp,
+) -> Div {
+    h_flex()
+        .w_full()
+        .gap(px(10.0))
+        .items_center()
+        .child(form_label(label, cx))
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+/// Top-aligned variant for multi-line controls.
+pub(crate) fn form_row_top(
+    label: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &GpuiApp,
+) -> Div {
+    h_flex()
+        .w_full()
+        .gap(px(10.0))
+        .items_start()
+        .child(div().pt(px(3.0)).child(form_label(label, cx)))
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+/// Muted ✕ delete button matching the 1.6.0 list rows.
+pub(crate) fn delete_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<SharedString>,
+    root: &WeakEntity<AppView>,
+    event: impl Into<SettingsEvent>,
+    cx: &GpuiApp,
+) -> Button {
+    let c = palette(cx);
+    let custom = ButtonCustomVariant::new(cx)
+        .foreground(c.text_muted.into())
+        .hover_foreground(c.danger_text.into());
+    Button::new(id)
+        .custom(custom)
+        .xsmall()
+        .rounded(ButtonRounded::Small)
+        .label("✕")
+        .accessibility_label(label)
+        .on_click(settings_click(root, event))
 }
 
 /// Key/value input row with a trailing delete button for editable list entries.
 pub(crate) fn key_value_row(
-    id: impl Into<gpui_kit::ElementId>,
     key_input: Option<Input>,
     value_input: Option<Input>,
     delete: Button,
+    cx: &GpuiApp,
 ) -> Div {
-    div().w_full().child(
-        GroupBox::new().id(id).outline().child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .children(key_input.map(|i| i.w_full())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .children(value_input.map(|i| i.w_full())),
-                )
-                .child(delete),
-        ),
+    sub_card(cx).child(
+        h_flex()
+            .w_full()
+            .gap(px(8.0))
+            .items_center()
+            .child(div().flex_1().flex_grow(2.0).min_w_0().children(key_input))
+            .child(
+                div()
+                    .flex_1()
+                    .flex_grow(3.0)
+                    .min_w_0()
+                    .children(value_input),
+            )
+            .child(delete),
     )
 }
 
-/// Unique element id tied to the caller location so repeated labels don't collide.
-#[track_caller]
-fn caller_id() -> gpui_kit::ElementId {
-    gpui_kit::ElementId::CodeLocation(*std::panic::Location::caller())
-}
-
-#[track_caller]
-pub(crate) fn hint_label(text: impl Into<gpui_kit::SharedString>) -> Label {
-    Label::new(text.into()).id(caller_id()).text_xs()
-}
-
-#[track_caller]
-fn field_with_control(label: &str, hint: &str, control: Option<AnyElement>) -> Field {
-    let mut col = v_flex().w_full().gap_1();
+fn field_stack(control: Option<AnyElement>, hint_text: &str, cx: &GpuiApp) -> Div {
+    let mut col = v_flex().w_full().gap(px(4.0));
     if let Some(control) = control {
         col = col.child(control);
     }
-    if !hint.is_empty() {
-        col = col.child(hint_label(hint));
+    if !hint_text.is_empty() {
+        col = col.child(hint(cx, hint_text));
     }
-    Field::new().label(label.to_string()).child(col)
+    col
 }
 
-#[track_caller]
-pub(crate) fn input_field(label: &str, hint: &str, input: Option<Input>) -> Field {
-    field_with_control(
-        label,
-        hint,
-        input.map(|input| input.w_full().into_any_element()),
-    )
+pub(crate) fn input_field(label: &str, hint_text: &str, input: Option<Input>, cx: &GpuiApp) -> Div {
+    let control = field_stack(input.map(|input| input.into_any_element()), hint_text, cx);
+    form_row(label, control, cx)
 }
 
-#[track_caller]
-pub(crate) fn textarea_field(label: &str, hint: &str, area: Option<Textarea>) -> Field {
-    field_with_control(
-        label,
-        hint,
-        area.map(|area| area.w_full().into_any_element()),
-    )
+pub(crate) fn textarea_field(
+    label: &str,
+    hint_text: &str,
+    area: Option<Textarea>,
+    cx: &GpuiApp,
+) -> Div {
+    let control = field_stack(area.map(|area| area.into_any_element()), hint_text, cx);
+    form_row_top(label, control, cx)
 }
 
 pub(crate) fn save_action_row(
@@ -895,21 +1063,85 @@ pub(crate) fn save_action_row(
         .w_full()
         .flex()
         .justify_end()
-        .pt_2()
+        .pt(px(8.0))
         .child(
             Button::new(("settings-save", tab as usize))
                 .primary()
+                .small()
+                .h(px(28.0))
+                .px(px(10.0))
+                .text_size(px(13.0))
                 .label(label)
                 .on_click(on_message(root, settings_event_message(on_save))),
         )
         .into_any_element()
 }
 
-#[track_caller]
-pub(crate) fn settings_heading(title: impl Into<gpui_kit::SharedString>) -> Label {
-    Label::new(title.into())
-        .id(caller_id())
+pub(crate) fn settings_heading(title: impl Into<SharedString>, cx: &GpuiApp) -> Label {
+    named_label("settings-heading", title)
         .font_weight(FontWeight::BOLD)
+        .text_size(px(13.0))
+        .text_color(palette(cx).accent)
+}
+
+/// Disclosure button for collapsible cards and sections.
+pub(crate) fn collapse_toggle(
+    id: impl Into<gpui_kit::ElementId>,
+    expanded: bool,
+    accessibility: impl Into<SharedString>,
+    root: &WeakEntity<AppView>,
+    event: impl Into<SettingsEvent>,
+    content: impl IntoElement,
+) -> Button {
+    Button::new(id)
+        .text()
+        .small()
+        .icon(if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        })
+        .accessibility_label(accessibility)
+        .on_click(settings_click(root, event))
+        .child(content)
+}
+
+/// Label + "+ Add" action with indented sub-cards beneath.
+pub(crate) fn add_section(
+    label: &str,
+    add_id: impl Into<gpui_kit::ElementId>,
+    root: &WeakEntity<AppView>,
+    event: impl Into<SettingsEvent>,
+    cards: Vec<AnyElement>,
+    cx: &GpuiApp,
+) -> Div {
+    let header = h_flex()
+        .w_full()
+        .gap(px(10.0))
+        .items_center()
+        .child(form_label(label.to_string(), cx))
+        .child(
+            Button::new(add_id)
+                .secondary()
+                .small()
+                .h(px(24.0))
+                .px(px(10.0))
+                .text_size(px(12.0))
+                .border_1()
+                .border_color(palette(cx).border)
+                .label("+ Add")
+                .on_click(settings_click(root, event)),
+        );
+    let mut section = v_flex().w_full().gap(px(6.0)).child(header);
+    if !cards.is_empty() {
+        section = section.child(
+            div()
+                .w_full()
+                .pl(px(100.0))
+                .child(v_flex().w_full().gap(px(6.0)).children(cards)),
+        );
+    }
+    section
 }
 
 // ── Persistent dialog content entity ─────────────────────────────────
@@ -953,20 +1185,41 @@ impl Render for SettingsDialogContent {
                 SettingsTab::ToolPlayground,
                 SettingsTab::About,
             ];
-            let mut side = v_flex().w(px(170.0)).flex_shrink_0().gap_1().p_1();
+            let c = palette(vcx);
+            let mut side = v_flex()
+                .w(px(160.0))
+                .h_full()
+                .flex_shrink_0()
+                .gap(px(2.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.surface);
             for (index, tab) in tabs.into_iter().enumerate() {
-                side = side.child(
-                    Button::new(("settings-nav", index))
-                        .ghost()
-                        .small()
-                        .label(tab_title(tab, lang))
-                        .selected(state.selected_tab == tab)
-                        .w_full()
-                        .on_click(on_message(
-                            &root,
-                            settings_event_message(SettingsEvent::SelectTab(tab)),
-                        )),
-                );
+                let active = state.selected_tab == tab;
+                let button = Button::new(("settings-nav", index))
+                    .small()
+                    .accessibility_label(tab_title(tab, lang))
+                    .w_full()
+                    .rounded(px(6.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_start()
+                            .child(tab_title(tab, lang)),
+                    );
+                let button = if active {
+                    button.primary()
+                } else {
+                    button.ghost()
+                };
+                side = side.child(button.on_click(on_message(
+                    &root,
+                    settings_event_message(SettingsEvent::SelectTab(tab)),
+                )));
             }
 
             let page: AnyElement = match state.selected_tab {
@@ -1012,24 +1265,25 @@ impl Render for SettingsDialogContent {
                 .child(page)
                 .overflow_y_scrollbar();
 
-            // Prefer a 640px body, shrinking with small windows so Dialog's title, close
-            // button and max-height bound never clip off the bottom of this content.
+            // Keep the 1.6.0 body size and shrink on small viewports so the dialog never clips.
             let viewport_height = f32::from(window.viewport_size().height);
-            let content_height = (viewport_height - 140.0).clamp(320.0, 640.0);
+            let content_height = (viewport_height - 150.0).clamp(320.0, 721.5);
 
             v_flex()
                 .w_full()
                 .h(px(content_height))
                 .min_h_0()
+                .gap(px(12.0))
+                .line_height(relative(1.375))
+                .child(accent_rule(vcx))
                 .child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .flex()
-                        .gap_3()
+                        .gap(px(16.0))
                         .child(side)
-                        .child(Separator::vertical())
                         .child(scroll_body),
                 )
                 .into_any_element()

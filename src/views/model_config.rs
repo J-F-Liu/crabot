@@ -7,10 +7,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, ElementId, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, div, px,
+    AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, div, px, relative,
 };
 
 use crate::app::{Message, ModelSettingsEvent};
@@ -105,6 +105,30 @@ fn model_cfg_message(event: Event) -> Message {
     Message::ModelSettings(ModelSettingsEvent::ModelConfig(event))
 }
 
+fn model_tab_button(
+    id: ElementId,
+    label: String,
+    selected: bool,
+    event: Event,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> Button {
+    let button = Button::new(id)
+        .small()
+        .px(px(8.0))
+        .rounded_tl(px(6.0))
+        .rounded_tr(px(6.0))
+        .border_1()
+        .border_color(cx.theme().border)
+        .label(label)
+        .on_click(on_message(root, model_cfg_message(event)));
+    if selected {
+        button.primary()
+    } else {
+        button.secondary()
+    }
+}
+
 pub(crate) fn model_config_view(
     provided_models: &ModelList,
     selected: &str,
@@ -112,72 +136,76 @@ pub(crate) fn model_config_view(
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let multi_active = multi.is_active(provided_models);
-    let mut tabs = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap_1();
+    let mut tabs_row = h_flex().flex_nowrap().items_center().gap(px(2.0));
     for name in provided_models.models.keys() {
-        let is_selected = !multi_active && name.as_str() == selected;
-        tabs = tabs.child(
-            Button::new(ElementId::from(format!("model-tab-{name}")))
-                .small()
-                .ghost()
-                .label(name.clone())
-                .selected(is_selected)
-                .on_click(on_message(
-                    root,
-                    model_cfg_message(Event::SelectModelConfig(name.clone())),
-                )),
-        );
+        tabs_row = tabs_row.child(model_tab_button(
+            ElementId::from(format!("model-tab-{name}")),
+            name.clone(),
+            !multi_active && name.as_str() == selected,
+            Event::SelectModelConfig(name.clone()),
+            root,
+            cx,
+        ));
     }
     if multi_tab_visible(provided_models) {
-        tabs = tabs.child(
-            Button::new("model-tab-multi")
-                .small()
-                .ghost()
-                .label(lang.tr(MULTI_TAB_TITLE).to_string())
-                .selected(multi_active)
-                .on_click(on_message(
-                    root,
-                    model_cfg_message(Event::SelectMultiModelTab),
-                )),
-        );
+        tabs_row = tabs_row.child(model_tab_button(
+            "model-tab-multi".into(),
+            lang.tr(MULTI_TAB_TITLE).to_string(),
+            multi_active,
+            Event::SelectMultiModelTab,
+            root,
+            cx,
+        ));
     }
+    let tabs = div()
+        .id("model-tabs-scroll")
+        .flex_1()
+        .min_w_0()
+        .overflow_x_scroll()
+        .child(tabs_row);
 
     let gear_tip = lang.tr("Open Settings").to_string();
     let gear_button = Button::new("model-config-settings")
         .icon(IconName::Settings)
-        .ghost()
-        .xsmall()
+        .secondary()
+        .small()
+        .border_1()
+        .border_color(cx.theme().border)
         .accessibility_label(gear_tip.clone())
         .tooltip(gear_tip)
         .on_click(on_message(root, model_cfg_message(Event::OpenSettings)));
 
     let header_row = h_flex()
         .w_full()
-        .items_center()
+        .items_end()
         .gap_1()
         .child(tabs)
         .child(gear_button);
     let body = if multi_active {
-        multi_model_body(provided_models, multi, lang, root)
+        multi_model_body(provided_models, multi, lang, root, cx)
     } else {
-        single_model_body(lang, bindings)
+        single_model_body(lang, bindings, cx)
     };
 
     v_flex()
         .w_full()
         .child(header_row)
-        .child(div().w_full().p_2().child(body))
+        .child(
+            div()
+                .w_full()
+                .p_2()
+                .border_2()
+                .border_color(cx.theme().border)
+                .rounded_b(px(4.0))
+                .child(body),
+        )
         .into_any_element()
 }
 
-fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
+fn single_model_body(lang: Lang, bindings: &Bindings, cx: &GpuiApp) -> AnyElement {
     let provider = bindings.select(&SelectKey::ModelProvider);
     let model = bindings.select(&SelectKey::ModelId);
     let thinking = bindings.select(&SelectKey::ThinkingLevel);
@@ -185,18 +213,22 @@ fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
     let mut picker_row = h_flex().w_full().items_center().gap_1();
     if let Some(e) = provider {
         picker_row = picker_row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Select::new(&e).small().w_full()),
+            div().flex_1().min_w_0().child(
+                Select::new(&e)
+                    .w_full()
+                    .bg(cx.theme().button)
+                    .text_size(px(16.0)),
+            ),
         );
     }
     if let Some(e) = model {
         picker_row = picker_row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Select::new(&e).small().w_full()),
+            div().flex_1().min_w_0().child(
+                Select::new(&e)
+                    .w_full()
+                    .bg(cx.theme().button)
+                    .text_size(px(16.0)),
+            ),
         );
     }
 
@@ -204,13 +236,14 @@ fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
         .w_full()
         .items_center()
         .gap_2()
-        .child(Label::new(lang.tr("Thinking Level").to_string()));
+        .child(Label::new(lang.tr("Thinking Level").to_string()).line_height(relative(1.375)));
     if let Some(e) = thinking {
         thinking_row = thinking_row.child(
             div().flex_1().min_w_0().child(
                 Select::new(&e)
-                    .small()
                     .w_full()
+                    .bg(cx.theme().button)
+                    .text_size(px(16.0))
                     .accessibility_label(lang.tr("Thinking Level").to_string()),
             ),
         );
@@ -229,6 +262,7 @@ fn multi_model_body(
     multi: &MultiModelState,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let sources: Vec<_> = multi_sources(provided_models).collect();
     let selected_count = multi.selected_count(provided_models);
@@ -240,7 +274,9 @@ fn multi_model_body(
     };
     let bulk_button = Button::new("multi-model-bulk")
         .small()
-        .ghost()
+        .secondary()
+        .border_1()
+        .border_color(cx.theme().border)
         .label(lang.tr(bulk_label).to_string())
         .on_click(on_message(
             root,
@@ -251,14 +287,18 @@ fn multi_model_body(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(Label::new(lang.tr("{} selected").replacen(
-            "{}",
-            &selected_count.to_string(),
-            1,
-        )))
+        .child(
+            Label::new(
+                lang.tr("{} selected")
+                    .replacen("{}", &selected_count.to_string(), 1),
+            )
+            .text_size(px(12.0))
+            .line_height(relative(1.375))
+            .text_color(cx.theme().muted_foreground),
+        )
         .child(bulk_button);
 
-    let mut rows = v_flex().w_full().gap_1();
+    let mut rows = v_flex().w_full().gap(px(2.0));
     for (source_label, cfg) in sources {
         let row_label = format!(
             "{} {}",
@@ -274,6 +314,7 @@ fn multi_model_body(
         rows = rows.child(
             Checkbox::new(ElementId::from(format!("multi-cb-{source_label}")))
                 .label(row_label)
+                .text_size(px(16.0))
                 .tooltip(tip)
                 .checked(multi.is_checked(source_label))
                 .on_change(on_bool_message(root, move |on| {

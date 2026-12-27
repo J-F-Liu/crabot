@@ -5,7 +5,7 @@ use gpui_kit::base::v_flex;
 use gpui_kit::component::label::Label;
 use gpui_kit::{
     AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 
 use super::model_config::model_config_view;
@@ -32,26 +32,36 @@ pub(crate) fn left_pane_view(
     let conversation = &app.conversation;
     let viewing_tab = conversation.viewing();
 
-    let model_header = div().w_full().px_3().pt_1().child(model_config_view(
-        &app.models,
-        &prompt.selected_model,
-        &prompt.multi_model,
-        lang,
-        root,
-        bindings,
-    ));
+    let model_header = div()
+        .w_full()
+        .px(px(10.0))
+        .pt(px(2.0))
+        .child(model_config_view(
+            &app.models,
+            &prompt.selected_model,
+            &prompt.multi_model,
+            lang,
+            root,
+            bindings,
+            cx,
+        ));
 
     let mut body = v_flex()
         .w_full()
         .gap_2()
         .px_3()
         .py_1()
-        .child(Label::new(lang.tr("System Prompt").to_string()).font_weight(FontWeight::BOLD))
+        .child(
+            Label::new(lang.tr("System Prompt").to_string())
+                .font_weight(FontWeight::BOLD)
+                .line_height(gpui_kit::relative(1.375)),
+        )
         .child(preamble_picker_view(
             prompt.preamble_enabled,
             lang,
             root,
             bindings,
+            cx,
         ))
         .child(skills_picker_view(
             prompt.skills_enabled,
@@ -60,12 +70,14 @@ pub(crate) fn left_pane_view(
             &prompt.selected_skills,
             lang,
             root,
+            cx,
         ))
         .child(workspace_field_view(
             &prompt.workspace,
             lang,
             root,
             bindings,
+            cx,
         ));
 
     if prompt.agents_md_exists {
@@ -73,7 +85,7 @@ pub(crate) fn left_pane_view(
     }
 
     body = body
-        .child(date_field_view(&prompt.date, lang, root, bindings))
+        .child(date_field_view(&prompt.date, lang, root, bindings, cx))
         .child(session_picker_view(
             &conversation.session_list,
             &viewing_tab.session.id,
@@ -81,10 +93,15 @@ pub(crate) fn left_pane_view(
             conversation.session_menu_open,
             lang,
             root,
+            cx,
         ))
-        .child(Label::new(lang.tr("User Prompt").to_string()).font_weight(FontWeight::BOLD))
+        .child(
+            Label::new(lang.tr("User Prompt").to_string())
+                .font_weight(FontWeight::BOLD)
+                .line_height(gpui_kit::relative(1.375)),
+        )
         .child(user_prompt_view(app, root, bindings, cx))
-        .child(tool_list_view(&app.tools, lang, root));
+        .child(tool_list_view(&app.tools, lang, root, cx));
 
     let scroll = div()
         .id("left-pane-scroll")

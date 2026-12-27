@@ -1,17 +1,20 @@
 //! GPUI session tab bar for the center pane.
 
 use crabot::i18n::Lang;
+use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div, px,
+    AnyElement, App as GpuiApp, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, div, px,
 };
 
 use crate::app::session_tab::SessionEndStatus;
 use crate::app::{ConversationEvent, ConversationState, LayoutEvent, Message};
 use crate::app_view::AppView;
+use crate::views::theme::active_colors;
 use crate::widgets::{dispatch_deferred, on_message};
 
 /// Build the session tab bar displayed at the top of the center pane.
@@ -20,28 +23,50 @@ pub(crate) fn session_tabs_bar(
     right_visible: bool,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
-    let numbers: Vec<usize> = conversation.session_tabs.iter().map(|t| t.number).collect();
-    let mut bar = TabBar::new("session-tabs")
-        .small()
-        .menu(true)
-        .selected_index(conversation.viewing);
+    let c = active_colors(cx);
+    let card: Hsla = c.card.into();
+    let surface: Hsla = c.surface.into();
+    let panel: Hsla = c.panel.into();
+    let border: Hsla = c.border.into();
+    let text: Hsla = c.text.into();
+    let muted: Hsla = c.text_muted.into();
+    let transparent = cx.theme().transparent;
 
-    for tab in &conversation.session_tabs {
+    let mut tabs = h_flex().items_end().gap(px(4.0));
+    let mut menu_entries: Vec<(usize, String)> = Vec::new();
+
+    for (index, tab) in conversation.session_tabs.iter().enumerate() {
         let number = tab.number;
+        let active = index == conversation.viewing;
+        let running = tab.running();
         let label = crate::views::modal::localize_tab_label(&tab.tab_title(), lang);
-        let prefix = if tab.running() {
-            Some(Spinner::new().xsmall().into_any_element())
-        } else {
-            tab.end_status.map(|status| {
-                let icon = match status {
-                    SessionEndStatus::Done => IconName::CircleCheck,
-                    SessionEndStatus::Error => IconName::CircleAlert,
-                    SessionEndStatus::Cancelled => IconName::CircleX,
-                };
-                Icon::from(icon).size(px(14.0)).into_any_element()
-            })
-        };
+        menu_entries.push((number, label.clone()));
+
+        let mut content = h_flex().items_center().gap(px(4.0));
+        if running {
+            content = content.child(Spinner::new().xsmall());
+        } else if let Some(status) = tab.end_status {
+            let icon = match status {
+                SessionEndStatus::Done => IconName::CircleCheck,
+                SessionEndStatus::Error => IconName::CircleAlert,
+                SessionEndStatus::Cancelled => IconName::CircleX,
+            };
+            content = content.child(Icon::from(icon).size(px(12.0)));
+        }
+        content = content.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { text } else { muted })
+                .child(label),
+        );
+
         let close_root = root.clone();
         let close = Button::new(("session-tab-close", number))
             .icon(IconName::Close)
@@ -49,7 +74,7 @@ pub(crate) fn session_tabs_bar(
             .xsmall()
             .accessibility_label(lang.tr("Close tab"))
             .tooltip(lang.tr("Close tab"))
-            .disabled(tab.running())
+            .disabled(running)
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 dispatch_deferred(
@@ -59,24 +84,45 @@ pub(crate) fn session_tabs_bar(
                     vec![Message::Conversation(ConversationEvent::CloseTab(number))],
                 );
             });
-        let mut item = Tab::new().label(label).suffix(close);
-        if let Some(prefix) = prefix {
-            item = item.prefix(prefix);
+        content = content.child(close);
+
+        let mut tab_el = div()
+            .id(("session-tab", number))
+            .flex()
+            .items_center()
+            .h(px(27.0))
+            .px(px(8.0))
+            .rounded_tl(px(4.0))
+            .rounded_tr(px(4.0))
+            .border_1()
+            .border_color(if active { border } else { transparent })
+            .bg(if active {
+                card
+            } else if running {
+                panel
+            } else {
+                surface
+            })
+            .text_color(if active { text } else { muted })
+            .child(content);
+        if !active {
+            tab_el = tab_el.hover(move |style| style.bg(panel));
         }
-        bar = bar.child(item);
+        tabs = tabs.child(tab_el.on_click(on_message(
+            root,
+            Message::Conversation(ConversationEvent::SwitchTab(number)),
+        )));
     }
 
-    let switch_root = root.clone();
-    let bar = bar.on_click(move |ix: &usize, window, cx| {
-        if let Some(&number) = numbers.get(*ix) {
-            dispatch_deferred(
-                &switch_root,
-                window,
-                cx,
-                vec![Message::Conversation(ConversationEvent::SwitchTab(number))],
-            );
-        }
-    });
+    let scroll = div()
+        .id("session-tabs-scroll")
+        .flex()
+        .flex_row()
+        .items_end()
+        .min_w_0()
+        .flex_shrink(1.0)
+        .child(tabs)
+        .overflow_x_scroll();
 
     let new_session = Button::new("session-tab-new")
         .icon(IconName::Plus)
@@ -88,6 +134,35 @@ pub(crate) fn session_tabs_bar(
             root,
             Message::Conversation(ConversationEvent::NewSession),
         ));
+
+    let mut inner = h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(4.0))
+        .child(scroll)
+        .child(new_session);
+
+    if menu_entries.len() > 4 {
+        let menu_root = root.clone();
+        let menu = Button::new("session-tabs-menu")
+            .icon(IconName::ChevronDown)
+            .ghost()
+            .xsmall()
+            .accessibility_label(lang.tr("Session tabs"))
+            .tooltip(lang.tr("Session tabs"))
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (number, label) in &menu_entries {
+                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(on_message(
+                        &menu_root,
+                        Message::Conversation(ConversationEvent::SwitchTab(*number)),
+                    )));
+                }
+                menu
+            });
+        inner = inner.child(menu);
+    }
 
     let (toggle_icon, toggle_tip) = if right_visible {
         (IconName::PanelRightClose, lang.tr("Hide right pane"))
@@ -108,11 +183,16 @@ pub(crate) fn session_tabs_bar(
     div()
         .w_full()
         .h(px(super::PANE_HEADER_HEIGHT))
+        .pt(px(3.0))
+        .px(px(4.0))
+        .bg(card)
+        .border_1()
+        .border_color(border)
         .flex()
         .flex_row()
         .items_center()
-        .child(div().flex_1().min_w_0().child(bar))
-        .child(new_session)
+        .gap(px(4.0))
+        .child(inner)
         .child(right_toggle)
         .into_any_element()
 }

@@ -182,14 +182,47 @@ fn field_placeholder(key: &FieldKey, app: &App) -> String {
         FieldKey::Search => lang.tr("Search…").to_string(),
         FieldKey::ProviderName => lang.tr("Provider name").to_string(),
         FieldKey::ProviderBaseUrl => lang.tr("Base URL of the provider").to_string(),
+        FieldKey::ProviderApiKey => lang
+            .tr("API Key or its enviroment variable name")
+            .to_string(),
+        FieldKey::ProviderExtraBody => lang
+            .tr("Extra request body merged into every request")
+            .to_string(),
+        FieldKey::ProviderHeaders => lang
+            .tr("Extra HTTP headers, e.g. {\"X-Foo\":\"bar\"}")
+            .to_string(),
         FieldKey::PromptDate => "YYYY-MM-DD".to_string(),
         FieldKey::ModelSearch => lang.tr("Search models…").to_string(),
         FieldKey::NewLabel => lang.tr("Label name").to_string(),
         FieldKey::NewModelId => lang.tr("Model ID").to_string(),
         FieldKey::Recipe(_) => lang.tr("Enter recipe prompt...").to_string(),
+        FieldKey::CustomToolName(_) => lang.tr("snake_case name used by the model").to_string(),
+        FieldKey::CustomToolDescription(_) => lang
+            .tr("What the tool does — shown to the model")
+            .to_string(),
+        FieldKey::CustomToolCommand(_) => {
+            lang.tr("Command template, e.g. git log {args}").to_string()
+        }
+        FieldKey::CustomToolUrl(_) => "https://api.example.com/v1/search".to_string(),
+        FieldKey::CustomToolBody(_) => lang.tr("JSON or text; {param} inserts a value").to_string(),
+        FieldKey::CustomToolResponseTemplate(_) => lang
+            .tr("Optional TinyTemplate for the JSON response")
+            .to_string(),
+        FieldKey::CustomToolHeaderName(_) => lang.tr("Header name").to_string(),
+        FieldKey::CustomToolHeaderValue(_) => lang.tr("Header value").to_string(),
+        FieldKey::CustomToolParamName(_) => lang.tr("Parameter name").to_string(),
         FieldKey::CustomToolParamDesc(..) => lang
             .tr("Parameter description — shown to the model")
             .to_string(),
+        FieldKey::McpName(_) => lang.tr("Unique name for this server").to_string(),
+        FieldKey::McpCmd(_) => lang
+            .tr("Command to spawn, e.g. npx -y @org/server")
+            .to_string(),
+        FieldKey::McpUrl(_) => lang
+            .tr("Server URL, e.g. http://localhost:8000/mcp")
+            .to_string(),
+        FieldKey::McpMapKey(_) => lang.tr("Name").to_string(),
+        FieldKey::McpMapValue(_) => lang.tr("value").to_string(),
         FieldKey::PlaygroundParam(name) => {
             let required = app
                 .settings_dialog
@@ -343,7 +376,7 @@ impl AppView {
             let entity = if let Some(existing) = self.bindings.textareas.get(&key) {
                 existing.clone()
             } else {
-                let entity = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 12));
+                let entity = cx.new(|cx| TextareaState::new(window, cx));
                 let weak = self.weak_self.clone();
                 let window_handle = self.window_handle;
                 let key_for_sub = key.clone();

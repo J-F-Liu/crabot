@@ -4,9 +4,11 @@ use crabot::i18n::Lang;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, ElementId, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div,
+    AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _, Styled as _,
+    WeakEntity, div, px,
 };
 
 use super::icons;
@@ -130,19 +132,52 @@ fn distribute_into_columns<T: Copy>(items: &[T], columns: usize) -> Vec<Vec<T>> 
     cols
 }
 
+fn small_secondary_button(id: impl Into<ElementId>, label: String, cx: &GpuiApp) -> Button {
+    Button::new(id)
+        .secondary()
+        .small()
+        .h(px(21.0))
+        .px(px(8.0))
+        .text_size(px(12.0))
+        .border_1()
+        .border_color(cx.theme().border)
+        .label(label)
+}
+
 /// Clickable header row for a collapsible section.
 fn section_header(
     title: &'static str,
     expanded: bool,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> Button {
-    let arrow = if expanded { "▼" } else { "⯈" };
+    let arrow = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
     Button::new(ElementId::from(format!("tools-section-{title}")))
         .ghost()
         .small()
         .w_full()
-        .label(format!("{arrow} {}", lang.tr(title)))
+        .h(px(20.0))
+        .px(px(0.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Label::new(lang.tr(title).to_string()).line_height(gpui_kit::relative(1.375)),
+                )
+                .child(
+                    Icon::from(arrow)
+                        .size(px(12.0))
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
         .on_click(on_message(
             root,
             Message::Prompt(PromptEvent::ToggleExpanded(title)),
@@ -153,6 +188,7 @@ pub(crate) fn tool_list_view(
     tools: &ToolState,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let state = &tools.tool_list_state;
     let registry = &tools.tool_registry;
@@ -165,6 +201,7 @@ pub(crate) fn tool_list_view(
         &registry.builtin_names,
         lang,
         root,
+        cx,
     ) {
         col = col.child(section);
     }
@@ -175,10 +212,11 @@ pub(crate) fn tool_list_view(
         &registry.custom_names,
         lang,
         root,
+        cx,
     ) {
         col = col.child(section);
     }
-    col = col.child(mcp_tools_section_view(tools, lang, root));
+    col = col.child(mcp_tools_section_view(tools, lang, root, cx));
     col.into_any_element()
 }
 
@@ -189,11 +227,12 @@ fn tools_section_view(
     names: &[String],
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> Option<AnyElement> {
     if names.is_empty() {
         return None;
     }
-    let header = section_header(title, expanded, lang, root);
+    let header = section_header(title, expanded, lang, root, cx);
     if !expanded {
         return Some(header.into_any_element());
     }
@@ -224,15 +263,17 @@ fn tool_grid(
     root: &WeakEntity<AppView>,
 ) -> AnyElement {
     let cols = distribute_into_columns(&items, columns);
-    let mut row = h_flex().w_full().items_start().gap_3().pl_2();
+    let mut row = h_flex().w_full().items_start().gap(px(12.0)).pl_2();
     for (col_idx, col_items) in cols.into_iter().enumerate() {
-        let mut col = v_flex().flex_1().min_w_0().gap_1();
+        let mut col = v_flex().flex_shrink_0().gap(px(6.0));
         for (name, title) in col_items {
             let name_owned = name.to_string();
             let label = title.unwrap_or(name).to_string();
             col = col.child(
                 Checkbox::new(ElementId::from(format!("{key_prefix}-{col_idx}-{name}")))
                     .label(label)
+                    .text_size(px(16.0))
+                    .whitespace_nowrap()
                     .checked(selected.contains(name))
                     .disabled(!enabled)
                     .on_change(on_bool_message(root, move |v| {
@@ -245,10 +286,15 @@ fn tool_grid(
     row.into_any_element()
 }
 
-fn mcp_tools_section_view(tools: &ToolState, lang: Lang, root: &WeakEntity<AppView>) -> AnyElement {
+fn mcp_tools_section_view(
+    tools: &ToolState,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> AnyElement {
     let state = &tools.tool_list_state;
     let groups = &tools.tool_registry.mcp;
-    let header = section_header(MCP_TOOLS, state.mcp_expanded, lang, root);
+    let header = section_header(MCP_TOOLS, state.mcp_expanded, lang, root, cx);
     if !state.mcp_expanded
         || (groups.is_empty() && tools.mcp_errors.is_empty() && tools.mcp_pending.is_empty())
     {
@@ -272,7 +318,7 @@ fn mcp_tools_section_view(tools: &ToolState, lang: Lang, root: &WeakEntity<AppVi
         .chain(missing.into_iter().map(|s| (s, None)))
     {
         body = body.child(mcp_server_group_view(
-            state, server, tools_opt, tools, lang, root,
+            state, server, tools_opt, tools, lang, root, cx,
         ));
     }
 
@@ -291,6 +337,7 @@ fn mcp_server_group_view(
     tools: &ToolState,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let selected = &tools.enabled_tools;
     let error = tools.mcp_errors.get(server).copied();
@@ -305,6 +352,7 @@ fn mcp_server_group_view(
     let server_name = server.to_string();
     let server_cb = Checkbox::new(ElementId::from(format!("mcp-server-{server}")))
         .label(label)
+        .text_size(px(16.0))
         .checked(enabled)
         .on_change(on_bool_message(root, move |v| {
             Message::Tools(ToolEvent::ToggleMcpServer(server_name.clone(), v))
@@ -313,7 +361,7 @@ fn mcp_server_group_view(
     let mut header = h_flex()
         .w_full()
         .items_center()
-        .gap_1()
+        .gap_2()
         .child(div().flex_1().min_w_0().child(server_cb));
     let Some(server_tools) = tools_opt.filter(|t| !t.is_empty()) else {
         return header.into_any_element();
@@ -333,30 +381,32 @@ fn mcp_server_group_view(
 
     header = header
         .child(
-            Button::new(ElementId::from(format!("mcp-bulk-{server}")))
-                .ghost()
-                .small()
-                .label(lang.tr(bulk_label).to_string())
-                .disabled(!enabled)
-                .on_click(on_message(
-                    root,
-                    Message::Tools(ToolEvent::SetMcpServerTools(bulk_server, !all_selected)),
-                )),
+            small_secondary_button(
+                ElementId::from(format!("mcp-bulk-{server}")),
+                lang.tr(bulk_label).to_string(),
+                cx,
+            )
+            .disabled(!enabled)
+            .on_click(on_message(
+                root,
+                Message::Tools(ToolEvent::SetMcpServerTools(bulk_server, !all_selected)),
+            )),
         )
         .child(
-            Button::new(ElementId::from(format!("mcp-cols-{server}")))
-                .ghost()
-                .small()
-                .label(if columns == 1 {
+            small_secondary_button(
+                ElementId::from(format!("mcp-cols-{server}")),
+                if columns == 1 {
                     lang.tr("1 col").to_string()
                 } else {
                     lang.tr("{} cols").replacen("{}", &columns.to_string(), 1)
-                })
-                .tooltip(lang.tr("Grid columns: click to cycle").to_string())
-                .on_click(on_message(
-                    root,
-                    Message::Tools(ToolEvent::CycleMcpColumns(cols_server)),
-                )),
+                },
+                cx,
+            )
+            .tooltip(lang.tr("Grid columns: click to cycle").to_string())
+            .on_click(on_message(
+                root,
+                Message::Tools(ToolEvent::CycleMcpColumns(cols_server)),
+            )),
         )
         .child(icons::chevron_button(
             format!("mcp-expand-{server}"),

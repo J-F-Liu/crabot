@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "crabot"
-version = "1.6.0"
+version = "2.0.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "crabot-config"
-version = "1.6.0"
+version = "2.0.0"
 dependencies = [
  "arrayvec",
  "chrono",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "crabot-tools"
-version = "1.6.0"
+version = "2.0.0"
 dependencies = [
  "anstyle-parse",
  "bashkit",

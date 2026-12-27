@@ -1,11 +1,17 @@
 //! Single-active-overlay coordinator bridging domain flags and GPUI `Dialog`s.
 
+use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogFooter, DialogId};
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::{
-    App as GpuiApp, Entity, ParentElement as _, Styled as _, WeakEntity, Window, div, px,
+    App as GpuiApp, Entity, FontWeight, ParentElement as _, Styled as _, WeakEntity, Window, div,
+    px, relative,
 };
+
+use crate::views::theme::active_colors;
 
 use crate::app::{App, Message};
 use crate::app_view::AppView;
@@ -88,9 +94,44 @@ impl OverlayCoordinator {
                         .map(|r| r.read(cx).app.settings.language)
                         .unwrap_or_default();
                     let root_cancel = root.clone();
+                    let colors = active_colors(cx);
+                    let title = Label::new(lang.tr("Settings"))
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(18.0))
+                        .text_color(colors.accent)
+                        .line_height(relative(1.375));
+                    let close = Button::new("settings-close-btn")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Close)
+                        .w(px(32.0))
+                        .h(px(24.0))
+                        .border_1()
+                        .border_color(colors.border)
+                        .rounded(px(6.0))
+                        .accessibility_label(lang.tr("Close"))
+                        .on_click(on_message(
+                            &root,
+                            settings_event_message(SettingsEvent::Close),
+                        ));
                     dialog
-                        .title(lang.tr("Settings"))
-                        .w(px(1060.0))
+                        .close_button(false)
+                        .title(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pb(px(4.0))
+                                .child(title)
+                                .child(close),
+                        )
+                        .bg(colors.dialog)
+                        .border_color(colors.dialog)
+                        .w(px(900.0))
+                        .px(px(20.0))
+                        .pt(px(20.0))
+                        .pb(px(20.0))
                         .centered()
                         .child(settings_view.clone())
                         .on_ok(|_, _, _| {
@@ -135,12 +176,25 @@ fn open_modal_dialog(
         cancel_event,
         ..
     } = spec;
-    window.open_dialog(cx, move |dialog, _window, _cx| {
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let colors = active_colors(cx);
+        let title_label = Label::new(title.clone())
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(18.0))
+            .line_height(relative(1.375))
+            .text_color(colors.accent);
+        let rule = div().w_full().h(px(1.0)).bg(colors.accent);
+
         let cancel_btn = Button::new("modal-cancel-btn")
+            .secondary()
+            .text_size(px(16.0))
+            .border_1()
+            .border_color(colors.border)
             .label(cancel_label.clone())
             .on_click(on_message(&root, Message::Overlay(cancel_event.clone())));
 
         let ok_base = Button::new("modal-ok-btn")
+            .text_size(px(16.0))
             .label(ok_label.clone())
             .on_click(on_message(&root, Message::Overlay(ok_event.clone())));
         let ok_btn = if ok_danger {
@@ -155,16 +209,41 @@ fn open_modal_dialog(
         let cancel_clone = cancel_event.clone();
 
         dialog
-            .title(title.clone())
-            .w(px(500.0))
+            .close_button(false)
+            .bg(colors.dialog)
+            .border_color(colors.dialog)
+            .w(px(400.0))
+            .p(px(20.0))
             .centered()
             .child(
-                div().w_full().child(
-                    gpui_kit::base::SelectableText::new(("modal-body", 0usize), body.clone())
-                        .in_paint_order(),
-                ),
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(title_label)
+                    .child(rule)
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(14.0))
+                            .line_height(relative(1.375))
+                            .child(
+                                gpui_kit::base::SelectableText::new(
+                                    ("modal-body", 0usize),
+                                    body.clone(),
+                                )
+                                .in_paint_order(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(20.0))
+                            .pt(px(10.0))
+                            .child(ok_btn)
+                            .child(cancel_btn),
+                    ),
             )
-            .footer(DialogFooter::new().child(cancel_btn).child(ok_btn))
             .on_ok(move |_, window, app_cx| {
                 dispatch_deferred(
                     &ok_confirm_root,

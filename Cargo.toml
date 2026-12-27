@@ -12,7 +12,7 @@ publish = false
 members = ["crates/crabot-tools", "crates/crabot-config"]
 
 [workspace.package]
-version = "1.6.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/J-F-Liu/crabot"
@@ -164,4 +164,3 @@ objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView"] }
 
 [build-dependencies]
 winresource = "0.1.31"
-

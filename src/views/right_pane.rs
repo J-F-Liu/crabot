@@ -3,12 +3,11 @@ use std::collections::VecDeque;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Side, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
-    WeakEntity, Window, div, px,
+    WeakEntity, Window, div, px, relative,
 };
 
 use crate::app::{App, LayoutEvent, Message, QueuedTask};
@@ -59,6 +58,10 @@ impl Default for PaneSections {
     }
 }
 
+/// Insets shared by all right-pane content rows.
+const CONTENT_LEFT: f32 = 16.0;
+const CONTENT_RIGHT: f32 = 20.0;
+
 /// Inset label-value row with a right-aligned monospace value.
 fn token_row(id: &'static str, label: &str, value: String, cx: &GpuiApp) -> AnyElement {
     h_flex()
@@ -66,11 +69,23 @@ fn token_row(id: &'static str, label: &str, value: String, cx: &GpuiApp) -> AnyE
         .w_full()
         .justify_between()
         .gap_2()
-        .child(Label::new(label.to_string()))
+        .pl(px(CONTENT_LEFT))
+        .pr(px(CONTENT_RIGHT))
+        .child(
+            Label::new(label.to_string())
+                .id(format!("{id}-label"))
+                .text_size(px(16.0))
+                .line_height(relative(1.375)),
+        )
         .child(
             div()
                 .font_family(cx.theme().mono_font_family.clone())
-                .child(Label::new(value)),
+                .child(
+                    Label::new(value)
+                        .id(format!("{id}-value"))
+                        .text_size(px(16.0))
+                        .line_height(relative(1.375)),
+                ),
         )
         .into_any_element()
 }
@@ -80,23 +95,82 @@ fn token_text(tokens: Option<&TokenAmount>, value: impl FnOnce(&TokenAmount) -> 
     tokens.map(value).unwrap_or_else(|| "—".to_string())
 }
 
-/// Collapsible default ghost header row posting `TogglePaneSection`.
+/// Full-width 1px divider between right-pane sections.
+fn section_rule(cx: &GpuiApp) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(1.0))
+        .bg(cx.theme().border)
+        .into_any_element()
+}
+
+/// Inset row column shared by right-pane file and process lists.
+fn content_column() -> gpui_kit::Div {
+    v_flex()
+        .w_full()
+        .pl(px(CONTENT_LEFT))
+        .pr(px(CONTENT_RIGHT))
+        .gap(px(2.0))
+}
+
+/// Section wrapper with a vertically spaced header and body slot.
+fn pane_section(header: impl gpui_kit::IntoElement) -> gpui_kit::Div {
+    v_flex().w_full().gap(px(8.0)).child(header)
+}
+
+fn pane_action_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<gpui_kit::SharedString>,
+    message: Message,
+    root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
+) -> Button {
+    Button::new(id)
+        .secondary()
+        .border_1()
+        .border_color(cx.theme().border)
+        .xsmall()
+        .label(label)
+        .on_click(on_message(root, message))
+}
+
+/// Collapsible header row: bold title left, chevron right.
 fn section_header(
     id: &'static str,
     title: String,
     expanded: bool,
     section: PaneSection,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> Button {
+    let icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
     Button::new(id)
         .ghost()
+        .small()
         .w_full()
-        .icon(if expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        })
-        .label(title)
+        .pl(px(CONTENT_LEFT))
+        .pr(px(CONTENT_RIGHT))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Label::new(title)
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(relative(1.375)),
+                )
+                .child(
+                    Icon::from(icon)
+                        .size(px(14.0))
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
         .on_click(on_message(root, Message::TogglePaneSection(section)))
 }
 
@@ -127,15 +201,26 @@ fn token_usage_title(expanded: bool, cost: &str, lang: Lang) -> String {
     }
 }
 
-/// Current ACP server status text and whether it is an error.
-fn acp_status(acp: &crate::acp::AcpState, lang: Lang) -> (String, bool) {
+/// Semantic color family of the ACP server status line.
+enum AcpStatusKind {
+    Info,
+    Success,
+    Error,
+    Muted,
+}
+
+/// Current ACP server status text and its color family.
+fn acp_status(acp: &crate::acp::AcpState, lang: Lang) -> (String, AcpStatusKind) {
     if acp.stdio {
-        (lang.tr("stdio (host-spawned)").to_string(), false)
+        (
+            lang.tr("stdio (host-spawned)").to_string(),
+            AcpStatusKind::Info,
+        )
     } else {
         match (&acp.error, acp.running) {
-            (Some(error), _) => (error.clone(), true),
-            (None, true) => (format!("http://{}", acp.addr), false),
-            (None, false) => (lang.tr("Starting…").to_string(), false),
+            (Some(error), _) => (error.clone(), AcpStatusKind::Error),
+            (None, true) => (format!("http://{}", acp.addr), AcpStatusKind::Success),
+            (None, false) => (lang.tr("Starting…").to_string(), AcpStatusKind::Muted),
         }
     }
 }
@@ -144,11 +229,7 @@ fn todo_section(todo_items: &[TodoItem], lang: Lang, cx: &GpuiApp) -> Option<Any
     if todo_items.is_empty() {
         return None;
     }
-    let mut col = v_flex()
-        .w_full()
-        .px_3()
-        .pb_2()
-        .gap_1()
+    let mut col = content_column()
         .child(Label::new(lang.tr("Todo List").to_string()).font_weight(FontWeight::BOLD));
     for (idx, item) in todo_items.iter().enumerate() {
         let (icon, color) = match item.status {
@@ -168,7 +249,7 @@ fn todo_section(todo_items: &[TodoItem], lang: Lang, cx: &GpuiApp) -> Option<Any
 }
 
 fn process_section(processes: &[process::RunningProcess], lang: Lang, cx: &GpuiApp) -> AnyElement {
-    let mut col = v_flex().w_full().px_3().pb_2().gap_1();
+    let mut col = content_column();
     for (idx, p) in processes.iter().enumerate() {
         let owner = p.tab.map_or_else(String::new, |n| {
             lang.tr("Session {n} · ").replace("{n}", &n.to_string())
@@ -184,8 +265,8 @@ fn process_section(processes: &[process::RunningProcess], lang: Lang, cx: &GpuiA
     col.into_any_element()
 }
 
-fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang) -> AnyElement {
-    let mut col = v_flex().w_full().px_3().pb_2().gap_1();
+fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang, cx: &GpuiApp) -> AnyElement {
+    let mut col = content_column();
     for (idx, queued) in task_queue.iter().enumerate() {
         let mut origin = crate::views::modal::localize_tab_label(&queued.parent_label, lang);
         if let Some(mode) = queued.request.mode.as_deref() {
@@ -198,7 +279,7 @@ fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang) -> AnyEleme
                 .w_full()
                 .items_center()
                 .gap_1()
-                .child(Label::new(origin))
+                .child(Label::new(origin).text_color(cx.theme().muted_foreground))
                 .child(Label::new(queued.label())),
         );
     }
@@ -227,145 +308,112 @@ pub(crate) fn right_pane_view(
     let context_window = model.map(|m| m.context_window);
     let cw = context_window.filter(|&cw| cw > 0);
 
-    // Fixed top bar: title, ACP and dark-preview switches, and collapse-pane button.
-    let collapse_tip = lang.tr("Hide right pane");
-    let collapse_btn = Button::new("right-pane-collapse")
-        .ghost()
-        .xsmall()
-        .icon(IconName::PanelRightClose)
-        .accessibility_label(collapse_tip)
-        .tooltip(collapse_tip)
-        .on_click(on_message(
-            root,
-            Message::Layout(LayoutEvent::ToggleRightPane),
-        ));
+    // Fixed top bar: ACP and dark-preview switches, matching the tab-bar height.
     let acp_switch = Switch::new("acp-server-switch")
+        .small()
+        .label_side(Side::Left)
         .checked(app.acp.enabled)
         .label(lang.tr("ACP Server"))
         .accessibility_label(lang.tr("ACP Server"))
         .on_change(on_bool_message(root, |v| {
             Message::Acp(crate::acp::AcpMessage::Toggle(v))
         }));
-    let mut top_bar = v_flex().w_full().p_2().gap_1().child(
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(Label::new(lang.tr("Session Info").to_string()).font_weight(FontWeight::BOLD))
-            .child(collapse_btn),
-    );
     let dark_switch = Switch::new("dark-theme-switch")
+        .small()
+        .label_side(Side::Left)
         .checked(app.layout.live_theme.is_dark())
         .label(lang.tr("Dark theme"))
         .accessibility_label(lang.tr("Dark theme"))
         .on_change(on_bool_message(root, |v| {
             Message::Layout(LayoutEvent::ToggleTheme(v))
         }));
-    top_bar = top_bar.child(
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(acp_switch)
-            .child(dark_switch),
-    );
-    if app.acp.enabled {
-        let (status, is_err) = acp_status(&app.acp, lang);
-        let color = if is_err {
-            cx.theme().danger
-        } else {
-            cx.theme().muted_foreground
-        };
-        top_bar = top_bar.child(div().text_color(color).child(Label::new(status)));
-    }
-
-    // Fixed compact summary bar above the single scroll area.
-    let fill_text = match (cw, token_amount) {
-        (Some(cw), Some(tokens)) => format!("{:.1}%", tokens.context_fill_ratio(cw)),
-        _ => "—".to_string(),
-    };
-    let summary = format!("{} {fill_text} · {formatted_cost}", lang.tr("Context:"));
-    let summary_bar = h_flex()
+    let top_bar = h_flex()
         .w_full()
+        .h(px(super::PANE_HEADER_HEIGHT))
+        .px(px(8.0))
         .items_center()
         .justify_between()
         .gap_2()
-        .px_3()
-        .py_1()
-        .child(Label::new(summary));
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(acp_switch)
+        .child(dark_switch);
 
-    let mut body = v_flex().w_full().pb(px(20.0)).gap_1();
+    let mut body = v_flex().w_full().gap(px(8.0)).pt(px(8.0)).pb(px(20.0));
+
+    if app.acp.enabled {
+        let (status, kind) = acp_status(&app.acp, lang);
+        let colors = super::theme::active_colors(cx);
+        let color: gpui_kit::Hsla = match kind {
+            AcpStatusKind::Info => colors.info.into(),
+            AcpStatusKind::Success => colors.success.into(),
+            AcpStatusKind::Error => colors.danger_text.into(),
+            AcpStatusKind::Muted => cx.theme().muted_foreground,
+        };
+        body = body.child(
+            div()
+                .w_full()
+                .pl(px(CONTENT_LEFT))
+                .pr(px(CONTENT_RIGHT))
+                .child(
+                    Label::new(status)
+                        .text_size(px(12.0))
+                        .line_height(relative(1.375))
+                        .text_color(color),
+                ),
+        );
+    }
 
     // Context window section.
     let expanded = app.pane_sections.context_window;
-    let mut section = v_flex().w_full().child(section_header(
+    let mut section = pane_section(section_header(
         "section-context-window",
         context_window_title(cw, token_amount, expanded, lang),
         expanded,
         PaneSection::ContextWindow,
         root,
+        cx,
     ));
     if expanded {
-        let pct = match (cw, token_amount) {
-            (Some(cw), Some(tokens)) => tokens.context_fill_ratio(cw),
-            _ => 0.0,
-        };
         section = section
-            .child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .child(Progress::new("context-fill-progress").value(pct.clamp(0.0, 100.0))),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .px_3()
-                    .gap_1()
-                    .child(token_row(
-                        "token-row-prompt",
-                        lang.tr("Prompt tokens:"),
-                        token_text(token_amount, |t| t.prompt.to_string()),
-                        cx,
-                    ))
-                    .child(token_row(
-                        "token-row-cached",
-                        lang.tr("Cached tokens:"),
-                        token_text(token_amount, |t| (t.cache_read + t.cache_write).to_string()),
-                        cx,
-                    ))
-                    .child(if let Some(cw) = cw {
-                        token_row(
-                            "token-row-fill-ratio",
-                            lang.tr("Fill ratio:"),
-                            token_text(token_amount, |t| {
-                                format!("{:.1}%", t.context_fill_ratio(cw))
-                            }),
-                            cx,
-                        )
-                    } else {
-                        div().into_any_element()
-                    }),
-            );
+            .child(token_row(
+                "token-row-prompt",
+                lang.tr("Prompt tokens:"),
+                token_text(token_amount, |t| t.prompt.to_string()),
+                cx,
+            ))
+            .child(token_row(
+                "token-row-cached",
+                lang.tr("Cached tokens:"),
+                token_text(token_amount, |t| (t.cache_read + t.cache_write).to_string()),
+                cx,
+            ));
+        if let Some(cw) = cw {
+            section = section.child(token_row(
+                "token-row-fill-ratio",
+                lang.tr("Fill ratio:"),
+                token_text(token_amount, |t| {
+                    format!("{:.1}%", t.context_fill_ratio(cw))
+                }),
+                cx,
+            ));
+        }
     }
     body = body.child(section);
 
     // Cumulative token usage section.
+    body = body.child(section_rule(cx));
     let expanded = app.pane_sections.token_usage;
-    let mut section = v_flex().w_full().child(section_header(
+    let mut section = pane_section(section_header(
         "section-token-usage",
         token_usage_title(expanded, &formatted_cost, lang),
         expanded,
         PaneSection::TokenUsage,
         root,
+        cx,
     ));
     if expanded {
-        let mut rows = v_flex()
-            .w_full()
-            .px_3()
-            .gap_1()
+        section = section
             .child(token_row(
                 "token-row-input",
                 lang.tr("Input tokens:"),
@@ -385,20 +433,21 @@ pub(crate) fn right_pane_view(
                 cx,
             ));
         if session.tokens.cache_write > 0 {
-            rows = rows.child(token_row(
+            section = section.child(token_row(
                 "token-row-cache-write",
                 lang.tr("Cache write:"),
                 session.tokens.cache_write.to_string(),
                 cx,
             ));
         }
-        rows = rows
+        section = section
             .child(token_row(
                 "token-row-session-cost",
                 lang.tr("Session cost:"),
                 formatted_cost.clone(),
                 cx,
             ))
+            .child(section_rule(cx))
             .child(token_row(
                 "token-row-requests",
                 lang.tr("Num Requests:"),
@@ -406,19 +455,18 @@ pub(crate) fn right_pane_view(
                 cx,
             ));
         if let Some(time) = session.updated_at_time() {
-            rows = rows.child(token_row(
+            section = section.child(token_row(
                 "token-row-last-response",
                 lang.tr("Last Response:"),
                 time,
                 cx,
             ));
         }
-        section = section.child(rows);
     }
     body = body.child(section);
 
     if let Some(todos) = todo_section(&todo_items, lang, cx) {
-        body = body.child(todos);
+        body = body.child(section_rule(cx)).child(todos);
     }
 
     // Running processes.
@@ -431,17 +479,18 @@ pub(crate) fn right_pane_view(
             lang.tr("Running Processes: {}")
                 .replace("{}", &processes.len().to_string())
         };
-        let mut section = v_flex().w_full().child(section_header(
+        let mut section = pane_section(section_header(
             "section-processes",
             title,
             expanded,
             PaneSection::Processes,
             root,
+            cx,
         ));
         if expanded {
             section = section.child(process_section(processes, lang, cx));
         }
-        body = body.child(section);
+        body = body.child(section_rule(cx)).child(section);
     }
 
     // Queued sub-agent spawns.
@@ -454,94 +503,133 @@ pub(crate) fn right_pane_view(
             lang.tr("Task Queue: {}")
                 .replace("{}", &task_queue.len().to_string())
         };
-        let mut section = v_flex().w_full().child(section_header(
+        let mut section = pane_section(section_header(
             "section-task-queue",
             title,
             expanded,
             PaneSection::TaskQueue,
             root,
+            cx,
         ));
         if expanded {
-            section = section.child(task_queue_section(task_queue, lang));
+            section = section.child(task_queue_section(task_queue, lang, cx));
         }
-        body = body.child(section);
+        body = body.child(section_rule(cx)).child(section);
     }
 
     // Accessed files.
     if !session.accessed.files.is_empty() {
         let expanded = app.pane_sections.accessed_files;
-        let mut section = v_flex().w_full().child(section_header(
+        let mut section = pane_section(section_header(
             "section-accessed-files",
             lang.tr("Accessed Files").to_string(),
             expanded,
             PaneSection::AccessedFiles,
             root,
+            cx,
         ));
         if expanded {
-            let mut files = v_flex().w_full().px_3().gap_1();
+            let mut files = content_column();
             for (idx, p) in session.accessed.files.iter().enumerate() {
+                let recent = session.accessed_this_round(p);
                 files = files.child(
-                    div()
-                        .id(("accessed-row", idx))
-                        .w_full()
-                        .text_color(if session.accessed_this_round(p) {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .child(Label::new(p.clone())),
+                    div().id(("accessed-row", idx)).w_full().py(px(1.0)).child(
+                        Label::new(p.clone())
+                            .text_size(px(13.0))
+                            .line_height(relative(1.375))
+                            .font_weight(if recent {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(cx.theme().primary),
+                    ),
                 );
             }
             section = section.child(files);
         }
-        body = body.child(section);
+        body = body.child(section_rule(cx)).child(section);
     }
 
     // Modified files.
     if !session.modified.files.is_empty() {
         let expanded = app.pane_sections.modified_files;
         let show_revert_all = !tab.snapshot_files.is_empty() && !tab.running();
-        let header_left = section_header(
-            "section-modified-files",
-            lang.tr("Modified Files").to_string(),
-            expanded,
-            PaneSection::ModifiedFiles,
-            root,
-        );
-        let mut header_row = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .px_2()
-            .gap_2()
-            .child(div().flex_1().min_w_0().child(header_left));
-        if show_revert_all {
-            header_row = header_row.child(
-                Button::new("revert-all-btn")
-                    .outline()
-                    .xsmall()
-                    .label(lang.tr("Revert All"))
-                    .on_click(on_message(root, Message::RevertAll)),
-            );
-        }
-        let mut section = v_flex().w_full().child(header_row);
-        if expanded {
+        let header: AnyElement = if show_revert_all {
+            h_flex()
+                .w_full()
+                .pl(px(CONTENT_LEFT))
+                .pr(px(16.0))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Label::new(lang.tr("Modified Files").to_string()).font_weight(FontWeight::BOLD),
+                )
+                .child(pane_action_button(
+                    "revert-all-btn",
+                    lang.tr("Revert All"),
+                    Message::RevertAll,
+                    root,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            section_header(
+                "section-modified-files",
+                lang.tr("Modified Files").to_string(),
+                expanded,
+                PaneSection::ModifiedFiles,
+                root,
+                cx,
+            )
+            .into_any_element()
+        };
+        let mut section = pane_section(header);
+        if expanded || show_revert_all {
             let tip = lang.tr("Diff snapshot vs. current file in VS Code");
-            let mut files = v_flex().w_full().px_3().gap_1();
+            let mut files = content_column();
             for (idx, p) in session.modified.files.iter().enumerate() {
+                let recent = session.modified_this_round(p);
+                let bold = if recent {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                };
                 let snapshotted = tab.snapshot_files.contains(p);
                 let path_el: AnyElement = if snapshotted {
                     Button::new(("diff-file", idx))
                         .ghost()
                         .xsmall()
                         .w_full()
-                        .label(p.clone())
+                        .px(px(0.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(bold)
+                                .text_color(cx.theme().primary)
+                                .child(p.clone()),
+                        )
                         .tooltip(tip)
                         .accessibility_label(tip)
                         .on_click(on_message(root, Message::OpenDiff(p.clone())))
                         .into_any_element()
                 } else {
-                    Label::new(p.clone()).into_any_element()
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .py(px(1.0))
+                        .child(
+                            Label::new(p.clone())
+                                .text_size(px(13.0))
+                                .line_height(relative(1.375))
+                                .font_weight(bold)
+                                .text_color(cx.theme().primary),
+                        )
+                        .into_any_element()
                 };
                 let mut row = h_flex()
                     .id(("modified-row", idx))
@@ -550,13 +638,13 @@ pub(crate) fn right_pane_view(
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(path_el));
                 if snapshotted && !tab.running() {
-                    row = row.child(
-                        Button::new(("revert-file", idx))
-                            .outline()
-                            .xsmall()
-                            .label(lang.tr("Revert"))
-                            .on_click(on_message(root, Message::RevertFile(p.clone()))),
-                    );
+                    row = row.child(pane_action_button(
+                        ("revert-file", idx),
+                        lang.tr("Revert"),
+                        Message::RevertFile(p.clone()),
+                        root,
+                        cx,
+                    ));
                 }
                 files = files.child(row);
             }
@@ -569,7 +657,8 @@ pub(crate) fn right_pane_view(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_3()
+                    .pl(px(CONTENT_LEFT))
+                    .pr(px(16.0))
                     .child(
                         div()
                             .flex_1()
@@ -588,7 +677,7 @@ pub(crate) fn right_pane_view(
                     ),
             );
         }
-        body = body.child(section);
+        body = body.child(section_rule(cx)).child(section);
     }
 
     let scroll = div()
@@ -599,18 +688,22 @@ pub(crate) fn right_pane_view(
         .overflow_y_scroll()
         .child(body);
 
-    let footer = h_flex().w_full().justify_center().px_3().py_2().child(
-        Button::new("right-pane-restart")
-            .outline()
-            .label(lang.tr("Restart"))
-            .on_click(on_message(root, Message::RestartApp)),
-    );
+    let footer = h_flex()
+        .w_full()
+        .justify_center()
+        .pt(px(8.0))
+        .pb(px(12.0))
+        .child(
+            Button::new("right-pane-restart")
+                .primary()
+                .label(lang.tr("Restart"))
+                .on_click(on_message(root, Message::RestartApp)),
+        );
 
     v_flex()
         .w_full()
         .h_full()
         .child(top_bar)
-        .child(summary_bar)
         .child(scroll)
         .child(footer)
         .into_any_element()

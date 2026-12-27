@@ -25,6 +25,49 @@ pub(crate) use crabot::{model, tools};
 
 use views::icons::AppAssets;
 
+/// Keep the native title bar light regardless of the Windows system theme,
+/// matching the iced build that never requested a dark frame.
+#[cfg(windows)]
+fn use_light_titlebar(window: &gpui_kit::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            attribute: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = raw.hwnd.get() as *mut std::ffi::c_void;
+    let light: i32 = 0;
+    for attribute in [20u32, 19u32] {
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win10 2004+, 19 before).
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&light as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if hr >= 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn use_light_titlebar(_window: &gpui_kit::Window) {}
+
 /// Open GPUI platform application with default component theme.
 pub fn main() {
     let _log_guard = setup::init_logging();
@@ -93,6 +136,7 @@ pub fn main() {
                         let supported = app::notice::supports_overlay(window);
                         crabot::tools::notice::set_overlay_supported(supported);
                         window.set_window_title(crabot::app_title());
+                        use_light_titlebar(window);
                         cx.new(|cx| AppView::new(saved_for_view, window, cx))
                     })
                 });

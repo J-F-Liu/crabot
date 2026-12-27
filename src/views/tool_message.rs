@@ -10,8 +10,8 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ObjectFit,
-    ParentElement as _, Styled as _, WeakEntity, div, img, px,
+    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
+    ObjectFit, ParentElement as _, Styled as _, WeakEntity, div, img, px,
 };
 
 use super::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
@@ -27,6 +27,18 @@ use gpui_kit::StyledImage as _;
 /// Live-render window; the final result replaces this view on finish.
 const STREAMING_RENDER_WINDOW: usize = 16 * 1024;
 const TEXT_PREVIEW_MAX_HEIGHT: f32 = 260.0;
+
+/// Filled, bordered surface shared by tool content boxes.
+fn tool_box(bg: Hsla, border: Hsla, radius: f32, (pad_x, pad_y): (f32, f32)) -> gpui_kit::Div {
+    v_flex()
+        .w_full()
+        .px(px(pad_x))
+        .py(px(pad_y))
+        .rounded(px(radius))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+}
 
 /// Last `window` bytes of `s` on a UTF-8 boundary, plus the bytes skipped.
 fn tail_window(s: &str, window: usize) -> (&str, usize) {
@@ -143,18 +155,29 @@ pub(crate) fn ask_view(
         let mut options_col = v_flex().w_full().gap_1();
         for (index, option) in request.options.iter().enumerate() {
             let check = if option == input { "✓" } else { " " };
-            let label = format!("{check}  {option}");
             options_col = options_col.child(
-                Button::new(("ask-option", index))
-                    .label(label)
-                    .ghost()
-                    .small()
-                    .on_click(on_message(
-                        root,
-                        Message::Conversation(ConversationEvent::AskAction(
-                            AskAction::OptionSelected(option.clone()),
-                        )),
-                    )),
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Label::new(check.to_string())
+                            .id(("ask-option-check", index))
+                            .w(px(16.0 * font_scale))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        Button::new(("ask-option", index))
+                            .label(option.clone())
+                            .ghost()
+                            .small()
+                            .on_click(on_message(
+                                root,
+                                Message::Conversation(ConversationEvent::AskAction(
+                                    AskAction::OptionSelected(option.clone()),
+                                )),
+                            )),
+                    ),
             );
         }
         if custom_input {
@@ -189,21 +212,25 @@ pub(crate) fn ask_view(
         options_col.child(action_row).into_any_element()
     };
 
-    v_flex()
-        .w_full()
-        .p_3()
-        .gap_2()
-        .child(header)
-        .child(selectable_text(
-            "ask-question",
-            &request.question,
-            14.0 * font_scale,
-            false,
-            None,
-            cx,
-        ))
-        .child(controls)
-        .into_any_element()
+    let colors = super::theme::active_colors(cx);
+    tool_box(
+        colors.tool_content_bg.into(),
+        colors.tool_content_border.into(),
+        4.0,
+        (14.0, 10.0),
+    )
+    .gap_2()
+    .child(header)
+    .child(selectable_text(
+        "ask-question",
+        &request.question,
+        14.0 * font_scale,
+        false,
+        None,
+        cx,
+    ))
+    .child(controls)
+    .into_any_element()
 }
 
 /// Completed ask tool result: question, read-only options, and the answer.
@@ -237,20 +264,29 @@ pub(crate) fn ask_result_view(
     } else {
         cx.theme().danger
     };
+    let label_style = |text: String, color: gpui_kit::Hsla| {
+        Label::new(text.clone())
+            .id(format!("ask-label-{text}"))
+            .text_size(px(12.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_weight(FontWeight::BOLD)
+            .text_color(color)
+    };
 
     let answer_row = |label: &str| {
         h_flex()
             .w_full()
             .gap_1()
-            .child(Label::new(format!("{label}:")).text_color(answer_color))
-            .child(selectable_text(
+            .items_start()
+            .child(label_style(format!("{label}:"), answer_color))
+            .child(div().flex_1().min_w_0().child(selectable_text(
                 format!("ask-res-a-{row_key}-{item_index}"),
                 answer,
                 13.0 * font_scale,
                 false,
                 search,
                 cx,
-            ))
+            )))
     };
 
     let mut col = v_flex().w_full().gap_2().child(selectable_text(
@@ -263,11 +299,12 @@ pub(crate) fn ask_result_view(
     ));
 
     if !options.is_empty() {
-        col = col.child(Label::new(if options.contains(&answer) {
+        let heading = if options.contains(&answer) {
             format!("{answer_label}:")
         } else {
             format!("{}:", lang.tr("Options"))
-        }));
+        };
+        col = col.child(label_style(heading, answer_color));
         for (i, option) in options.iter().enumerate() {
             let check = if *option == answer { "✓" } else { " " };
             col = col.child(selectable_text(
@@ -286,7 +323,15 @@ pub(crate) fn ask_result_view(
         col = col.child(answer_row(answer_label));
     }
 
-    col.into_any_element()
+    let colors = super::theme::active_colors(cx);
+    tool_box(
+        colors.tool_content_bg.into(),
+        colors.tool_content_border.into(),
+        4.0,
+        (14.0, 10.0),
+    )
+    .child(col)
+    .into_any_element()
 }
 
 fn diff_line(
@@ -297,17 +342,37 @@ fn diff_line(
     id: String,
     cx: &App,
 ) -> AnyElement {
-    div()
+    let colors = super::theme::active_colors(cx);
+    let (bg, marker_color) = match marker {
+        "+" => (colors.diff_add, colors.success),
+        _ => (colors.diff_del, colors.danger),
+    };
+    let marker_id = format!("diff-marker-{id}");
+    h_flex()
         .w_full()
-        .font_family(cx.theme().mono_font_family.clone())
-        .child(selectable_text(
+        .gap(px(6.0))
+        .items_start()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .child(
+            Label::new(marker.to_string())
+                .id(marker_id)
+                .flex_shrink_0()
+                .text_size(px(12.0 * font_scale))
+                .line_height(gpui_kit::relative(1.375))
+                .font_weight(FontWeight::BOLD)
+                .text_color(marker_color),
+        )
+        .child(div().flex_1().min_w_0().child(selectable_text(
             id,
-            format!("{marker} {content}"),
+            content,
             12.0 * font_scale,
             true,
             search,
             cx,
-        ))
+        )))
         .into_any_element()
 }
 
@@ -321,6 +386,7 @@ pub(crate) fn timestamp_text(
     div()
         .flex_shrink_0()
         .text_size(px(11.0 * font_scale))
+        .line_height(gpui_kit::relative(1.375))
         .text_color(cx.theme().muted_foreground)
         .child(highlighted_text(timestamp.to_owned(), search, cx))
         .into_any_element()
@@ -334,14 +400,21 @@ fn arg_row_element(
     uid: &mut u64,
     cx: &App,
 ) -> AnyElement {
+    let colors = super::theme::active_colors(cx);
     match row {
         ArgRow::Text { key, value } => h_flex()
             .w_full()
-            .gap_2()
+            .gap(px(8.0))
             .items_start()
+            .pl(px(10.0))
+            .pr(px(10.0))
             .child(
                 div()
                     .flex_shrink_0()
+                    .text_size(px(12.0 * font_scale))
+                    .line_height(gpui_kit::relative(1.375))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(colors.tool_accent)
                     .child(highlighted_text(format!("{key}:"), search, cx)),
             )
             .child(div().flex_1().min_w_0().child(selectable_text(
@@ -353,26 +426,45 @@ fn arg_row_element(
                 cx,
             )))
             .into_any_element(),
-        ArgRow::OffsetLimit { offset, limit } => selectable_text(
+        ArgRow::OffsetLimit { offset, limit } => tool_box(
+            colors.tool_content_bg.into(),
+            colors.tool_content_border.into(),
+            4.0,
+            (10.0, 4.0),
+        )
+        .child(selectable_text(
             next_uid(uid),
             format!("offset: {offset}  limit: {limit}"),
             12.0 * font_scale,
             true,
             search,
             cx,
-        ),
+        ))
+        .into_any_element(),
         ArgRow::Edits(edits) => {
-            let mut col = v_flex().w_full().gap_1().child(
+            let mut header = h_flex().gap_2().items_center().child(
+                Label::new(format!("{}:", tool_view::EDITS_ARG))
+                    .text_size(px(12.0 * font_scale))
+                    .line_height(gpui_kit::relative(1.375))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(cx.theme().muted_foreground),
+            );
+            header = header.child(
                 Label::new(
                     lang.tr("{} edit(s)")
                         .replacen("{}", &edits.len().to_string(), 1),
                 )
+                .text_size(px(12.0 * font_scale))
+                .line_height(gpui_kit::relative(1.375))
                 .text_color(cx.theme().muted_foreground),
             );
+            let mut col = v_flex().w_full().gap_1().child(header);
             for (i, edit) in edits.into_iter().enumerate() {
                 col = col.child(
                     Label::new(lang.tr("Edit #{}").replacen("{}", &(i + 1).to_string(), 1))
                         .id(("edit-row", i))
+                        .text_size(px(11.0 * font_scale))
+                        .line_height(gpui_kit::relative(1.375))
                         .text_color(cx.theme().muted_foreground),
                 );
                 match edit {
@@ -410,7 +502,13 @@ fn arg_row_element(
             col.into_any_element()
         }
         ArgRow::Todo(rows) => {
-            let mut col = v_flex().w_full().gap_1();
+            let mut col = tool_box(
+                cx.theme().transparent,
+                colors.tool_content_border.into(),
+                4.0,
+                (4.0, 4.0),
+            )
+            .gap_1();
             for row in rows {
                 let tag = match row.state {
                     TodoState::Pending => Tag::secondary(),
@@ -473,27 +571,41 @@ fn streaming_result_text(
     cx: &App,
 ) -> AnyElement {
     let (shown, skipped) = tail_window(buffer, STREAMING_RENDER_WINDOW);
-    let mut col = v_flex()
-        .w_full()
-        .gap_1()
-        .child(Label::new(lang.tr("Running…")));
+    let colors = super::theme::active_colors(cx);
+    let mut col = v_flex().w_full().gap(px(4.0)).child(
+        Label::new(lang.tr("Running…"))
+            .text_size(px(11.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_weight(FontWeight::BOLD)
+            .text_color(colors.tool_accent),
+    );
     if skipped > 0 {
         col = col.child(
             Label::new(
                 lang.tr("… {skipped} bytes of earlier output hidden …")
                     .replacen("{skipped}", &skipped.to_string(), 1),
             )
+            .text_size(px(11.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_family(cx.theme().mono_font_family.clone())
             .text_color(cx.theme().muted_foreground),
         );
     }
-    col.child(selectable_text(
+    col = col.child(selectable_text(
         format!("stream-{}", next_uid(uid)),
         shown,
         13.0 * font_scale,
         true,
         search,
         cx,
-    ))
+    ));
+    tool_box(
+        colors.tool_content_bg.into(),
+        colors.tool_content_border.into(),
+        6.0,
+        (10.0, 8.0),
+    )
+    .child(col)
     .into_any_element()
 }
 
@@ -516,12 +628,22 @@ fn result_text(
         Ok(text) => (text.as_str(), true),
         Err(text) => (text.as_str(), false),
     };
-    let mut col = v_flex().w_full().gap_1().child(
-        Label::new(lang.tr(if is_ok { "Result" } else { "Error" })).text_color(if is_ok {
-            cx.theme().primary
-        } else {
-            cx.theme().danger
-        }),
+    let colors = super::theme::active_colors(cx);
+    let (fill, border, accent) = if is_ok {
+        (
+            colors.tool_content_bg,
+            colors.tool_content_border.into(),
+            colors.tool_accent,
+        )
+    } else {
+        (colors.diff_del, cx.theme().danger, colors.danger_text)
+    };
+    let mut col = v_flex().w_full().gap(px(4.0)).child(
+        Label::new(lang.tr(if is_ok { "Result" } else { "Error" }))
+            .text_size(px(11.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_weight(FontWeight::BOLD)
+            .text_color(accent),
     );
     let text = selectable_text(
         format!("{}-{}", if is_ok { "res" } else { "err" }, next_uid(uid)),
@@ -540,7 +662,9 @@ fn result_text(
             .child(text)
             .into_any_element()
     });
-    col.into_any_element()
+    tool_box(fill.into(), border, 6.0, (10.0, 8.0))
+        .child(col)
+        .into_any_element()
 }
 
 /// Picture path a successful tool result attached, if any.
@@ -585,10 +709,25 @@ pub(crate) fn preview_body(
             let w = (*width).max(1) as f32;
             let h = (*height).max(1) as f32;
             let scale = (PREVIEW_MAX_WIDTH / w).min(PREVIEW_MAX_HEIGHT / h).min(1.0);
-            img(image.clone())
-                .w(px(w * scale))
-                .h(px(h * scale))
-                .object_fit(ObjectFit::Contain)
+            let image_w = w * scale;
+            let image_h = h * scale;
+            h_flex()
+                .w_full()
+                .items_start()
+                .child(
+                    div()
+                        .p_1()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(
+                            img(image.clone())
+                                .w(px(image_w))
+                                .h(px(image_h))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
                 .into_any_element()
         }
         AttachmentPreview::Ready(PreviewContent::Text(content)) => div()
@@ -597,6 +736,10 @@ pub(crate) fn preview_body(
             .max_h(px(TEXT_PREVIEW_MAX_HEIGHT))
             .overflow_y_scroll()
             .p_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .font_family(cx.theme().mono_font_family.clone())
             .child(selectable_text(
                 format!("preview-text-{id_key}"),
@@ -628,44 +771,54 @@ pub(crate) fn tool_turn_block(
         .map(|di| streaming_tool_ids(&tab.session.dialogs[di]))
         .unwrap_or_default();
     let items = tool_items(msg, &streaming_ids);
-    let mut outer = v_flex().w_full().gap_2().p_2();
+    let mut outer = v_flex().w_full().gap_2();
     if items.is_empty() {
-        return outer.into_any_element();
+        return div().into_any_element();
     }
 
     let mut uid = row_key.wrapping_mul(4096);
+    let tool_accent: gpui_kit::Hsla = super::theme::active_colors(cx).tool_accent.into();
     for (idx, (name, args, result, ts, streaming)) in items.into_iter().enumerate() {
         let badge_label = lang.tr("Tool - {name}").replacen("{name}", name, 1);
-        let badge = Tag::secondary()
-            .small()
-            .child(highlighted_text(badge_label, search, cx));
+        let badge = div()
+            .py(px(3.0))
+            .text_size(px(12.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_weight(FontWeight::BOLD)
+            .text_color(tool_accent)
+            .child(highlighted_text(badge_label, search, cx))
+            .into_any_element();
         let completed = result.is_some() && !streaming;
         let (status_label, status_color) = match (result, streaming) {
             (Some(Ok(_)), false) => ("✓", cx.theme().success),
             (Some(Err(_)), false) => ("✗", cx.theme().danger),
             _ => ("⏳", cx.theme().muted_foreground),
         };
-        let status_icon = Label::new(status_label).text_color(status_color);
-        let tool_header = |badge: Tag, status_icon: Label, ts: &str, expanded: Option<bool>| {
-            let mut header = h_flex().w_full().gap_2().items_center();
-            if let Some(expanded) = expanded {
-                let icon = if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
-                header = header.child(
-                    Icon::from(icon)
-                        .text_color(cx.theme().muted_foreground)
-                        .size(px(14.0)),
-                );
-            }
-            header
-                .child(badge)
-                .child(status_icon)
-                .child(div().flex_1())
-                .child(timestamp_text(ts, font_scale, search, cx))
-        };
+        let status_icon = Label::new(status_label)
+            .text_size(px(12.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .font_weight(if completed {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(status_color);
+        let tool_header =
+            |badge: AnyElement, status_icon: Label, ts: &str, expanded: Option<bool>| {
+                let mut header = h_flex().w_full().gap(px(6.0)).items_center();
+                header = header.child(badge).child(status_icon);
+                if let Some(expanded) = expanded {
+                    let icon = if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    header = header.child(Icon::from(icon).text_color(tool_accent).size(px(12.0)));
+                }
+                header
+                    .child(div().flex_1())
+                    .child(timestamp_text(ts, font_scale, search, cx))
+            };
         let mut item_col = v_flex()
             .id(format!("tool-item-{row_key}-{idx}"))
             .w_full()
@@ -782,5 +935,6 @@ pub(crate) fn tool_turn_block(
         outer = outer.child(item_col);
     }
 
-    outer.into_any_element()
+    let tool_bg: gpui_kit::Hsla = super::theme::active_colors(cx).tool_bg.into();
+    super::center_pane::content_bubble(tool_bg, 8.0, outer.into_any_element(), cx)
 }

@@ -381,6 +381,16 @@ pub(crate) fn active_colors(cx: &GpuiApp) -> &'static ModeColors {
         .unwrap_or_else(|| colors_for(ThemePreset::default()))
 }
 
+/// Recessed field background matching 1.6.0's `background.weakest`.
+pub(crate) fn input_background(cx: &GpuiApp) -> Hsla {
+    let c = active_colors(cx);
+    if cx.theme().is_dark() {
+        c.card.into()
+    } else {
+        c.surface.into()
+    }
+}
+
 /// Key colors drawn inside a settings preview swatch, independent of the active theme.
 pub(crate) struct PresetPreview {
     pub(crate) bg: Hsla,
@@ -510,6 +520,18 @@ fn theme_config_for(preset: ThemePreset) -> ThemeConfig {
     colors.button_foreground = Some(hex(c.text));
     colors.button_hover = Some(hex(c.hover));
     colors.button_active = Some(hex(c.pressed));
+    colors.button_primary = Some(hex(c.accent));
+    colors.button_primary_hover = Some(hex(c.accent_hover));
+    colors.button_primary_active = Some(hex(c.accent_pressed));
+    colors.button_primary_foreground = Some(hex(c.on_accent));
+    colors.button_secondary = Some(hex(c.surface));
+    colors.button_secondary_hover = Some(hex(c.hover));
+    colors.button_secondary_active = Some(hex(c.pressed));
+    colors.button_secondary_foreground = Some(hex(c.text));
+    colors.button_danger = Some(hex(c.danger));
+    colors.button_danger_hover = Some(hex(c.danger_hover));
+    colors.button_danger_active = Some(hex(c.danger_pressed));
+    colors.button_danger_foreground = Some(hex(c.on_danger));
     colors.secondary = Some(hex(c.surface));
     colors.secondary_foreground = Some(hex(c.text));
     colors.secondary_hover = Some(hex(c.hover));
@@ -545,7 +567,7 @@ fn theme_config_for(preset: ThemePreset) -> ThemeConfig {
     colors.sidebar_primary = Some(hex(c.accent));
     colors.sidebar_primary_foreground = Some(hex(c.on_accent));
 
-    colors.tab_bar = Some(hex(c.header));
+    colors.tab_bar = Some(hex(c.card));
     colors.tab_bar_segmented = Some(hex(c.surface));
     colors.tab = Some(hex(c.header));
     colors.tab_active = Some(hex(c.card));

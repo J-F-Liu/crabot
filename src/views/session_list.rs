@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     Anchor, AnyElement, App as GpuiApp, ClickEvent, FontWeight, IntoElement as _,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
@@ -175,6 +175,7 @@ pub(crate) fn session_picker_view(
     open: bool,
     lang: Lang,
     root: &WeakEntity<AppView>,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let trigger_label = if loading {
         lang.tr(LOADING_LABEL).to_string()
@@ -198,6 +199,7 @@ pub(crate) fn session_picker_view(
 
     let popover = Popover::new("session-picker-popover")
         .anchor(Anchor::TopLeft)
+        .w(px(600.0))
         .open(open)
         .on_open_change(
             move |is_open: &bool, window: &mut Window, cx: &mut GpuiApp| {
@@ -215,6 +217,11 @@ pub(crate) fn session_picker_view(
             Button::new("session-picker-trigger")
                 .small()
                 .w_full()
+                .h(px(30.0))
+                .text_size(px(14.0))
+                .dropdown_caret(true)
+                .border_1()
+                .border_color(cx.theme().border)
                 .label(trigger_label),
         )
         .content(move |_, _, _| -> AnyElement {
@@ -229,7 +236,7 @@ pub(crate) fn session_picker_view(
             for entry in &entries {
                 if entry.is_header() {
                     list_col = list_col.child(
-                        div().px_2().py_1().child(
+                        div().w_full().px_2().py_1().child(
                             Label::new(entry.title.clone())
                                 .id(format!("session-month-{}", entry.year_month))
                                 .font_weight(FontWeight::BOLD),
@@ -243,8 +250,10 @@ pub(crate) fn session_picker_view(
                     };
                     list_col = list_col.child(
                         ListItem::new(format!("session-item-{}", entry.id))
+                            .w_full()
+                            .min_w_0()
                             .selected(entry.id == current_id)
-                            .child(Label::new(label))
+                            .child(div().w_full().min_w_0().truncate().child(Label::new(label)))
                             .on_click(session_click(
                                 &content_root,
                                 vec![
@@ -263,7 +272,6 @@ pub(crate) fn session_picker_view(
             let scroll_body = div()
                 .id("session-popover-scroll")
                 .max_h(px(360.0))
-                .min_w(px(340.0))
                 .w_full()
                 .child(list_col)
                 .overflow_y_scroll();
@@ -274,7 +282,7 @@ pub(crate) fn session_picker_view(
                 .map(str::to_string);
             let loading_earlier = entries.iter().any(SessionEntry::is_loading_earlier);
 
-            let mut outer = v_flex().min_w(px(340.0)).gap_1().child(scroll_body);
+            let mut outer = v_flex().w_full().gap_1().child(scroll_body);
             if let Some(before) = cutoff {
                 outer = outer.child(
                     Button::new("load-earlier-btn")
@@ -302,12 +310,19 @@ pub(crate) fn session_picker_view(
         .w_full()
         .items_center()
         .gap_2()
-        .child(Label::new(lang.tr("Session").to_string()).font_weight(FontWeight::BOLD))
+        .child(
+            Label::new(lang.tr("Session").to_string())
+                .font_weight(FontWeight::BOLD)
+                .line_height(gpui_kit::relative(1.375)),
+        )
         .child(div().flex_1().min_w_0().child(popover))
         .child(
             Button::new("session-new-btn")
                 .primary()
                 .small()
+                .h(px(28.0))
+                .px(px(10.0))
+                .text_size(px(13.0))
                 .label(lang.tr("New").to_string())
                 .on_click(session_click(
                     root,

@@ -733,6 +733,7 @@ impl AppView {
                                 dialog,
                                 tab_ref,
                                 lang,
+                                font_scale,
                                 &weak,
                                 vcx,
                             )
@@ -763,28 +764,20 @@ impl AppView {
 
                 // Fixed 1px border on every row keeps row heights independent of search state.
                 let accent = vcx.theme().primary;
-                let styled = match hit_level {
-                    2 => div()
-                        .w_full()
-                        .border_1()
-                        .bg(accent.opacity(0.16))
-                        .border_color(accent)
-                        .child(row_el)
-                        .into_any_element(),
-                    1 => div()
-                        .w_full()
-                        .border_1()
-                        .bg(accent.opacity(0.07))
-                        .border_color(accent.opacity(0.35))
-                        .child(row_el)
-                        .into_any_element(),
-                    _ => div()
-                        .w_full()
-                        .border_1()
-                        .border_color(accent.opacity(0.0))
-                        .child(row_el)
-                        .into_any_element(),
+                let (pad_x, pad_y) = match row.kind {
+                    RowKind::Turn => (px(10.0), px(5.0)),
+                    RowKind::DialogHeader => (px(0.0), px(0.0)),
                 };
+                let base = div().w_full().px(pad_x).py(pad_y).border_1();
+                let styled = match hit_level {
+                    2 => base.bg(accent.opacity(0.16)).border_color(accent),
+                    1 => base
+                        .bg(accent.opacity(0.07))
+                        .border_color(accent.opacity(0.35)),
+                    _ => base.border_color(accent.opacity(0.0)),
+                }
+                .child(row_el)
+                .into_any_element();
                 // Scope default caller-derived element ids to this virtual row.
                 div()
                     .id(("conv-row", row.key))

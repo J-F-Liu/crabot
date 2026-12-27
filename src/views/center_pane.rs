@@ -14,17 +14,16 @@ use crabot::session::Session;
 use crabot::user::UserPrompt;
 use genai::chat::ChatRole;
 use gpui_kit::base::h_flex;
-use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
 };
 use gpui_kit::{
-    AnyElement, App as GpuiApp, AppContext as _, ClickEvent, Context, Entity,
+    AnyElement, App as GpuiApp, AppContext as _, ClickEvent, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement as _, ListState, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, div, px,
 };
@@ -135,57 +134,70 @@ pub(crate) fn session_header_block(
             menu
         });
 
-    let copy_title = icons::msg_icon_button(
-        "copy-session-title",
-        IconName::Copy,
-        lang.tr("Copy title"),
-        root,
-        Message::Conversation(ConversationEvent::CopySessionTitle),
-    );
-
+    let font_scale = app.settings.font_scale;
     let header = h_flex()
         .w_full()
         .gap_2()
         .items_center()
+        .px(px(14.0))
+        .py(px(6.0))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .max_h(px(HEADER_MAX_HEIGHT))
                 .overflow_hidden()
-                .child(Label::new(title)),
+                .child(Label::new(title).line_height(gpui_kit::relative(1.375))),
         )
-        .child(copy_title)
         .child(actions);
 
-    let mut col = gpui_kit::base::v_flex().w_full().gap_1();
-    col = col.child(header);
+    let header_bg: gpui_kit::Hsla = super::theme::active_colors(cx).header.into();
+    let title_bar = div()
+        .w_full()
+        .bg(header_bg)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(header);
+    let mut col = gpui_kit::base::v_flex().w_full();
+    col = col.child(title_bar);
 
     let model_id = tab.session.model.as_ref().map(|m| m.model_id.as_str());
     let parent = tab.session.parent.as_str();
     if model_id.is_some() || !parent.is_empty() {
-        let mut info = h_flex().w_full().gap_4().px_3().items_center();
+        let info_label = |id: &'static str, text: String| {
+            Label::new(text)
+                .id(id)
+                .text_size(px(12.0 * font_scale))
+                .line_height(gpui_kit::relative(1.375))
+                .text_color(cx.theme().muted_foreground)
+        };
+        let mut info = h_flex()
+            .w_full()
+            .gap_2()
+            .pl(px(12.0))
+            .pr(px(14.0))
+            .py(px(4.0))
+            .items_center();
         if let Some(model_id) = model_id {
-            info = info.child(
-                Label::new(
-                    lang.tr("Model: {model_id}")
-                        .replacen("{model_id}", model_id, 1),
-                )
-                .text_size(px(12.0)),
-            );
+            info = info.child(info_label(
+                "session-model-info",
+                lang.tr("Model: {model_id}")
+                    .replacen("{model_id}", model_id, 1),
+            ));
         }
         info = info.child(div().flex_1());
         if !parent.is_empty() {
             let source = parent_label(conversation, parent, lang);
-            info = info.child(Label::new(
+            info = info.child(info_label(
+                "session-parent-info",
                 lang.tr("Spawned from {}").replacen("{}", &source, 1),
             ));
         }
-        info = info.child(Label::new(lang.tr("Created: {}").replacen(
-            "{}",
-            &tab.session.created_at_text(),
-            1,
-        )));
+        info = info.child(info_label(
+            "session-created-info",
+            lang.tr("Created: {}")
+                .replacen("{}", &tab.session.created_at_text(), 1),
+        ));
         col = col.child(info);
     }
 
@@ -290,11 +302,12 @@ fn background_tabs_label(tabs: &[usize], single: &str, many: &str, lang: Lang) -
 pub(crate) fn center_status_bar(
     app: &App,
     root: &WeakEntity<AppView>,
-    _cx: &mut GpuiApp,
+    cx: &mut GpuiApp,
 ) -> AnyElement {
     let conversation = &app.conversation;
     let tab = conversation.viewing();
     let lang = app.settings.language;
+    let font_scale = app.settings.font_scale;
     let status_text = conversation.status(lang);
     let phase = tab.session_state.phase();
     let stopping = tab.session_state.stop_requested();
@@ -313,14 +326,25 @@ pub(crate) fn center_status_bar(
         }
     }
 
-    let col = gpui_kit::base::v_flex().w_full();
-    let mut row = h_flex().w_full().gap_2().p_2().items_center();
-    row = row.child(Label::new(status_text.into_owned()));
+    let mut row = h_flex()
+        .w_full()
+        .justify_center()
+        .gap_2()
+        .py(px(6.0))
+        .px(px(12.0))
+        .items_center();
+    row = row.child(
+        Label::new(status_text.into_owned())
+            .text_size(px(12.0 * font_scale))
+            .line_height(gpui_kit::relative(1.375))
+            .text_color(cx.theme().muted_foreground),
+    );
 
     if phase != DialogPhase::Idle {
         row = row.child(
             Button::new("status-stop")
                 .label(lang.tr("⏹ Stop"))
+                .ghost()
                 .small()
                 .on_click(on_message(
                     root,
@@ -335,6 +359,7 @@ pub(crate) fn center_status_bar(
         row = row.child(
             Button::new("status-retry")
                 .label(lang.tr("🔄 Retry"))
+                .ghost()
                 .small()
                 .on_click(on_message(
                     root,
@@ -358,20 +383,81 @@ pub(crate) fn center_status_bar(
     .enumerate()
     {
         if let Some(label) = background_tabs_label(tabs, single, many, lang) {
-            row = row.child(Label::new(label).id(("bg-tabs-label", ix)));
+            row = row.child(
+                Label::new(label)
+                    .id(("bg-tabs-label", ix))
+                    .text_size(px(12.0 * font_scale))
+                    .line_height(gpui_kit::relative(1.375))
+                    .text_color(cx.theme().muted_foreground),
+            );
         }
     }
 
+    let mut bar = div()
+        .relative()
+        .w_full()
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(row);
     if app.settings.right_pane_width <= 0.0 {
         let model = session_state::tab_model_config(app, tab);
-        row = row
-            .child(div().flex_1())
-            .child(Label::new(usage_summary(tab, model.as_ref())));
-    } else {
-        row = row.child(div().flex_1());
+        bar = bar.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(12.0))
+                .flex()
+                .items_center()
+                .child(
+                    Label::new(usage_summary(tab, model.as_ref()))
+                        .text_size(px(12.0 * font_scale))
+                        .line_height(gpui_kit::relative(1.375))
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        );
     }
+    bar.into_any_element()
+}
 
-    col.child(row).into_any_element()
+/// Small work-mode badge pill shown in dialog headers.
+fn work_mode_badge(
+    name: String,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let accent = cx.theme().primary;
+    div()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(8.0))
+        .bg(accent.opacity(0.12))
+        .text_color(accent)
+        .text_size(px(11.0 * font_scale))
+        .line_height(gpui_kit::relative(1.375))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(highlighted_text(name, search, cx))
+        .into_any_element()
+}
+
+/// Small turn-count pill shown at the trailing edge of dialog headers.
+fn turn_count_badge(count: usize, font_scale: f32, lang: Lang, cx: &GpuiApp) -> AnyElement {
+    let label = lang
+        .tr(if count == 1 { "{} turn" } else { "{} turns" })
+        .replacen("{}", &count.to_string(), 1);
+    let bg: gpui_kit::Hsla = super::theme::active_colors(cx).surface.into();
+    div()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(10.0))
+        .bg(bg)
+        .text_color(cx.theme().muted_foreground)
+        .text_size(px(10.0 * font_scale))
+        .line_height(gpui_kit::relative(1.375))
+        .child(label)
+        .into_any_element()
 }
 
 /// One dialog header row (always emitted, even when collapsed or empty).
@@ -380,6 +466,7 @@ pub(crate) fn dialog_header_row(
     dialog: &Dialog,
     tab: &SessionTab,
     lang: Lang,
+    font_scale: f32,
     root: &WeakEntity<AppView>,
     cx: &GpuiApp,
 ) -> AnyElement {
@@ -399,57 +486,97 @@ pub(crate) fn dialog_header_row(
     );
     let search = tab.search.matcher();
     let title = dialog_header_title(dialog, dialog_index, lang);
-    let title_button = Button::new(("dialog-title", dialog_index))
-        .child(
-            div()
-                .min_w_0()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(highlighted_text(title.clone(), search, cx)),
-        )
-        .accessibility_label(title)
-        .ghost()
-        .small()
+    let title_el = div()
+        .id(("dialog-title", dialog_index))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .truncate()
+        .cursor_pointer()
+        .text_size(px(13.0 * font_scale))
+        .line_height(gpui_kit::relative(1.375))
+        .font_weight(FontWeight::BOLD)
+        .child(highlighted_text(title.clone(), search, cx))
+        .aria_label(title)
         .on_click(on_message(root, toggle_msg));
 
     let mut row = h_flex()
         .w_full()
         .gap_2()
-        .px_2()
-        .py_1()
+        .px(px(12.0))
+        .py(px(8.0))
         .items_center()
+        .group("dialog-header")
         .child(chevron);
     if let Some(mode) = &dialog.mode {
-        row = row.child(Tag::info().xsmall().child(highlighted_text(
+        row = row.child(work_mode_badge(
             mode.label(lang).to_string(),
+            font_scale,
             search,
             cx,
-        )));
+        ));
     }
     row = row
-        .child(title_button)
+        .child(title_el)
+        .child(turn_count_badge(dialog.turns.len(), font_scale, lang, cx))
         .child(
-            Tag::secondary().xsmall().child(
-                lang.tr(if dialog.turns.len() == 1 {
-                    "{} turn"
-                } else {
-                    "{} turns"
-                })
-                .replacen("{}", &dialog.turns.len().to_string(), 1),
-            ),
-        )
-        .child(div().flex_1())
-        .child(
-            icons::msg_icon_button(
-                ("dialog-delete", dialog_index),
-                icons::icon_data(icons::TRASH),
-                lang.tr("Delete dialog"),
-                root,
-                Message::Conversation(ConversationEvent::RequestDeleteDialog(dialog_index)),
-            )
-            .disabled(tab.running()),
+            div()
+                .invisible()
+                .group_hover("dialog-header", |this| this.visible())
+                .child(
+                    icons::msg_icon_button(
+                        ("dialog-delete", dialog_index),
+                        icons::icon_data(icons::TRASH),
+                        lang.tr("Delete dialog"),
+                        root,
+                        Message::Conversation(ConversationEvent::RequestDeleteDialog(dialog_index)),
+                    )
+                    .disabled(tab.running()),
+                ),
         );
     row.into_any_element()
+}
+
+/// Full-width message bubble surface shared by user, assistant, attachment, and tool turns.
+pub(crate) fn content_bubble(
+    bg: gpui_kit::Hsla,
+    radius: f32,
+    child: AnyElement,
+    cx: &GpuiApp,
+) -> AnyElement {
+    Bubble::new()
+        .with_variant(BubbleVariant::Ghost)
+        .w_full()
+        .content(
+            BubbleContent::new()
+                .bg(bg)
+                .rounded(px(radius))
+                .border_1()
+                .border_color(cx.theme().transparent)
+                .px(px(10.0))
+                .py(px(8.0))
+                // Bubble defaults to 1.625; iced chat used 1.375.
+                .line_height(gpui_kit::relative(1.375))
+                .child(child),
+        )
+        .into_any_element()
+}
+
+fn role_badge_label(
+    text: String,
+    color: gpui_kit::Hsla,
+    font_scale: f32,
+    search: SearchRef<'_>,
+    cx: &GpuiApp,
+) -> AnyElement {
+    div()
+        .py(px(3.0))
+        .text_size(px(12.0 * font_scale))
+        .line_height(gpui_kit::relative(1.375))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child(highlighted_text(text, search, cx))
+        .into_any_element()
 }
 
 /// One visible flat turn row inside the virtualized `ListState`.
@@ -477,13 +604,21 @@ pub(crate) fn turn_row(
         }
         TurnBody::Attachment(items) => {
             let search = tab.search.matcher();
-            let mut col = gpui_kit::base::v_flex().w_full().gap_2().p_2();
+            let mut col = gpui_kit::base::v_flex().w_full().gap_2();
+            let user_color: gpui_kit::Hsla = super::theme::active_colors(cx).role_user.into();
             col = col.child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(Tag::secondary().xsmall().child(lang.tr("Attachment")))
+                    .gap(px(6.0))
+                    .child(role_badge_label(
+                        lang.tr("Attachment").to_string(),
+                        user_color,
+                        font_scale,
+                        search,
+                        cx,
+                    ))
                     .child(tool_message::timestamp_text(
                         &turn.timestamp,
                         font_scale,
@@ -497,15 +632,19 @@ pub(crate) fn turn_row(
                 let mut toggle = Button::new(format!("attach-toggle-{row_key}-{i}"))
                     .child(
                         div()
+                            .w_full()
                             .min_w_0()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .truncate()
+                            .text_size(px(13.0 * font_scale))
+                            .line_height(gpui_kit::relative(1.375))
                             .child(highlighted_text(label_text.clone(), search, cx)),
                     )
                     .accessibility_label(label_text)
                     .tooltip(item.path.clone())
                     .ghost()
                     .small()
+                    .w_full()
+                    .px(px(0.0))
                     .on_click(on_message(
                         root,
                         Message::Conversation(ConversationEvent::ToggleAttachmentPreview(
@@ -529,10 +668,8 @@ pub(crate) fn turn_row(
                     ));
                 }
             }
-            Bubble::new()
-                .with_variant(BubbleVariant::Secondary)
-                .child(col)
-                .into_any_element()
+            let bg: gpui_kit::Hsla = super::theme::active_colors(cx).user_bg.into();
+            content_bubble(bg, 12.0, col.into_any_element(), cx)
         }
     }
 }
@@ -707,6 +844,7 @@ fn markdown_body_element(
                 row = row.child(
                     Label::new(language)
                         .text_size(px(12.0 * font_scale))
+                        .line_height(gpui_kit::relative(1.375))
                         .text_color(code_lang_color),
                 );
             }
@@ -721,7 +859,8 @@ fn markdown_body_element(
                 }
             },
         )
-        .text_size(px(base_size * font_scale));
+        .text_size(px(base_size * font_scale))
+        .line_height(gpui_kit::relative(1.375));
 
     // A leading code block needs an outer strip for the turn actions so they
     // never cover the code block's own copy/language action bar.
@@ -765,16 +904,25 @@ fn text_turn_element(
     } else {
         ""
     };
-    let mut col = gpui_kit::base::v_flex().w_full().gap_2().p_2();
+    let mut col = gpui_kit::base::v_flex().w_full().gap_2();
 
-    let role_tag = Tag::secondary()
-        .xsmall()
-        .child(lang.tr(turn.role_label()).to_string());
+    let role_color: gpui_kit::Hsla = if is_user {
+        super::theme::active_colors(cx).role_user.into()
+    } else {
+        super::theme::active_colors(cx).accent.into()
+    };
+    let role_tag = role_badge_label(
+        lang.tr(turn.role_label()).to_string(),
+        role_color,
+        font_scale,
+        search,
+        cx,
+    );
     // Reasoning is expanded by default; membership in `expanded_turns` means collapsed.
     let reasoning_expanded = !tab.expanded_turns.contains(&(flat_turn, 0));
     let mut header = h_flex()
         .w_full()
-        .gap_2()
+        .gap(px(6.0))
         .items_center()
         .child(role_tag)
         .id(("reasoning-header", row_key));
@@ -786,8 +934,8 @@ fn text_turn_element(
         };
         header = header.child(
             Icon::from(icon)
-                .text_color(cx.theme().muted_foreground)
-                .size(px(14.0)),
+                .text_color(cx.theme().primary)
+                .size(px(12.0)),
         );
     }
     header = header
@@ -850,7 +998,16 @@ fn text_turn_element(
                 .into_any_element(),
             );
         }
-        col = col.child(hover_actions(reasoning_body, reasoning_actions, cx));
+        let colors = super::theme::active_colors(cx);
+        let reasoning_box = div()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .bg(colors.reasoning_bg)
+            .border_1()
+            .border_color(colors.reasoning_border)
+            .child(hover_actions(reasoning_body, reasoning_actions, cx));
+        col = col.child(reasoning_box);
     }
 
     let content_key = (flat_turn, SourceBody::Content);
@@ -904,14 +1061,27 @@ fn text_turn_element(
             .into_any_element(),
         );
     }
-    col = col.child(hover_actions(content_body, content_actions, cx));
-
-    let bubble = Bubble::new().with_variant(if is_user {
-        BubbleVariant::Secondary
+    let content_body = hover_actions(content_body, content_actions, cx);
+    if tc.reasoning.is_some() && !tc.content.trim().is_empty() {
+        col = col.child(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(cx.theme().primary)
+                .child(content_body),
+        );
     } else {
-        BubbleVariant::Ghost
-    });
-    bubble.child(col).into_any_element()
+        col = col.child(content_body);
+    }
+
+    let bubble_bg: gpui_kit::Hsla = if is_user {
+        super::theme::active_colors(cx).user_bg.into()
+    } else {
+        super::theme::active_colors(cx).assistant_bg.into()
+    };
+    content_bubble(bubble_bg, 12.0, col.into_any_element(), cx)
 }
 
 const TURN_ACTIONS_GROUP: &str = "turn-actions";

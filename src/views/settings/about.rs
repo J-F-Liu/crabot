@@ -2,19 +2,18 @@
 
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::base::v_flex;
+use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     AnyElement, App as GpuiApp, FontWeight, Image, ImageFormat, IntoElement as _, ObjectFit,
-    ParentElement as _, Styled as _, WeakEntity, Window, div, img, px,
+    ParentElement as _, Styled as _, WeakEntity, Window, div, img, px, relative,
 };
 
-use super::{SettingsEvent, SettingsState, settings_event_message, settings_heading};
+use super::{SettingsEvent, SettingsState, settings_event_message};
 use crate::app_view::{AppView, Bindings};
 use crate::widgets::{on_bool_message, on_message};
 use gpui_kit::StyledImage as _;
@@ -78,8 +77,9 @@ pub(super) fn about_page(
     cx: &mut GpuiApp,
 ) -> AnyElement {
     let lang = state.language;
+    let c = super::palette(cx);
 
-    let mut header_col = v_flex().items_center().gap_2();
+    let mut header_col = v_flex().items_center();
     if let Some(logo) = logo_image() {
         header_col = header_col.child(
             img(logo)
@@ -89,17 +89,31 @@ pub(super) fn about_page(
         );
     }
     header_col = header_col
+        .child(div().h(px(16.0)))
         .child(
             Label::new(APP_NAME)
                 .font_weight(FontWeight::BOLD)
-                .text_color(cx.theme().primary),
+                .text_size(px(24.0))
+                .line_height(relative(1.375))
+                .text_color(c.accent),
         )
-        .child(Label::new(format!("{} {VERSION}", lang.tr("Version"))))
+        .child(div().h(px(8.0)))
+        .child(
+            Label::new(format!("{} {VERSION}", lang.tr("Version")))
+                .text_size(px(16.0))
+                .line_height(relative(1.375))
+                .text_color(c.text),
+        )
+        .child(div().h(px(8.0)))
         .child(
             Button::new("about-homepage")
-                .ghost()
-                .small()
+                .text()
+                .h(px(28.0))
+                .px(px(10.0))
                 .label(HOMEPAGE)
+                .text_size(px(13.0))
+                .line_height(relative(1.375))
+                .text_color(c.text_muted)
                 .on_click(on_message(
                     root,
                     settings_event_message(SettingsEvent::About(AboutEvent::OpenHomepage)),
@@ -108,8 +122,13 @@ pub(super) fn about_page(
 
     let checking = matches!(state.update_check, UpdateCheck::Checking);
     let check_btn = Button::new("about-check-updates")
-        .outline()
+        .secondary()
         .small()
+        .h(px(28.0))
+        .px(px(10.0))
+        .text_size(px(13.0))
+        .border_1()
+        .border_color(c.border)
         .label(lang.tr("Check for Updates"))
         .loading(checking)
         .disabled(checking)
@@ -138,37 +157,36 @@ pub(super) fn about_page(
     };
 
     let auto_check = Switch::new("about-auto-check")
-        .label(lang.tr("Automatically check for new versions on startup"))
+        .small()
         .checked(state.auto_check_updates)
+        .accessibility_label(lang.tr("Automatically check for new versions on startup"))
         .on_change(on_bool_message(root, |v| {
             settings_event_message(SettingsEvent::About(AboutEvent::ToggleAutoCheckUpdates(v)))
         }));
 
     v_flex()
         .w_full()
-        .gap_4()
-        .child(settings_heading(lang.tr("About")))
-        .child(div().w_full().flex().justify_center().child(header_col))
+        .items_center()
+        .pr(px(24.0))
+        .child(header_col)
+        .child(div().h(px(24.0)))
         .child(
-            GroupBox::new()
-                .id("settings-about-updates")
-                .title(lang.tr("Updates"))
-                .outline()
-                .w_full()
+            h_flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(check_btn)
+                .child(update_status),
+        )
+        .child(div().h(px(16.0)))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(auto_check)
                 .child(
-                    v_flex()
-                        .w_full()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(check_btn)
-                                .child(update_status),
-                        )
-                        .child(auto_check),
+                    Label::new(lang.tr("Automatically check for new versions on startup"))
+                        .text_size(px(13.0))
+                        .line_height(relative(1.375)),
                 ),
         )
         .into_any_element()

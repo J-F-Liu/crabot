@@ -9,7 +9,6 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     Anchor, AnyElement, App as GpuiApp, ClipboardEntry, IntoElement, ParentElement as _,
@@ -19,6 +18,7 @@ use gpui_kit::{
 use crate::app::{App, Message, PromptEvent, PromptMenu};
 use crate::app_view::{AppView, Bindings};
 use crate::system::WORKSPACE_TREE;
+use crate::views::theme::{active_colors, input_background};
 use crate::widgets::{dispatch_deferred, on_bool_message, on_message};
 use gpui_kit::InteractiveElement as _;
 
@@ -35,28 +35,32 @@ pub(crate) fn user_prompt_view(
     let can_send = has_model_target
         && (!prompt.user_prompt.trim().is_empty() || !prompt.attachments.is_empty());
 
-    // Work mode toggle + mode tabs.
-    let current_idx = WorkMode::all()
-        .iter()
-        .position(|m| *m == prompt.workmode)
-        .unwrap_or(0);
-    let tab_root = root.clone();
-    let mut workmode_tabs = TabBar::new("workmode-tabs")
-        .small()
-        .segmented()
-        .selected_index(current_idx)
-        .on_click(move |ix: &usize, window: &mut Window, cx: &mut GpuiApp| {
-            if let Some(mode) = WorkMode::all().get(*ix) {
-                dispatch_deferred(
-                    &tab_root,
-                    window,
-                    cx,
-                    vec![Message::Prompt(PromptEvent::SelectWorkMode(*mode))],
-                );
-            }
-        });
-    for mode in WorkMode::all() {
-        workmode_tabs = workmode_tabs.child(Tab::new().label(mode.label(lang).to_string()));
+    // Work mode toggle + joined mode segments.
+    let mut workmode_tabs = h_flex().items_center();
+    for (ix, mode) in WorkMode::all().iter().enumerate() {
+        let mode = *mode;
+        let mut button = Button::new(("workmode-tab", ix))
+            .small()
+            .h(px(26.0))
+            .px(px(10.0))
+            .text_size(px(13.0))
+            .rounded(px(0.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .label(mode.label(lang).to_string())
+            .on_click(on_message(
+                root,
+                Message::Prompt(PromptEvent::SelectWorkMode(mode)),
+            ));
+        if ix > 0 {
+            button = button.ml(px(-1.0));
+        }
+        button = if mode == prompt.workmode {
+            button.primary()
+        } else {
+            button.secondary()
+        };
+        workmode_tabs = workmode_tabs.child(button);
     }
 
     let workmode_row = h_flex()
@@ -64,14 +68,17 @@ pub(crate) fn user_prompt_view(
         .items_center()
         .gap_2()
         .child(
-            Checkbox::new("workmode-enable")
-                .label(lang.tr("Work mode").to_string())
-                .checked(prompt.workmode_enabled)
-                .on_change(on_bool_message(root, |v| {
-                    Message::Prompt(PromptEvent::ToggleWorkMode(v))
-                })),
+            div().flex_1().min_w_0().child(
+                Checkbox::new("workmode-enable")
+                    .label(lang.tr("Work mode").to_string())
+                    .text_size(px(16.0))
+                    .checked(prompt.workmode_enabled)
+                    .on_change(on_bool_message(root, |v| {
+                        Message::Prompt(PromptEvent::ToggleWorkMode(v))
+                    })),
+            ),
         )
-        .child(div().flex_1().min_w_0().child(workmode_tabs));
+        .child(workmode_tabs);
 
     let files = files_field_view(
         &prompt.files,
@@ -86,6 +93,11 @@ pub(crate) fn user_prompt_view(
     let paste_root = root.clone();
     let editor = Textarea::new(&composer)
         .w_full()
+        .h(px(120.0))
+        .text_size(px(16.0))
+        .rounded(px(2.0))
+        .bg(input_background(cx))
+        .border_color(active_colors(cx).border_strong)
         .aria_label(lang.tr("User Prompt").to_string())
         .on_paste(
             move |item: &gpui_kit::ClipboardItem, window: &mut Window, cx: &mut GpuiApp| -> bool {
@@ -109,9 +121,14 @@ pub(crate) fn user_prompt_view(
             },
         );
 
-    let recipe_popover = recipe_popover_view(app, root, lang);
+    let recipe_popover = recipe_popover_view(app, root, lang, cx);
     let attach_menu = Button::new("attach-menu-btn")
         .small()
+        .h(px(27.0))
+        .px(px(8.0))
+        .text_size(px(14.0))
+        .border_1()
+        .border_color(cx.theme().border)
         .label(lang.tr("Attachment ▾").to_string())
         .dropdown_menu({
             let menu_root = root.clone();
@@ -135,7 +152,12 @@ pub(crate) fn user_prompt_view(
             }
         });
 
-    let mut col = v_flex().w_full().gap_2().child(workmode_row).child(files);
+    let mut col = v_flex()
+        .w_full()
+        .gap(px(4.0))
+        .pb(px(4.0))
+        .child(workmode_row)
+        .child(files);
     if prompt.drop_hover {
         col = col.child(
             Alert::info(
@@ -189,6 +211,9 @@ pub(crate) fn user_prompt_view(
             .child(
                 Button::new("send-prompt-btn")
                     .primary()
+                    .small()
+                    .h(px(28.0))
+                    .text_size(px(13.0))
                     .label(lang.tr("Send").to_string())
                     .w(px(80.0))
                     .disabled(!can_send)
@@ -202,6 +227,7 @@ fn recipe_popover_view(
     app: &App,
     root: &WeakEntity<AppView>,
     lang: crabot::i18n::Lang,
+    cx: &GpuiApp,
 ) -> impl IntoElement {
     let prompt = &app.prompt;
     let mode_key = prompt.workmode.name.to_lowercase();
@@ -216,6 +242,7 @@ fn recipe_popover_view(
 
     Popover::new("recipe-popover")
         .anchor(Anchor::TopLeft)
+        .w(px(360.0))
         .open(prompt.recipe_dropdown_expanded)
         .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
             dispatch_deferred(
@@ -231,17 +258,29 @@ fn recipe_popover_view(
         .trigger(
             Button::new("recipe-trigger")
                 .small()
+                .h(px(27.0))
+                .px(px(8.0))
+                .text_size(px(14.0))
+                .border_1()
+                .border_color(cx.theme().border)
                 .label(lang.tr("Recipes ▾").to_string()),
         )
         .content(move |_, _, _| -> AnyElement {
-            let mut col = v_flex().w_full().gap_1();
+            let mut col = v_flex().w_full().gap(px(2.0));
             for (i, recipe) in recipes.iter().enumerate() {
                 col = col.child(
                     Button::new(("recipe-item", i))
                         .ghost()
                         .small()
                         .w_full()
-                        .label(recipe.clone())
+                        .px(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .child(Label::new(recipe.clone())),
+                        )
                         .on_click(on_message(
                             &content_root,
                             Message::Prompt(PromptEvent::SelectRecipe(i)),
@@ -250,8 +289,8 @@ fn recipe_popover_view(
             }
             div()
                 .id("recipe-popover-scroll")
+                .w_full()
                 .max_h(px(260.0))
-                .min_w(px(280.0))
                 .child(col)
                 .overflow_y_scroll()
                 .into_any_element()
@@ -284,17 +323,26 @@ fn files_field_view(
         };
         div()
             .text_color(cx.theme().muted_foreground)
-            .child(Label::new(text.to_string()))
+            .child(
+                Label::new(text.to_string())
+                    .text_size(px(12.0))
+                    .line_height(gpui_kit::relative(1.375)),
+            )
             .into_any_element()
     } else {
         div()
             .id("workspace-tree-scroll")
-            .max_h(px(200.0))
+            .h(px(200.0))
             .w_full()
+            .pb(px(12.0))
             .child(
                 div()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(Label::new(files.tree.clone())),
+                    .child(
+                        Label::new(files.tree.clone())
+                            .text_size(px(16.0))
+                            .line_height(gpui_kit::relative(1.375)),
+                    ),
             )
             .overflow_y_scroll()
             .into_any_element()
@@ -303,6 +351,7 @@ fn files_field_view(
     v_flex()
         .w_full()
         .gap_1()
+        .pt(px(4.0))
         .child(header)
         .child(body)
         .into_any_element()
