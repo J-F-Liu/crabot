@@ -18,7 +18,7 @@ use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 
 use crate::system::{self, FilepathEntry};
 use crate::views::model_config::MultiModelState;
-use crate::views::right_pane::{PaneSection, PaneSections};
+use crate::views::right_pane::{PanePinned, PaneSection, PaneSections};
 use crate::views::session_list::{OlderSessions, SessionEntry};
 use crate::views::settings::SettingsState;
 use crate::views::tool_list::ToolListState;
@@ -420,6 +420,8 @@ pub(crate) struct App {
     pub settings_dialog: SettingsState,
     /// Right-pane section expand/collapse state, shared across all tabs.
     pub pane_sections: PaneSections,
+    /// Right-pane headers scrolled past the top, mirrored as pinned summaries.
+    pub pane_pinned: PanePinned,
     /// Running-process snapshot shown in the right pane, refreshed via `ProcessTick`.
     pub running_processes: Vec<tools::process::RunningProcess>,
     /// ACP HTTP server state (toggle, bind address, shutdown handle).
@@ -761,6 +763,7 @@ impl App {
             settings_saved,
             settings_dialog: SettingsState::default(),
             pane_sections: PaneSections::default(),
+            pane_pinned: PanePinned::default(),
             running_processes: Vec::new(),
             acp: crate::acp::AcpState::new(acp_server_enabled),
             snapshot_locks: HashMap::new(),

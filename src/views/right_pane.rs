@@ -6,13 +6,13 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, IconName, Side, Sizable as _};
 use gpui_kit::{
-    AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
-    WeakEntity, Window, div, px, relative,
+    AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, ScrollHandle,
+    Styled as _, WeakEntity, Window, div, px, relative,
 };
 
 use crate::app::{App, LayoutEvent, Message, QueuedTask};
 use crate::app_view::AppView;
-use crate::widgets::{on_bool_message, on_message, text_button_variant};
+use crate::widgets::{keyed_scroll_handle, on_bool_message, on_message, text_button_variant};
 use crabot::i18n::Lang;
 use crabot::model::TokenAmount;
 use crabot::tools::{
@@ -54,6 +54,33 @@ impl Default for PaneSections {
             task_queue: true,
             accessed_files: true,
             modified_files: true,
+        }
+    }
+}
+
+/// Right-pane headers scrolled past the top, mirrored as pinned summaries.
+#[derive(Default)]
+pub(crate) struct PanePinned {
+    context_window: bool,
+    token_usage: bool,
+}
+
+impl PanePinned {
+    /// Whether `section` is pinned.
+    fn pinned(&self, section: PaneSection) -> bool {
+        match section {
+            PaneSection::ContextWindow => self.context_window,
+            PaneSection::TokenUsage => self.token_usage,
+            _ => false,
+        }
+    }
+
+    /// Pin or unpin a section.
+    fn set(&mut self, section: PaneSection, pinned: bool) {
+        match section {
+            PaneSection::ContextWindow => self.context_window = pinned,
+            PaneSection::TokenUsage => self.token_usage = pinned,
+            _ => {}
         }
     }
 }
@@ -170,6 +197,55 @@ fn section_header(
                 .child(super::icons::disclosure_icon(expanded)),
         )
         .on_click(on_message(root, Message::TogglePaneSection(section)))
+}
+
+/// Mirror a section header as a pinned summary once it crosses the viewport top.
+fn pin_on_scroll(
+    header: impl gpui_kit::IntoElement,
+    section: PaneSection,
+    scroll_handle: &ScrollHandle,
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    let scroll_handle = scroll_handle.clone();
+    let root = root.clone();
+    div()
+        .w_full()
+        .on_children_prepainted(move |bounds, window, cx| {
+            let Some(header) = bounds.first() else {
+                return;
+            };
+            let pinned = header.top() < scroll_handle.bounds().top();
+            let unchanged = root
+                .read_with(cx, |view, _| view.app.pane_pinned.pinned(section) == pinned)
+                .unwrap_or(true);
+            if unchanged {
+                return;
+            }
+            let root = root.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = root.update(cx, |view, vcx| {
+                    view.app.pane_pinned.set(section, pinned);
+                    vcx.notify();
+                });
+            });
+        })
+        .child(header)
+        .into_any_element()
+}
+
+/// Visual mirror of a section header while pinned; plain text keeps it out of a11y.
+fn pinned_header(title: String, cx: &GpuiApp) -> AnyElement {
+    div()
+        .w_full()
+        .pl(px(CONTENT_LEFT))
+        .pr(px(CONTENT_RIGHT))
+        .py(px(3.0))
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(14.0))
+        .line_height(relative(1.375))
+        .text_color(cx.theme().foreground)
+        .child(title)
+        .into_any_element()
 }
 
 /// Collapsed/expanded title of the context-window section.
@@ -298,10 +374,11 @@ fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang, cx: &GpuiAp
 pub(crate) fn right_pane_view(
     app: &App,
     root: &WeakEntity<AppView>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut GpuiApp,
 ) -> AnyElement {
     let lang = app.settings.language;
+    let scroll_handle = keyed_scroll_handle(window, cx, "right-pane-scroll-state");
     let tab = app.conversation.viewing();
     let session = &tab.session;
     let formatted_cost = session.formatted_cost();
@@ -374,13 +451,18 @@ pub(crate) fn right_pane_view(
 
     // Context window section.
     let expanded = app.pane_sections.context_window;
-    let mut section = pane_section(section_header(
-        "section-context-window",
-        context_window_title(cw, token_amount, expanded, lang),
-        expanded,
+    let mut section = pane_section(pin_on_scroll(
+        section_header(
+            "section-context-window",
+            context_window_title(cw, token_amount, expanded, lang),
+            expanded,
+            PaneSection::ContextWindow,
+            root,
+            cx,
+        ),
         PaneSection::ContextWindow,
+        &scroll_handle,
         root,
-        cx,
     ));
     if expanded {
         section = section
@@ -412,13 +494,18 @@ pub(crate) fn right_pane_view(
     // Cumulative token usage section.
     body = body.child(section_rule(cx));
     let expanded = app.pane_sections.token_usage;
-    let mut section = pane_section(section_header(
-        "section-token-usage",
-        token_usage_title(expanded, &formatted_cost, lang),
-        expanded,
+    let mut section = pane_section(pin_on_scroll(
+        section_header(
+            "section-token-usage",
+            token_usage_title(expanded, &formatted_cost, lang),
+            expanded,
+            PaneSection::TokenUsage,
+            root,
+            cx,
+        ),
         PaneSection::TokenUsage,
+        &scroll_handle,
         root,
-        cx,
     ));
     if expanded {
         section = section
@@ -690,13 +777,48 @@ pub(crate) fn right_pane_view(
         body = body.child(section_rule(cx)).child(section);
     }
 
-    let scroll = div()
-        .id("right-pane-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .child(body);
+    let pinned_bar = {
+        let context_pinned = app.pane_pinned.pinned(PaneSection::ContextWindow);
+        let usage_pinned = app.pane_pinned.pinned(PaneSection::TokenUsage);
+        if context_pinned || usage_pinned {
+            let mut bar = v_flex()
+                .id("right-pane-pinned")
+                .block_mouse_except_scroll()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .gap(px(2.0))
+                .bg(cx.theme().sidebar);
+            if context_pinned {
+                bar = bar.child(pinned_header(
+                    context_window_title(cw, token_amount, false, lang),
+                    cx,
+                ));
+            }
+            if usage_pinned {
+                bar = bar.child(pinned_header(
+                    token_usage_title(false, &formatted_cost, lang),
+                    cx,
+                ));
+            }
+            Some(bar.child(section_rule(cx)).into_any_element())
+        } else {
+            None
+        }
+    };
+
+    let mut scroll_area = div().relative().flex_1().min_h_0().w_full().child(
+        div()
+            .id("right-pane-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .child(body),
+    );
+    if let Some(pinned_bar) = pinned_bar {
+        scroll_area = scroll_area.child(pinned_bar);
+    }
 
     let footer = h_flex()
         .w_full()
@@ -714,7 +836,7 @@ pub(crate) fn right_pane_view(
         .w_full()
         .h_full()
         .child(top_bar)
-        .child(scroll)
+        .child(scroll_area)
         .child(footer)
         .into_any_element()
 }
