@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -27,6 +27,7 @@ use gpui_kit::StatefulInteractiveElement as _;
 pub(crate) enum PaneSection {
     ContextWindow,
     TokenUsage,
+    CalledTools,
     Processes,
     TaskQueue,
     AccessedFiles,
@@ -39,6 +40,7 @@ pub(crate) enum PaneSection {
 pub(crate) struct PaneSections {
     pub(crate) context_window: bool,
     pub(crate) token_usage: bool,
+    pub(crate) called_tools: bool,
     pub(crate) processes: bool,
     pub(crate) task_queue: bool,
     pub(crate) accessed_files: bool,
@@ -50,6 +52,7 @@ impl Default for PaneSections {
         Self {
             context_window: true,
             token_usage: true,
+            called_tools: true,
             processes: true,
             task_queue: true,
             accessed_files: true,
@@ -370,6 +373,37 @@ fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang, cx: &GpuiAp
     col.into_any_element()
 }
 
+/// Per-tool call-count rows ordered by tool name for stable positions.
+fn called_tools_section(counts: &BTreeMap<String, usize>, cx: &GpuiApp) -> AnyElement {
+    let mut col = content_column();
+    for (idx, (name, count)) in counts.iter().enumerate() {
+        col = col.child(
+            h_flex()
+                .id(("called-tool-row", idx))
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(14.0))
+                        .line_height(relative(1.375))
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(body_label(count.to_string())),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
 /// Right-pane GPUI view: ACP controls, compact summary, sections, and restart bar.
 pub(crate) fn right_pane_view(
     app: &App,
@@ -559,6 +593,24 @@ pub(crate) fn right_pane_view(
         }
     }
     body = body.child(section);
+
+    // Called tools.
+    let tool_counts = session.tool_call_counts();
+    if !tool_counts.is_empty() {
+        let expanded = app.pane_sections.called_tools;
+        let mut section = pane_section(section_header(
+            "section-called-tools",
+            lang.tr("Called Tools").to_string(),
+            expanded,
+            PaneSection::CalledTools,
+            root,
+            cx,
+        ));
+        if expanded {
+            section = section.child(called_tools_section(tool_counts, cx));
+        }
+        body = body.child(section_rule(cx)).child(section);
+    }
 
     if let Some(todos) = todo_section(&todo_items, lang, cx) {
         body = body.child(section_rule(cx)).child(todos);

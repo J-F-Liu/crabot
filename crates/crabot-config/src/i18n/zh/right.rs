@@ -20,6 +20,8 @@ pub static TABLE: &[(&str, &str)] = &[
     ("Session cost:", "会话成本："),
     ("Num Requests:", "请求数："),
     ("Last Response:", "最后响应："),
+    // ── called tools section ──
+    ("Called Tools", "调用的工具"),
     // ── todo / processes / files sections ──
     ("Todo List", "待办列表"),
     ("Running Processes", "运行中的进程"),

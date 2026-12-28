@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use common::TempDir;
@@ -363,6 +363,70 @@ fn timestamps_persist_across_reloads() {
         time_text(session.notices[0].timestamp)
     );
     assert_eq!(loaded.updated_at, session.updated_at);
+}
+
+#[test]
+fn tool_call_counts_track_history() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    assert!(session.tool_call_counts().is_empty());
+
+    session.workspace = ws;
+    session.push_message(ChatMessage::system("audit"));
+    session.push_message(ChatMessage::user("first"));
+    let calls = [("c1", "read"), ("c2", "read"), ("c3", "mcp_fs_search")]
+        .into_iter()
+        .map(|(call_id, fn_name)| ToolCall {
+            call_id: call_id.into(),
+            fn_name: fn_name.into(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        })
+        .collect();
+    session.push_message(ChatMessage::new(
+        ChatRole::Assistant,
+        MessageContent::from_tool_calls(calls),
+    ));
+    session.push_message(tool_result("c1"));
+    session.push_message(tool_result_with("c2", "Error: denied"));
+    // c3 has no response yet: still counted as a call.
+    session.push_message(ChatMessage::user("second"));
+    session.push_message(tool_call("c4", "bash", serde_json::json!({})));
+    session.push_message(tool_result("c4"));
+    session.push_message(ChatMessage::assistant("done"));
+
+    let expected = BTreeMap::from([
+        ("bash".to_string(), 1),
+        ("mcp_fs_search".to_string(), 1),
+        ("read".to_string(), 2),
+    ]);
+    // Incremental push updates match a full rebuild.
+    assert_eq!(session.tool_call_counts(), &expected);
+    session.rebuild_dialogs();
+    assert_eq!(session.tool_call_counts(), &expected);
+    assert_eq!(
+        session
+            .tool_call_counts()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["bash", "mcp_fs_search", "read"]
+    );
+
+    session.save().expect("save");
+    assert_eq!(reload(&session).tool_call_counts(), &expected);
+
+    // fork/compact only affect the derived sessions.
+    assert_eq!(session.fork().tool_call_counts(), &expected);
+    assert!(session.compact().tool_call_counts().is_empty());
+    assert_eq!(session.tool_call_counts(), &expected);
+
+    // Deleting the first dialog drops only its owned tool calls.
+    assert!(session.delete_dialog(0));
+    assert_eq!(
+        session.tool_call_counts(),
+        &BTreeMap::from([("bash".to_string(), 1)])
+    );
 }
 
 #[test]

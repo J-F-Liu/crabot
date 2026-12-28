@@ -14,7 +14,7 @@ Crabot's distinguishing feature is that you define the agent yourself: the syste
 
 Each session records the prompt-and-tool options it last sent, so the same workspace can run several agents side by side with different instructions and capabilities, while every switch stays one click away — model, work mode, tool toggles, the right pane, and the dropdowns for preamble, skills, workspace, `AGENTS.md`, sessions, and prompt recipes. Edits made to the left pane apply to the current tab only until sent; switching tabs restores the session's recorded options.
 
-Every step stays visible instead of disappearing into a black box: each tool call is a card showing its arguments, live output, and result, the right pane lists the files the agent accessed and modified, and `Ctrl+F` searches the whole session — messages, reasoning, timestamps, tool names, arguments, and results — and jumps to the match.
+Every step stays visible instead of disappearing into a black box: each tool call is a card showing its arguments, live output, and result, the right pane counts called tools and lists the files the agent accessed and modified, and `Ctrl+F` searches the whole session — messages, reasoning, timestamps, tool names, arguments, and results — and jumps to the match.
 
 <img src="doc/images/screenshot.webp" alt="screen shot" width="800">
 <img src="doc/images/screenshot-zh.webp" alt="screen shot" width="800">

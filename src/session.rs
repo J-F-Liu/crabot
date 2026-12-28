@@ -2,7 +2,7 @@ use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, Tool as Ge
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -256,6 +256,9 @@ pub struct Session {
     pub cost: f64,
     /// Currency for the accumulated cost (ISO 4217 code, e.g. "USD", "CNY").
     pub currency: Currency,
+    /// Tool calls per tool name in `history` (rebuilt with dialogs).
+    #[serde(skip)]
+    tool_calls: BTreeMap<String, usize>,
     /// Files modified by `write` / `edit`, in first-touch order (rebuilt from history).
     #[serde(skip)]
     pub modified: TrackedFiles,
@@ -366,6 +369,18 @@ fn format_turn_time(timestamp: DateTime<Local>) -> String {
 fn stamp_turn(mut turn: Turn, timestamp: DateTime<Local>) -> Turn {
     turn.timestamp = format_turn_time(timestamp);
     turn
+}
+
+/// Accumulate one message's assistant tool calls into a per-tool map.
+fn accumulate_tool_calls(counts: &mut BTreeMap<String, usize>, message: &ChatMessage) {
+    if message.role != ChatRole::Assistant {
+        return;
+    }
+    for part in message.content.parts() {
+        if let ContentPart::ToolCall(tc) = part {
+            *counts.entry(tc.fn_name.clone()).or_insert(0) += 1;
+        }
+    }
 }
 
 /// Incremental dialog reconstruction that tracks which records each dialog owns.
@@ -697,6 +712,7 @@ impl Session {
             last_usage: None,
             cost: 0.0,
             currency: Currency::new(),
+            tool_calls: BTreeMap::new(),
             modified: TrackedFiles::default(),
             accessed: TrackedFiles::default(),
             file_access: HashMap::new(),
@@ -736,6 +752,7 @@ impl Session {
     /// Append a message and return its recording timestamp.
     pub fn push_message(&mut self, message: ChatMessage) -> DateTime<Local> {
         let timestamp = Local::now();
+        accumulate_tool_calls(&mut self.tool_calls, &message);
         self.history.push(HistoryEntry { message, timestamp });
         timestamp
     }
@@ -748,6 +765,11 @@ impl Session {
     /// Raw messages in conversation order.
     pub fn messages(&self) -> impl DoubleEndedIterator<Item = &ChatMessage> + '_ {
         self.history.iter().map(|entry| &entry.message)
+    }
+
+    /// Cached calls per tool name across history.
+    pub fn tool_call_counts(&self) -> &BTreeMap<String, usize> {
+        &self.tool_calls
     }
 
     /// Number of recorded messages.
@@ -1164,10 +1186,15 @@ impl Session {
         results
     }
 
-    /// Rebuild `dialogs` from `history` (it is `#[serde(skip)]`), pruning stale reports.
+    /// Rebuild `dialogs` and other history-derived state, pruning stale reports.
     pub fn rebuild_dialogs(&mut self) {
         self.prune_file_access();
         let built = self.dialog_build();
+        let mut tool_calls = BTreeMap::new();
+        for entry in &self.history {
+            accumulate_tool_calls(&mut tool_calls, &entry.message);
+        }
+        self.tool_calls = tool_calls;
         self.modified = built.modified;
         self.accessed = built.accessed;
         self.round = built.round;

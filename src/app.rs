@@ -864,6 +864,7 @@ impl App {
                 let expanded = match section {
                     PaneSection::ContextWindow => &mut self.pane_sections.context_window,
                     PaneSection::TokenUsage => &mut self.pane_sections.token_usage,
+                    PaneSection::CalledTools => &mut self.pane_sections.called_tools,
                     PaneSection::Processes => &mut self.pane_sections.processes,
                     PaneSection::TaskQueue => &mut self.pane_sections.task_queue,
                     PaneSection::AccessedFiles => &mut self.pane_sections.accessed_files,
