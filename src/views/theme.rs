@@ -628,6 +628,115 @@ pub(crate) fn apply_preset(preset: ThemePreset, cx: &mut GpuiApp) {
     cx.set_window_appearance(Some(appearance));
 }
 
+/// Tracks the last native title bar state applied to the main window.
+#[derive(Default)]
+pub(crate) struct NativeTitlebarState {
+    #[cfg(windows)]
+    applied: Option<(ThemePreset, WindowAppearance)>,
+}
+
+impl NativeTitlebarState {
+    /// Match the native non-client title bar to `preset` within platform limits.
+    pub(crate) fn sync(&mut self, preset: ThemePreset, window: &gpui_kit::Window) {
+        #[cfg(windows)]
+        native_titlebar::apply(self, preset, window);
+        #[cfg(not(windows))]
+        {
+            // macOS chrome follows `set_window_appearance`; Linux is WM-decorated.
+            let _ = (preset, window);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod native_titlebar {
+    use gpui_kit::{Rgba, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    use super::{NativeTitlebarState, ThemePreset, colors_for, components};
+
+    /// Pre-2004 Windows 10 attribute value for `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1: i32 = 19;
+
+    /// Win32 `COLORREF` layout (`0x00BBGGRR`), not `#RRGGBB`.
+    fn colorref(color: Rgba) -> u32 {
+        let [r, g, b, _] = components(color);
+        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+    }
+
+    fn hwnd(window: &Window) -> Option<HWND> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    fn set_attribute<T>(hwnd: HWND, attribute: i32, value: &T) -> bool {
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                std::ptr::from_ref(value).cast(),
+                size_of::<T>() as u32,
+            )
+        };
+        hr >= 0
+    }
+
+    pub(super) fn apply(state: &mut NativeTitlebarState, preset: ThemePreset, window: &Window) {
+        let appearance = window.appearance();
+        if state.applied == Some((preset, appearance)) {
+            return;
+        }
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+
+        // Reapply dark mode even when unchanged: GPUI resets it on ImmersiveColorSet.
+        let dark: i32 = i32::from(preset.is_dark());
+        if !set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark)
+            && !set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1, &dark)
+        {
+            tracing::debug!("immersive dark title bar unsupported");
+        }
+
+        // Win11 caption colors; Win10 rejects both and keeps the dark/light caption.
+        let colors = colors_for(preset);
+        let _ = set_attribute(hwnd, DWMWA_CAPTION_COLOR, &colorref(colors.header));
+        let _ = set_attribute(hwnd, DWMWA_TEXT_COLOR, &colorref(colors.text));
+
+        // Frame refresh is only needed when dark mode or OS appearance changed.
+        let refresh_frame = state.applied.is_none_or(|(prev, prev_appearance)| {
+            prev.is_dark() != preset.is_dark() || prev_appearance != appearance
+        });
+        if refresh_frame {
+            let ok = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            };
+            if ok == 0 {
+                tracing::debug!("title bar frame refresh failed");
+            }
+        }
+        state.applied = Some((preset, appearance));
+    }
+}
+
 /// Markdown rich-text style for the active preset: themed code block surface,
 /// preset highlight theme, and borderless inline-code text (like 1.6.0).
 pub(crate) fn markdown_style(cx: &GpuiApp, font_scale: f32) -> TextViewStyle {

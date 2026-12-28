@@ -152,6 +152,8 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     # Clip notice windows to borders with `SetWindowRgn`.
     "Win32_Graphics_Gdi",
+    # Theme the main window's native title bar.
+    "Win32_Graphics_Dwm",
 ] }
 
 # X11 notice frame shaping only matters on Linux.

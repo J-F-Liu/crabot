@@ -68,6 +68,7 @@ gpui_kit::actions!(
 pub(crate) struct AppView {
     pub(crate) app: App,
     applied_theme: Option<ThemePreset>,
+    titlebar: theme::NativeTitlebarState,
     applied_font_scale: f32,
     pub(crate) bindings: Bindings,
     pub(crate) subs: BindingSubscriptions,
@@ -130,6 +131,7 @@ impl AppView {
         let mut app_view = Self {
             app,
             applied_theme: None,
+            titlebar: theme::NativeTitlebarState::default(),
             applied_font_scale,
             bindings: Bindings::default(),
             subs: BindingSubscriptions::default(),
@@ -183,6 +185,10 @@ impl AppView {
                 cx,
             );
         });
+        // GPUI resets DWM dark mode to the OS value on ImmersiveColorSet; reapply after it.
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, _cx| {
+            this.titlebar.sync(this.app.layout.live_theme, window);
+        });
         // A focused widget removed from the tree leaves GPUI on its implicit root node,
         // outside this view's key context. Refocus our handle; dialogs restore modal focus.
         let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
@@ -193,7 +199,7 @@ impl AppView {
                 window.defer(cx, |window, _| window.refresh());
             }
         });
-        app_view._window_subs = vec![bounds_sub, activation_sub, focus_lost_sub];
+        app_view._window_subs = vec![bounds_sub, activation_sub, appearance_sub, focus_lost_sub];
 
         app_view._global_subs = register_global_hooks(cx, main_window_id, &weak_self);
         // Composer and initial binding/list reconciliation.
@@ -318,6 +324,7 @@ impl AppView {
         if theme_changed {
             let preset = self.app.layout.live_theme;
             theme::apply_preset(preset, cx);
+            self.titlebar.sync(preset, window);
             self.applied_theme = Some(preset);
             self.remeasure_all_lists(cx);
         }
