@@ -700,8 +700,8 @@ pub fn is_plain_text(text: &str) -> bool {
             _ => return false,
         }
     }
-    // The parser drops trailing blank lines; everything else must round-trip.
-    if rebuilt != text.trim_end_matches(['\r', '\n']) {
+    // The parser drops trailing whitespace; everything else must round-trip.
+    if rebuilt != text.trim_end() {
         return false;
     }
     // One line with a URL is worth the Markdown path; line breaks win otherwise.

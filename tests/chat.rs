@@ -188,6 +188,11 @@ fn plain_text_needs_no_markdown_syntax() {
     assert!(!is_plain_text("# heading\nbody"));
     assert!(!is_plain_text("- a\n- b"));
 
+    // Trailing whitespace alone does not make streamed text Markdown.
+    assert!(is_plain_text("hello "));
+    assert!(is_plain_text("hello\t "));
+    assert!(is_plain_text("first line\nsecond line "));
+
     // Blank lines already separate paragraphs when rendered, and escapes or
     // entities would show up raw in plain text.
     assert!(!is_plain_text("first\nsecond\n\nthird"));

@@ -119,22 +119,34 @@ fn text_sig(s: &str) -> (usize, u64, u64) {
     )
 }
 
+/// Fingerprint of a text body's rendered source: Markdown when rendered, else raw text.
+fn body_sig(text: &str, md: Option<&str>, source_shown: bool) -> (usize, u64, u64) {
+    text_sig(match md {
+        Some(md) if !source_shown => md,
+        _ => text,
+    })
+}
+
 fn text_fingerprint(tc: &TextContent, flat_turn: usize, tab: &SessionTab) -> u64 {
+    let content_source = tab
+        .markdown_source_turns
+        .contains(&(flat_turn, crate::app::SourceBody::Content));
+    let reasoning_source = tab
+        .markdown_source_turns
+        .contains(&(flat_turn, crate::app::SourceBody::Reasoning));
     let (reasoning_len, reasoning_tail) = tc.reasoning.as_deref().map_or((0, 0), |text| {
-        let (len, _, tail) = text_sig(text);
+        let (len, _, tail) = body_sig(text, tc.reasoning_markdown(), reasoning_source);
         (len, tail)
     });
     hash_of((
-        text_sig(&tc.content),
+        body_sig(&tc.content, tc.content_markdown(), content_source),
         reasoning_len,
         reasoning_tail,
         tc.content_plain,
         tc.reasoning_plain,
         !tab.expanded_turns.contains(&(flat_turn, 0)),
-        tab.markdown_source_turns
-            .contains(&(flat_turn, crate::app::SourceBody::Content)),
-        tab.markdown_source_turns
-            .contains(&(flat_turn, crate::app::SourceBody::Reasoning)),
+        content_source,
+        reasoning_source,
     ))
 }
 

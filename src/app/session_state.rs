@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::attention::{self, Attention, Owner};
 use crate::app::conversation::{dispatch_pending, switch_tab};
-use crate::app::session_tab::{SourceBody, prune_stale_markdown_sources};
+use crate::app::session_tab::{
+    SourceBody, prune_last_turn_markdown_sources, prune_stale_markdown_sources,
+};
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
     App, ConversationEvent, Message, SessionEndStatus, SessionTab, StopSubtaskConfirm,
@@ -41,6 +43,57 @@ pub(super) const TASK_DROPPED: &str =
     "Subtask was not started: the parent session no longer waits for it.";
 /// Result returned to a parent when the user stops its sub-agent.
 pub(crate) const USER_CANCELLED_TASK: &str = "User cancelled this task";
+/// Minimum interval between live Markdown refreshes while chunks stream in.
+const LIVE_MARKDOWN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Throttles live Markdown refreshes while a reply streams in.
+#[derive(Debug, Default)]
+struct LiveMarkdown {
+    /// Time of the last refresh; `None` refreshes immediately.
+    last_refresh: Option<Instant>,
+    /// Monotonic id of the most recently scheduled flush timer.
+    next_flush_id: u64,
+    /// Id of the trailing flush timer still awaiting delivery, if any.
+    pending_flush: Option<u64>,
+}
+
+impl LiveMarkdown {
+    /// Reset throttle timing and invalidate any scheduled flush timer.
+    fn reset(&mut self) {
+        self.pending_flush = None;
+        self.last_refresh = None;
+    }
+
+    /// Whether a refresh is due at `now`.
+    fn due(&self, now: Instant) -> bool {
+        self.last_refresh
+            .is_none_or(|last| now.saturating_duration_since(last) >= LIVE_MARKDOWN_INTERVAL)
+    }
+
+    /// Delay until the next refresh is due at `now`.
+    fn flush_delay(&self, now: Instant) -> Duration {
+        self.last_refresh.map_or(Duration::ZERO, |last| {
+            LIVE_MARKDOWN_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+        })
+    }
+
+    /// Register a new trailing flush timer and return its id.
+    fn schedule_flush(&mut self) -> u64 {
+        self.next_flush_id += 1;
+        self.pending_flush = Some(self.next_flush_id);
+        self.next_flush_id
+    }
+
+    /// Consume the pending marker only when `flush_id` is still the active timer.
+    fn take_pending(&mut self, flush_id: u64) -> bool {
+        if self.pending_flush == Some(flush_id) {
+            self.pending_flush = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Streaming session state bundled together for the LLM interaction lifecycle.
 #[derive(Debug)]
@@ -78,6 +131,8 @@ pub(crate) struct SessionState {
     pub(crate) renew_hint_cooldown: Cell<u32>,
     /// Auto-retry countdown shown while the phase is `Retrying`.
     retry: Option<RetryInfo>,
+    /// Live Markdown refresh throttle for the streaming turn.
+    live_md: LiveMarkdown,
     /// UI → stream trigger that skips the auto-retry countdown.
     pub(crate) retry_signal: Arc<RetrySignal>,
     /// Failure label shown until the next request starts.
@@ -108,6 +163,7 @@ impl SessionState {
             task_sender: None,
             renew_hint_cooldown: Cell::new(0),
             retry: None,
+            live_md: LiveMarkdown::default(),
             retry_signal: Arc::new(RetrySignal::default()),
             last_error: None,
             image_cache: Arc::new(tokio::sync::Mutex::new(crate::llm::ImageCache::default())),
@@ -121,6 +177,7 @@ impl SessionState {
         self.dismissed_retry_attempt = None;
         self.last_error = None;
         self.retry_signal.take();
+        self.live_md.reset();
         self.cancel_token = CancellationToken::new();
         (self.cancel_token.clone(), self.stream_gen)
     }
@@ -338,6 +395,11 @@ pub(crate) enum SessionEvent {
     UserPrompt(String),
     /// A complete genai message — recorded in history and persisted immediately.
     MessageReady(ChatMessage),
+    /// Trailing live Markdown refresh after a throttled chunk.
+    FlushMarkdown {
+        stream_gen: u64,
+        flush_id: u64,
+    },
     /// Tool declarations sent with the request — audit-only, written when they change.
     Tools(Vec<genai::chat::Tool>),
     TokenUsage(Option<genai::chat::Usage>),
@@ -443,21 +505,29 @@ pub(crate) fn update(
             return AppTask::none();
         }
         SessionEvent::Content(chunk) => {
-            if let Some(last) = session.last_turn_mut()
-                && let TurnBody::Text(tc) = &mut last.body
-            {
+            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
                 tc.content.push_str(&chunk);
-            }
-            return AppTask::none();
+            });
         }
         SessionEvent::Reasoning(chunk) => {
-            if let Some(last) = session.last_turn_mut()
-                && let TurnBody::Text(tc) = &mut last.body
-            {
+            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
                 tc.reasoning
                     .get_or_insert_with(String::new)
                     .push_str(&chunk);
+            });
+        }
+        SessionEvent::FlushMarkdown {
+            stream_gen,
+            flush_id,
+        } => {
+            if stream_gen != state.stream_gen || !state.live_md.take_pending(flush_id) {
+                return AppTask::none();
             }
+            if state.phase == DialogPhase::Idle {
+                return AppTask::none();
+            }
+            refresh_last_turn_markdown(session, markdown_source_turns);
+            state.live_md.last_refresh = Some(Instant::now());
             return AppTask::none();
         }
         SessionEvent::ToolResult(tr) => {
@@ -534,6 +604,9 @@ pub(crate) fn update(
             let _ = session.save();
         }
         SessionEvent::TokenUsage(usage) => {
+            // Final refresh once all chunks are collected (live refreshes are throttled).
+            refresh_last_turn_markdown(session, markdown_source_turns);
+            state.live_md.reset();
             // If no usage (provider didn't report it) — keep the previous value.
             let Some(u) = usage else {
                 return AppTask::none();
@@ -543,8 +616,6 @@ pub(crate) fn update(
                 return AppTask::none();
             }
             session.accumulate_tokens(&tokens, model_cost);
-            // Refresh the markdown cache after all chunks are collected.
-            refresh_last_turn_markdown(session, markdown_source_turns);
         }
         SessionEvent::Notice(text) => {
             session.push_notice(text);
@@ -557,6 +628,8 @@ pub(crate) fn update(
         }
         SessionEvent::Error { message, status } => {
             state.last_error = Some(status);
+            // Flush unrendered tail chunks before error/notice turns take last_turn.
+            refresh_last_turn_markdown(session, markdown_source_turns);
             record_error_turn(session, &message);
             // Stamp after the error turn so the Tally's updated_at covers it.
             clear_pending_with_notice(state, session);
@@ -566,8 +639,9 @@ pub(crate) fn update(
             return AppTask::none();
         }
         SessionEvent::Cancelled => {
-            clear_pending_with_notice(state, session);
+            // Flush before clear_pending_with_notice can push a notice turn.
             refresh_last_turn_markdown(session, markdown_source_turns);
+            clear_pending_with_notice(state, session);
             end_stream(state, session, end_status, SessionEndStatus::Cancelled);
         }
         SessionEvent::PhaseChange(phase) => {
@@ -580,6 +654,7 @@ pub(crate) fn update(
                     markdown_source_turns,
                 );
                 session.push_turn(Turn::assistant(String::new(), None));
+                state.live_md.reset();
             } else if phase == DialogPhase::ToolExecuting {
                 session.stamp_response();
                 // Suggest renew past the fill threshold unless a prompt is pending or the tool was not sent.
@@ -632,6 +707,7 @@ fn end_stream(
     // Drop any unconsumed retry skip and rotate the token so stream state does not outlive the run.
     state.retry_signal.take();
     state.cancel_token = CancellationToken::new();
+    state.live_md.reset();
     *end_status = Some(status);
     state.set_phase(DialogPhase::Idle);
     let _ = session.save_with_tally();
@@ -665,7 +741,57 @@ fn clear_pending_with_notice(state: &mut SessionState, session: &mut Session) {
     state.pending_prompt = None;
 }
 
-/// Refresh the last text turn's Markdown cache and prune stale source keys.
+/// Append a streamed chunk to the last text turn, refreshing its Markdown
+/// cache when the throttle allows or deferring it to a trailing flush.
+fn append_live_chunk(
+    state: &mut SessionState,
+    session: &mut Session,
+    markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
+    tab_number: usize,
+    append: impl FnOnce(&mut TextContent),
+) -> AppTask {
+    let now = Instant::now();
+    let due = {
+        let Some(TurnBody::Text(tc)) = session.last_turn_mut().map(|last| &mut last.body) else {
+            return AppTask::none();
+        };
+        append(tc);
+        state.live_md.due(now)
+    };
+    if due {
+        state.live_md.last_refresh = Some(now);
+        refresh_last_turn_markdown(session, markdown_source_turns);
+        return AppTask::none();
+    }
+    if state.live_md.pending_flush.is_some() {
+        return AppTask::none();
+    }
+    let flush_id = state.live_md.schedule_flush();
+    let delay = state.live_md.flush_delay(now);
+    schedule_markdown_flush(tab_number, state.stream_gen, flush_id, delay)
+}
+
+/// Schedule the trailing live Markdown refresh after a throttled chunk.
+fn schedule_markdown_flush(
+    tab_number: usize,
+    stream_gen: u64,
+    flush_id: u64,
+    delay: Duration,
+) -> AppTask {
+    // Construct the timer inside the future: AppTask::perform polls it on the Tokio
+    // runtime, whereas update() itself runs outside a Tokio context on the UI thread.
+    AppTask::perform(async move { tokio::time::sleep(delay).await }, move |()| {
+        Message::Conversation(ConversationEvent::SessionEvent(
+            tab_number,
+            SessionEvent::FlushMarkdown {
+                stream_gen,
+                flush_id,
+            },
+        ))
+    })
+}
+
+/// Refresh the last text turn's Markdown cache and prune its stale source keys.
 fn refresh_last_turn_markdown(
     session: &mut Session,
     markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
@@ -675,7 +801,7 @@ fn refresh_last_turn_markdown(
     {
         tc.refresh_md_cache();
     }
-    prune_stale_markdown_sources(session, markdown_source_turns);
+    prune_last_turn_markdown_sources(session, markdown_source_turns);
 }
 
 /// Put the error into the stream's empty assistant placeholder, or push it fresh.

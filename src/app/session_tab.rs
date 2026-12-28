@@ -45,6 +45,28 @@ pub(crate) fn prune_stale_markdown_sources(
     });
 }
 
+/// Drop source-view keys for the last turn alone (cheap during live refreshes).
+pub(crate) fn prune_last_turn_markdown_sources(
+    session: &Session,
+    markdown_source_turns: &mut HashSet<(usize, SourceBody)>,
+) {
+    if markdown_source_turns.is_empty() {
+        return;
+    }
+    let Some(last_index) = session.total_turns().checked_sub(1) else {
+        return;
+    };
+    for body in [SourceBody::Content, SourceBody::Reasoning] {
+        let keep = match session.last_turn().map(|turn| &turn.body) {
+            Some(TurnBody::Text(tc)) => body.has_markdown(tc),
+            _ => false,
+        };
+        if !keep {
+            markdown_source_turns.remove(&(last_index, body));
+        }
+    }
+}
+
 /// Decoded inline preview content.
 #[derive(Debug, Clone)]
 pub(crate) enum PreviewContent {
