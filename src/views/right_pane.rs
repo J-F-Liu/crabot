@@ -7,7 +7,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, IconName, Side, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, ScrollHandle,
-    Styled as _, WeakEntity, Window, div, px, relative,
+    SharedString, Styled as _, WeakEntity, Window, div, px, relative,
 };
 
 use crate::app::{App, LayoutEvent, Message, QueuedTask};
@@ -102,19 +102,17 @@ fn token_row(id: &'static str, label: &str, value: String, cx: &GpuiApp) -> AnyE
         .pl(px(CONTENT_LEFT))
         .pr(px(CONTENT_RIGHT))
         .child(
-            Label::new(label.to_string())
+            selectable_label(label)
                 .id(format!("{id}-label"))
-                .text_size(px(16.0))
-                .line_height(relative(1.375)),
+                .text_size(px(16.0)),
         )
         .child(
             div()
                 .font_family(cx.theme().mono_font_family.clone())
                 .child(
-                    Label::new(value)
+                    selectable_label(value)
                         .id(format!("{id}-value"))
-                        .text_size(px(16.0))
-                        .line_height(relative(1.375)),
+                        .text_size(px(16.0)),
                 ),
         )
         .into_any_element()
@@ -146,22 +144,6 @@ fn content_column() -> gpui_kit::Div {
 /// Section wrapper with a vertically spaced header and body slot.
 fn pane_section(header: impl gpui_kit::IntoElement) -> gpui_kit::Div {
     v_flex().w_full().gap(px(8.0)).child(header)
-}
-
-fn pane_action_button(
-    id: impl Into<gpui_kit::ElementId>,
-    label: impl Into<gpui_kit::SharedString>,
-    message: Message,
-    root: &WeakEntity<AppView>,
-    cx: &GpuiApp,
-) -> Button {
-    Button::new(id)
-        .secondary()
-        .border_1()
-        .border_color(cx.theme().border)
-        .xsmall()
-        .label(label)
-        .on_click(on_message(root, message))
 }
 
 /// Collapsible header row: bold title left, chevron right.
@@ -302,22 +284,36 @@ fn acp_status(acp: &crate::acp::AcpState, lang: Lang) -> (String, AcpStatusKind)
     }
 }
 
-/// 14px body label shared by right-pane rows.
-fn body_label(text: impl Into<gpui_kit::SharedString>) -> Label {
+/// Selectable label with the shared row line height.
+fn selectable_label(text: impl Into<SharedString>) -> Label {
     Label::new(text)
-        .text_size(px(14.0))
         .line_height(relative(1.375))
+        .selectable(true)
+}
+
+/// 14px body label shared by right-pane rows.
+fn body_label(text: impl Into<SharedString>) -> Label {
+    selectable_label(text).text_size(px(14.0))
+}
+
+/// 13px file-path label shared by the file lists.
+fn path_label(path: impl Into<SharedString>, bold: bool, cx: &GpuiApp) -> Label {
+    selectable_label(path)
+        .text_size(px(13.0))
+        .font_weight(if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(cx.theme().primary)
 }
 
 fn todo_section(todo_items: &[TodoItem], lang: Lang, cx: &GpuiApp) -> Option<AnyElement> {
     if todo_items.is_empty() {
         return None;
     }
-    let mut col = content_column().child(
-        Label::new(lang.tr("Todo List").to_string())
-            .font_weight(FontWeight::BOLD)
-            .text_size(px(14.0)),
-    );
+    let mut col = content_column()
+        .child(body_label(lang.tr("Todo List").to_string()).font_weight(FontWeight::BOLD));
     for (idx, item) in todo_items.iter().enumerate() {
         let (icon, color) = match item.status {
             TodoStatus::Pending => ("⏳", cx.theme().muted_foreground),
@@ -384,21 +380,15 @@ fn called_tools_section(counts: &BTreeMap<String, usize>, cx: &GpuiApp) -> AnyEl
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .font_family(cx.theme().mono_font_family.clone())
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(14.0))
-                        .line_height(relative(1.375))
-                        .child(name.clone()),
+                        .child(body_label(name.as_str())),
                 )
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(body_label(count.to_string())),
-                ),
+                .child(body_label(count.to_string())),
         );
     }
     col.into_any_element()
@@ -475,9 +465,8 @@ pub(crate) fn right_pane_view(
                 .pl(px(CONTENT_LEFT))
                 .pr(px(CONTENT_RIGHT))
                 .child(
-                    Label::new(status)
+                    selectable_label(status)
                         .text_size(px(12.0))
-                        .line_height(relative(1.375))
                         .text_color(color),
                 ),
         );
@@ -678,19 +667,13 @@ pub(crate) fn right_pane_view(
         if expanded {
             let mut files = content_column();
             for (idx, p) in session.accessed.files.iter().enumerate() {
-                let recent = session.accessed_this_round(p);
+                let bold = session.accessed_this_round(p);
                 files = files.child(
-                    div().id(("accessed-row", idx)).w_full().py(px(1.0)).child(
-                        Label::new(p.clone())
-                            .text_size(px(13.0))
-                            .line_height(relative(1.375))
-                            .font_weight(if recent {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(cx.theme().primary),
-                    ),
+                    div()
+                        .id(("accessed-row", idx))
+                        .w_full()
+                        .py(px(1.0))
+                        .child(path_label(p.as_str(), bold, cx)),
                 );
             }
             section = section.child(files);
@@ -701,7 +684,8 @@ pub(crate) fn right_pane_view(
     // Modified files.
     if !session.modified.files.is_empty() {
         let expanded = app.pane_sections.modified_files;
-        let show_revert_all = !tab.snapshot_files.is_empty() && !tab.running();
+        let idle = !tab.running();
+        let show_revert_all = !tab.snapshot_files.is_empty() && idle;
         let header: AnyElement = if show_revert_all {
             h_flex()
                 .w_full()
@@ -711,16 +695,14 @@ pub(crate) fn right_pane_view(
                 .justify_between()
                 .gap_2()
                 .child(
-                    Label::new(lang.tr("Modified Files").to_string())
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(14.0)),
+                    body_label(lang.tr("Modified Files").to_string()).font_weight(FontWeight::BOLD),
                 )
-                .child(pane_action_button(
+                .child(super::icons::msg_icon_button(
                     "revert-all-btn",
+                    IconName::Undo2,
                     lang.tr("Revert All"),
-                    Message::RevertAll,
                     root,
-                    cx,
+                    Message::RevertAll,
                 ))
                 .into_any_element()
         } else {
@@ -739,60 +721,34 @@ pub(crate) fn right_pane_view(
             let tip = lang.tr("Diff snapshot vs. current file in VS Code");
             let mut files = content_column();
             for (idx, p) in session.modified.files.iter().enumerate() {
-                let recent = session.modified_this_round(p);
-                let bold = if recent {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                };
+                let bold = session.modified_this_round(p);
                 let snapshotted = tab.snapshot_files.contains(p);
-                let path_el: AnyElement = if snapshotted {
-                    Button::new(("diff-file", idx))
-                        .ghost()
-                        .xsmall()
-                        .w_full()
-                        .px(px(0.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.0))
-                                .font_weight(bold)
-                                .text_color(cx.theme().primary)
-                                .child(p.clone()),
-                        )
-                        .tooltip(tip)
-                        .accessibility_label(tip)
-                        .on_click(on_message(root, Message::OpenDiff(p.clone())))
-                        .into_any_element()
-                } else {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .py(px(1.0))
-                        .child(
-                            Label::new(p.clone())
-                                .text_size(px(13.0))
-                                .line_height(relative(1.375))
-                                .font_weight(bold)
-                                .text_color(cx.theme().primary),
-                        )
-                        .into_any_element()
-                };
                 let mut row = h_flex()
                     .id(("modified-row", idx))
                     .w_full()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().child(path_el));
-                if snapshotted && !tab.running() {
-                    row = row.child(pane_action_button(
-                        ("revert-file", idx),
-                        lang.tr("Revert"),
-                        Message::RevertFile(p.clone()),
-                        root,
+                    .child(div().flex_1().min_w_0().py(px(1.0)).child(path_label(
+                        p.as_str(),
+                        bold,
                         cx,
+                    )));
+                if snapshotted {
+                    row = row.child(super::icons::msg_icon_button(
+                        ("diff-file", idx),
+                        IconName::ExternalLink,
+                        tip,
+                        root,
+                        Message::OpenDiff(p.clone()),
+                    ));
+                }
+                if snapshotted && idle {
+                    row = row.child(super::icons::msg_icon_button(
+                        ("revert-file", idx),
+                        IconName::Undo2,
+                        lang.tr("Revert"),
+                        root,
+                        Message::RevertFile(p.clone()),
                     ));
                 }
                 files = files.child(row);
@@ -813,17 +769,15 @@ pub(crate) fn right_pane_view(
                             .flex_1()
                             .min_w_0()
                             .text_color(cx.theme().danger)
-                            .child(Label::new(err.clone())),
+                            .child(selectable_label(err.as_str())),
                     )
-                    .child(
-                        Button::new("dismiss-revert-error")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .accessibility_label(lang.tr("Dismiss"))
-                            .tooltip(lang.tr("Dismiss"))
-                            .on_click(on_message(root, Message::DismissRevertError)),
-                    ),
+                    .child(super::icons::msg_icon_button(
+                        "dismiss-revert-error",
+                        IconName::Close,
+                        lang.tr("Dismiss"),
+                        root,
+                        Message::DismissRevertError,
+                    )),
             );
         }
         body = body.child(section_rule(cx)).child(section);
