@@ -18,6 +18,8 @@ const KIT_ASSETS: gpui_kit::assets::Assets = gpui_kit::assets::Assets;
 
 /// Lucide "copy" icon.
 pub(crate) const COPY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"##;
+/// Lucide "image" icon.
+pub(crate) const IMAGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>"##;
 /// Lucide "code" (`</>`) icon.
 pub(crate) const CODE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"##;
 /// Lucide "refresh-cw" icon.
@@ -111,6 +113,15 @@ pub(crate) fn disclosure_icon(expanded: bool) -> Icon {
     .size(px(10.0))
 }
 
+/// Chevron icon for expandable sections.
+pub(crate) fn chevron_icon(expanded: bool) -> IconName {
+    if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    }
+}
+
 /// Standard small ghost icon button; caller chains `.on_click(...)` or `.dropdown_menu(...)`.
 pub(crate) fn icon_button(id: impl Into<gpui_kit::ElementId>, icon: impl Into<Icon>) -> Button {
     Button::new(id)
@@ -143,12 +154,8 @@ pub(crate) fn chevron_button(
     root: &WeakEntity<AppView>,
     msg: Message,
 ) -> Button {
-    let (icon, tip) = if expanded {
-        (IconName::ChevronDown, "Collapse")
-    } else {
-        (IconName::ChevronRight, "Expand")
-    };
-    msg_icon_button(id, icon, lang.tr(tip), root, msg)
+    let tip = lang.tr(if expanded { "Collapse" } else { "Expand" });
+    msg_icon_button(id, chevron_icon(expanded), tip, root, msg)
 }
 
 /// Triangle button that collapses or expands a section.

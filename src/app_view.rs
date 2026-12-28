@@ -556,8 +556,8 @@ impl AppView {
         let Some(&left) = sizes.first() else {
             return;
         };
-        // Left keeps its width when the right pane is hidden (`.flex_none()`), so `sizes[0]`
-        // is its preferred width in both layouts.
+        // Left keeps its width when the right pane is hidden (`.fixed()` + `.flex_none()`),
+        // so `sizes[0]` is its preferred width in both layouts.
         if left >= crate::app::MIN_PANE_WIDTH - 1.0 {
             self.app.settings.left_pane_width = left;
         }
@@ -767,8 +767,9 @@ impl Render for AppView {
             })
             .child({
                 let panel = resizable_panel()
-                    // Hold `left_pane_width` rather than stretching over a hidden right pane,
-                    // so dragging its handle moves its preferred width by the drag delta.
+                    // Keep the pane's width when the window resizes so the center stretches,
+                    // and hold `left_pane_width` rather than stretching over a hidden right pane.
+                    .fixed()
                     .flex_none()
                     .size_range(px(crate::app::MIN_PANE_WIDTH)..px(900.0))
                     .child({
@@ -825,6 +826,8 @@ impl Render for AppView {
             }))
             .child({
                 let panel = resizable_panel()
+                    // Keep the pane's width when the window resizes so the center stretches.
+                    .fixed()
                     .size_range(px(crate::app::MIN_PANE_WIDTH)..px(900.0))
                     .visible(right_visible)
                     .child(if right_visible {

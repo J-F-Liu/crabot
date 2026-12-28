@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
     ObjectFit, ParentElement as _, Styled as _, WeakEntity, div, img, px,
@@ -908,15 +908,13 @@ pub(crate) fn tool_turn_block(
 
         if let Some(path) = attached_image_path(result) {
             let preview = tab.attachment_previews.get(path);
-            let label = lang.tr(if preview.is_some() {
-                "Hide image"
-            } else {
-                "Show image"
-            });
+            let expanded = preview.is_some();
+            let label = lang.tr(if expanded { "Hide image" } else { "Show image" });
             let toggle_row = h_flex().w_full().gap_2().items_center().child(
                 Button::new(format!("tool-image-{row_key}-{idx}"))
                     .label(label)
-                    .icon(IconName::Eye)
+                    .icon(icons::icon_data(icons::IMAGE))
+                    .child(icons::chevron_icon(expanded))
                     .ghost()
                     .small()
                     .on_click(on_message(
