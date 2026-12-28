@@ -24,7 +24,7 @@ pub(crate) fn left_pane_view(
     app: &App,
     bindings: &Bindings,
     root: &WeakEntity<AppView>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut GpuiApp,
 ) -> AnyElement {
     let lang = app.settings.language;
@@ -54,6 +54,7 @@ pub(crate) fn left_pane_view(
         .child(
             Label::new(lang.tr("System Prompt").to_string())
                 .font_weight(FontWeight::BOLD)
+                .text_size(px(14.0))
                 .line_height(gpui_kit::relative(1.375)),
         )
         .child(preamble_picker_view(
@@ -61,7 +62,6 @@ pub(crate) fn left_pane_view(
             lang,
             root,
             bindings,
-            cx,
         ))
         .child(skills_picker_view(
             prompt.skills_enabled,
@@ -77,7 +77,6 @@ pub(crate) fn left_pane_view(
             lang,
             root,
             bindings,
-            cx,
         ));
 
     if prompt.agents_md_exists {
@@ -98,9 +97,10 @@ pub(crate) fn left_pane_view(
         .child(
             Label::new(lang.tr("User Prompt").to_string())
                 .font_weight(FontWeight::BOLD)
+                .text_size(px(14.0))
                 .line_height(gpui_kit::relative(1.375)),
         )
-        .child(user_prompt_view(app, root, bindings, cx))
+        .child(user_prompt_view(app, root, bindings, window, cx))
         .child(tool_list_view(&app.tools, lang, root, cx));
 
     let scroll = div()

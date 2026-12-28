@@ -516,13 +516,14 @@ fn provider_section(
         .items_center()
         .child(super::settings_heading(lang.tr("Model Providers"), cx));
     let provider_select = (!state.working_models.providers.is_empty())
-        .then(|| super::settings_select(&SelectKey::ProviderSelect, bindings, cx))
-        .flatten()
-        .map(|select| {
-            select
-                .id("settings-provider-select")
-                .placeholder(lang.tr("Select a provider"))
-        });
+        .then(|| {
+            super::settings_select(&SelectKey::ProviderSelect, bindings, 32.0, |select| {
+                select
+                    .id("settings-provider-select")
+                    .placeholder(lang.tr("Select a provider"))
+            })
+        })
+        .flatten();
     header_row = header_row.child(div().flex_1().min_w_0().children(provider_select));
 
     let mut header_actions = h_flex().gap(px(8.0)).items_center().child(
@@ -595,8 +596,8 @@ fn provider_section(
         form = form.child(super::form_row(lang.tr("Base URL"), input, cx));
     }
 
-    let api_select = super::settings_select(&SelectKey::ProviderApiType, bindings, cx);
-    let auth_select = super::settings_select(&SelectKey::ProviderAuth, bindings, cx);
+    let api_select = super::framed_settings_select(&SelectKey::ProviderApiType, bindings);
+    let auth_select = super::framed_settings_select(&SelectKey::ProviderAuth, bindings);
     let mut type_row = h_flex()
         .w_full()
         .gap(px(12.0))
@@ -1193,12 +1194,12 @@ fn model_details_view(
                     .text_color(super::palette(cx).text_muted),
             ),
         )
-        .child(
-            div().flex_1().min_w_0().children(
-                super::settings_select(&SelectKey::ModelOffer, bindings, cx)
-                    .map(|select| select.h(px(20.0)).text_size(px(11.0))),
-            ),
-        );
+        .child(div().flex_1().min_w_0().children(super::settings_select(
+            &SelectKey::ModelOffer,
+            bindings,
+            20.0,
+            |select| select.text_size(px(11.0)),
+        )));
     v_flex()
         .w_full()
         .gap(px(6.0))
@@ -1280,11 +1281,8 @@ fn model_edit_panel(
 
     if offers.len() > 1 {
         let offer_select =
-            super::settings_select(&SelectKey::ModelOffer, bindings, cx).map(|select| {
-                select
-                    .h(px(20.0))
-                    .text_size(px(11.0))
-                    .placeholder(lang.tr("Custom"))
+            super::settings_select(&SelectKey::ModelOffer, bindings, 20.0, |select| {
+                select.text_size(px(11.0)).placeholder(lang.tr("Custom"))
             });
         col = col.child(edit_row(
             lang.tr("Offer"),
@@ -1329,8 +1327,10 @@ fn model_edit_panel(
         .child(div().w(px(72.0)).flex_shrink_0().children(cache_w));
     col = col.child(edit_row(lang.tr("Cache /M"), cache_body, cx));
 
-    let currency_select = super::settings_select(&SelectKey::ModelCurrency, bindings, cx)
-        .map(|select| select.h(px(20.0)).text_size(px(11.0)));
+    let currency_select =
+        super::settings_select(&SelectKey::ModelCurrency, bindings, 20.0, |select| {
+            select.text_size(px(11.0))
+        });
     let peak_cb = Checkbox::new("model-param-peak")
         .accessibility_label(lang.tr("Peak ×2"))
         .checked(model.cost.double_on_peak_hour)

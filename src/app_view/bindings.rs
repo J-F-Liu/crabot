@@ -250,7 +250,6 @@ impl AppView {
         let entity = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
-                .auto_grow(3, 12)
                 .placeholder(placeholder.clone())
         });
         self.input_placeholders

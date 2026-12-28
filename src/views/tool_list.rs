@@ -5,7 +5,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _, Styled as _,
     WeakEntity, div, px,
@@ -15,7 +15,7 @@ use super::icons;
 use crate::app::{Message, PromptEvent, ToolEvent, ToolState};
 use crate::app_view::AppView;
 use crate::tools::mcp::{DiscoverFailure, McpTool};
-use crate::widgets::{on_bool_message, on_message};
+use crate::widgets::{CheckboxExt as _, on_bool_message, on_message, text_button_variant};
 use crabot::settings::McpServerSetting;
 
 pub const BUILTIN_TOOLS: &str = "Builtin Tools";
@@ -152,13 +152,9 @@ fn section_header(
     root: &WeakEntity<AppView>,
     cx: &GpuiApp,
 ) -> Button {
-    let arrow = if expanded {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
+    let foreground = cx.theme().foreground;
     Button::new(ElementId::from(format!("tools-section-{title}")))
-        .ghost()
+        .custom(text_button_variant(cx, foreground, cx.theme().primary))
         .small()
         .w_full()
         .h(px(20.0))
@@ -170,13 +166,12 @@ fn section_header(
                 .justify_between()
                 .gap_2()
                 .child(
-                    Label::new(lang.tr(title).to_string()).line_height(gpui_kit::relative(1.375)),
+                    Label::new(lang.tr(title).to_string())
+                        .text_size(px(14.0))
+                        .line_height(gpui_kit::relative(1.375))
+                        .text_color(foreground),
                 )
-                .child(
-                    Icon::from(arrow)
-                        .size(px(12.0))
-                        .text_color(cx.theme().muted_foreground),
-                ),
+                .child(icons::disclosure_icon(expanded)),
         )
         .on_click(on_message(
             root,
@@ -273,6 +268,7 @@ fn tool_grid(
                 Checkbox::new(ElementId::from(format!("{key_prefix}-{col_idx}-{name}")))
                     .label(label)
                     .text_size(px(16.0))
+                    .center_label()
                     .whitespace_nowrap()
                     .checked(selected.contains(name))
                     .disabled(!enabled)
@@ -353,6 +349,7 @@ fn mcp_server_group_view(
     let server_cb = Checkbox::new(ElementId::from(format!("mcp-server-{server}")))
         .label(label)
         .text_size(px(16.0))
+        .center_label()
         .checked(enabled)
         .on_change(on_bool_message(root, move |v| {
             Message::Tools(ToolEvent::ToggleMcpServer(server_name.clone(), v))

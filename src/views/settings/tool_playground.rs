@@ -7,14 +7,14 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
 use gpui_kit::{
-    AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
-    WeakEntity, Window, div, px, relative,
+    AnyElement, App as GpuiApp, IntoElement as _, ParentElement as _, Styled as _, WeakEntity,
+    Window, div, px, relative,
 };
 
 use super::{SettingsEvent, SettingsState, settings_event_message, settings_input};
 use crate::app_view::{AppView, Bindings, FieldKey, GroupSelectKey};
 use crate::tools::{Tool, ToolRegistry};
-use crate::widgets::{on_bool_message, on_message};
+use crate::widgets::{CheckboxExt as _, framed_select, on_bool_message, on_message};
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::component::Disableable as _;
 
@@ -281,13 +281,7 @@ pub(crate) fn playground_page(
     let mut selector_col = v_flex()
         .w_full()
         .gap(px(12.0))
-        .child(
-            Label::new(lang.tr("Tool Playground"))
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(16.0))
-                .line_height(relative(1.375))
-                .text_color(c.accent),
-        )
+        .child(super::settings_heading(lang.tr("Tool Playground"), cx))
         .child(
             super::hint(
                 cx,
@@ -296,17 +290,15 @@ pub(crate) fn playground_page(
             .text_size(px(12.0)),
         );
     if let Some(e) = bindings.group_select(GroupSelectKey::PlaygroundTool) {
-        selector_col = selector_col.child(
+        selector_col = selector_col.child(framed_select(
+            e.clone(),
             Select::new(&e)
                 .small()
-                .w_full()
-                .h(px(28.0))
                 .text_size(px(13.0))
-                .bg(c.surface)
-                .rounded(px(6.0))
                 .placeholder(lang.tr("Choose a tool to test…"))
                 .accessibility_label(lang.tr("Choose a tool to test…")),
-        );
+            28.0,
+        ));
     }
 
     let selected_tool = state
@@ -602,6 +594,7 @@ fn param_field_card(
                 Checkbox::new(format!("pg-bool-{}", p.name))
                     .label(p.name.clone())
                     .text_size(px(13.0))
+                    .center_label()
                     .checked(current_value == "true")
                     .on_change(on_bool_message(root, move |v| {
                         settings_event_message(SettingsEvent::Playground(

@@ -104,6 +104,7 @@ fn mode_card(
         display_name.clone(),
         root,
         RecipesEvent::ToggleRecipeMode(index),
+        cx,
         h_flex()
             .items_center()
             .gap(px(6.0))

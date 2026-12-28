@@ -17,7 +17,7 @@ use gpui_kit::base::h_flex;
 use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -32,7 +32,7 @@ use crate::app::session_state::{self, SessionEvent};
 use crate::app::{App, ConversationEvent, Message, SessionTab, SourceBody};
 use crate::app_view::{AppView, Bindings};
 use crate::llm::DialogPhase;
-use crate::widgets::on_message;
+use crate::widgets::{menu_popover, on_message};
 
 use super::icons;
 use super::search_highlight::{SearchRef, highlighted_text};
@@ -117,13 +117,16 @@ pub(crate) fn session_header_block(
     ];
 
     let menu_root = root.clone();
-    let actions = Button::new("session-header-actions")
+    let actions_button = Button::new("session-header-actions")
         .icon(IconName::Ellipsis)
         .ghost()
         .small()
         .accessibility_label(lang.tr("Session actions"))
-        .tooltip(lang.tr("Session actions"))
-        .dropdown_menu(move |menu, _, _| {
+        .tooltip(lang.tr("Session actions"));
+    let actions = menu_popover(
+        "menu:session-header-actions",
+        actions_button,
+        move |menu, _, _| {
             let mut menu = menu;
             for (label, enabled, event) in &menu_items {
                 let item = PopupMenuItem::new(label.clone())
@@ -132,7 +135,8 @@ pub(crate) fn session_header_block(
                 menu = menu.item(item);
             }
             menu
-        });
+        },
+    );
 
     let font_scale = app.settings.font_scale;
     let header = h_flex()
@@ -920,23 +924,17 @@ fn text_turn_element(
     );
     // Reasoning is expanded by default; membership in `expanded_turns` means collapsed.
     let reasoning_expanded = !tab.expanded_turns.contains(&(flat_turn, 0));
+    let has_reasoning = tc.reasoning.is_some();
     let mut header = h_flex()
         .w_full()
         .gap(px(6.0))
         .items_center()
         .child(role_tag)
         .id(("reasoning-header", row_key));
-    if tc.reasoning.is_some() {
-        let icon = if reasoning_expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
-        header = header.child(
-            Icon::from(icon)
-                .text_color(cx.theme().primary)
-                .size(px(12.0)),
-        );
+    if has_reasoning {
+        header = header
+            .text_color(cx.theme().primary)
+            .child(icons::disclosure_icon(reasoning_expanded));
     }
     header = header
         .child(div().flex_1())
@@ -946,9 +944,11 @@ fn text_turn_element(
             search,
             cx,
         ));
-    if tc.reasoning.is_some() {
+    if has_reasoning {
+        let hover_color = cx.theme().primary_hover;
         header = header
             .cursor_pointer()
+            .hover(move |style| style.text_color(hover_color))
             .aria_label(lang.tr(if reasoning_expanded {
                 "Collapse"
             } else {

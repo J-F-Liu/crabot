@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, IconName, Sizable as _};
-use gpui_kit::{AssetSource, Result as GpuiResult, SharedString};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::{
+    AssetSource, ParentElement as _, Result as GpuiResult, SharedString, Styled as _, px,
+};
 
 use crate::app::Message;
 use crate::app_view::AppView;
-use crate::widgets::on_message;
+use crate::widgets::{on_message, text_button_variant};
 use gpui_kit::WeakEntity;
 
 /// Bundled default asset source fallback (101 Lucide icons used by components).
@@ -95,6 +97,20 @@ pub(crate) fn icon_data(bytes: &[u8]) -> Icon {
     Icon::default().data(bytes)
 }
 
+/// Filled triangle matching the old expand/collapse indicators.
+const TRIANGLE_DOWN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="#000" d="M1.5 2.5h9L6 10z"/></svg>"##;
+const TRIANGLE_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="#000" d="M2.5 1.5v9L10 6z"/></svg>"##;
+
+/// Disclosure triangle: `▼` when expanded, `▶` when collapsed.
+pub(crate) fn disclosure_icon(expanded: bool) -> Icon {
+    icon_data(if expanded {
+        TRIANGLE_DOWN
+    } else {
+        TRIANGLE_RIGHT
+    })
+    .size(px(10.0))
+}
+
 /// Standard small ghost icon button; caller chains `.on_click(...)` or `.dropdown_menu(...)`.
 pub(crate) fn icon_button(id: impl Into<gpui_kit::ElementId>, icon: impl Into<Icon>) -> Button {
     Button::new(id)
@@ -127,10 +143,35 @@ pub(crate) fn chevron_button(
     root: &WeakEntity<AppView>,
     msg: Message,
 ) -> Button {
-    let (icon, tip): (IconName, &str) = if expanded {
+    let (icon, tip) = if expanded {
         (IconName::ChevronDown, "Collapse")
     } else {
         (IconName::ChevronRight, "Expand")
     };
     msg_icon_button(id, icon, lang.tr(tip), root, msg)
+}
+
+/// Triangle button that collapses or expands a section.
+pub(crate) fn disclosure_button(
+    id: impl Into<gpui_kit::ElementId>,
+    expanded: bool,
+    lang: crabot::i18n::Lang,
+    root: &WeakEntity<AppView>,
+    msg: Message,
+    cx: &gpui_kit::App,
+) -> Button {
+    let tip = lang.tr(if expanded { "Collapse" } else { "Expand" });
+    Button::new(id)
+        .custom(text_button_variant(
+            cx,
+            cx.theme().foreground,
+            cx.theme().primary,
+        ))
+        .small()
+        .h(px(20.0))
+        .px(px(4.0))
+        .accessibility_label(tip)
+        .tooltip(tip)
+        .child(disclosure_icon(expanded))
+        .on_click(on_message(root, msg))
 }

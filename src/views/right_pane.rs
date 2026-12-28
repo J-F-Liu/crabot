@@ -4,7 +4,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Side, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Side, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, FontWeight, IntoElement as _, ParentElement as _, Styled as _,
     WeakEntity, Window, div, px, relative,
@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::app::{App, LayoutEvent, Message, QueuedTask};
 use crate::app_view::AppView;
-use crate::widgets::{on_bool_message, on_message};
+use crate::widgets::{on_bool_message, on_message, text_button_variant};
 use crabot::i18n::Lang;
 use crabot::model::TokenAmount;
 use crabot::tools::{
@@ -143,13 +143,13 @@ fn section_header(
     root: &WeakEntity<AppView>,
     cx: &GpuiApp,
 ) -> Button {
-    let icon = if expanded {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
+    let foreground = cx.theme().foreground;
     Button::new(id)
-        .ghost()
+        .custom(text_button_variant(
+            cx,
+            cx.theme().muted_foreground,
+            cx.theme().primary,
+        ))
         .small()
         .w_full()
         .pl(px(CONTENT_LEFT))
@@ -163,13 +163,11 @@ fn section_header(
                 .child(
                     Label::new(title)
                         .font_weight(FontWeight::BOLD)
-                        .line_height(relative(1.375)),
+                        .text_size(px(14.0))
+                        .line_height(relative(1.375))
+                        .text_color(foreground),
                 )
-                .child(
-                    Icon::from(icon)
-                        .size(px(14.0))
-                        .text_color(cx.theme().muted_foreground),
-                ),
+                .child(super::icons::disclosure_icon(expanded)),
         )
         .on_click(on_message(root, Message::TogglePaneSection(section)))
 }
@@ -225,12 +223,22 @@ fn acp_status(acp: &crate::acp::AcpState, lang: Lang) -> (String, AcpStatusKind)
     }
 }
 
+/// 14px body label shared by right-pane rows.
+fn body_label(text: impl Into<gpui_kit::SharedString>) -> Label {
+    Label::new(text)
+        .text_size(px(14.0))
+        .line_height(relative(1.375))
+}
+
 fn todo_section(todo_items: &[TodoItem], lang: Lang, cx: &GpuiApp) -> Option<AnyElement> {
     if todo_items.is_empty() {
         return None;
     }
-    let mut col = content_column()
-        .child(Label::new(lang.tr("Todo List").to_string()).font_weight(FontWeight::BOLD));
+    let mut col = content_column().child(
+        Label::new(lang.tr("Todo List").to_string())
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(14.0)),
+    );
     for (idx, item) in todo_items.iter().enumerate() {
         let (icon, color) = match item.status {
             TodoStatus::Pending => ("⏳", cx.theme().muted_foreground),
@@ -242,7 +250,7 @@ fn todo_section(todo_items: &[TodoItem], lang: Lang, cx: &GpuiApp) -> Option<Any
                 .id(("todo-row", idx))
                 .pl(px(item.depth as f32 * 16.0))
                 .text_color(color)
-                .child(Label::new(format!("{icon} {}", item.text))),
+                .child(body_label(format!("{icon} {}", item.text))),
         );
     }
     Some(col.into_any_element())
@@ -259,7 +267,7 @@ fn process_section(processes: &[process::RunningProcess], lang: Lang, cx: &GpuiA
                 .id(("process-row", idx))
                 .w_full()
                 .font_family(cx.theme().mono_font_family.clone())
-                .child(Label::new(format!("{owner}{}: {}", p.pid, p.command))),
+                .child(body_label(format!("{owner}{}: {}", p.pid, p.command))),
         );
     }
     col.into_any_element()
@@ -279,8 +287,8 @@ fn task_queue_section(task_queue: &VecDeque<QueuedTask>, lang: Lang, cx: &GpuiAp
                 .w_full()
                 .items_center()
                 .gap_1()
-                .child(Label::new(origin).text_color(cx.theme().muted_foreground))
-                .child(Label::new(queued.label())),
+                .child(body_label(origin).text_color(cx.theme().muted_foreground))
+                .child(body_label(queued.label())),
         );
     }
     col.into_any_element()
@@ -564,7 +572,9 @@ pub(crate) fn right_pane_view(
                 .justify_between()
                 .gap_2()
                 .child(
-                    Label::new(lang.tr("Modified Files").to_string()).font_weight(FontWeight::BOLD),
+                    Label::new(lang.tr("Modified Files").to_string())
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(14.0)),
                 )
                 .child(pane_action_button(
                     "revert-all-btn",

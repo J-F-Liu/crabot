@@ -3,7 +3,7 @@
 use crabot::i18n::Lang;
 use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
@@ -15,7 +15,7 @@ use crate::app::session_tab::SessionEndStatus;
 use crate::app::{ConversationEvent, ConversationState, LayoutEvent, Message};
 use crate::app_view::AppView;
 use crate::views::theme::active_colors;
-use crate::widgets::{dispatch_deferred, on_message};
+use crate::widgets::{dispatch_deferred, menu_popover, on_message};
 
 /// Build the session tab bar displayed at the top of the center pane.
 pub(crate) fn session_tabs_bar(
@@ -145,22 +145,22 @@ pub(crate) fn session_tabs_bar(
 
     if menu_entries.len() > 4 {
         let menu_root = root.clone();
-        let menu = Button::new("session-tabs-menu")
+        let menu_button = Button::new("session-tabs-menu")
             .icon(IconName::ChevronDown)
             .ghost()
             .xsmall()
             .accessibility_label(lang.tr("Session tabs"))
-            .tooltip(lang.tr("Session tabs"))
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for (number, label) in &menu_entries {
-                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(on_message(
-                        &menu_root,
-                        Message::Conversation(ConversationEvent::SwitchTab(*number)),
-                    )));
-                }
-                menu
-            });
+            .tooltip(lang.tr("Session tabs"));
+        let menu = menu_popover("menu:session-tabs", menu_button, move |menu, _, _| {
+            let mut menu = menu;
+            for (number, label) in &menu_entries {
+                menu = menu.item(PopupMenuItem::new(label.clone()).on_click(on_message(
+                    &menu_root,
+                    Message::Conversation(ConversationEvent::SwitchTab(*number)),
+                )));
+            }
+            menu
+        });
         inner = inner.child(menu);
     }
 

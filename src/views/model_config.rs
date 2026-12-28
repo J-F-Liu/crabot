@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crabot::i18n::Lang;
 use crabot::model::{Model, ModelConfig, ModelList};
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::Select;
@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use crate::app::{Message, ModelSettingsEvent};
 use crate::app_view::{AppView, Bindings, SelectKey};
-use crate::widgets::{on_bool_message, on_message};
+use crate::widgets::{CheckboxExt as _, framed_select, on_bool_message, on_message};
 use gpui_kit::InteractiveElement as _;
 
 /// Pick-list value that turns thinking off, replacing the old toggle.
@@ -116,6 +116,8 @@ fn model_tab_button(
     let button = Button::new(id)
         .small()
         .px(px(8.0))
+        .text_size(px(13.0))
+        .rounded(ButtonRounded::None)
         .rounded_tl(px(6.0))
         .rounded_tr(px(6.0))
         .border_1()
@@ -187,7 +189,7 @@ pub(crate) fn model_config_view(
     let body = if multi_active {
         multi_model_body(provided_models, multi, lang, root, cx)
     } else {
-        single_model_body(lang, bindings, cx)
+        single_model_body(lang, bindings)
     };
 
     v_flex()
@@ -196,7 +198,7 @@ pub(crate) fn model_config_view(
         .child(
             div()
                 .w_full()
-                .p_2()
+                .p(px(6.0))
                 .border_2()
                 .border_color(cx.theme().border)
                 .rounded_b(px(4.0))
@@ -205,47 +207,34 @@ pub(crate) fn model_config_view(
         .into_any_element()
 }
 
-fn single_model_body(lang: Lang, bindings: &Bindings, cx: &GpuiApp) -> AnyElement {
+fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
     let provider = bindings.select(&SelectKey::ModelProvider);
     let model = bindings.select(&SelectKey::ModelId);
     let thinking = bindings.select(&SelectKey::ThinkingLevel);
 
     let mut picker_row = h_flex().w_full().items_center().gap_1();
-    if let Some(e) = provider {
-        picker_row = picker_row.child(
-            div().flex_1().min_w_0().child(
-                Select::new(&e)
-                    .w_full()
-                    .bg(cx.theme().button)
-                    .text_size(px(16.0)),
-            ),
-        );
-    }
-    if let Some(e) = model {
-        picker_row = picker_row.child(
-            div().flex_1().min_w_0().child(
-                Select::new(&e)
-                    .w_full()
-                    .bg(cx.theme().button)
-                    .text_size(px(16.0)),
-            ),
-        );
+    for entity in [provider, model].into_iter().flatten() {
+        picker_row = picker_row.child(div().flex_1().min_w_0().child(framed_select(
+            entity.clone(),
+            Select::new(&entity).text_size(px(16.0)),
+            32.0,
+        )));
     }
 
-    let mut thinking_row = h_flex()
-        .w_full()
-        .items_center()
-        .gap_2()
-        .child(Label::new(lang.tr("Thinking Level").to_string()).line_height(relative(1.375)));
+    let mut thinking_row = h_flex().w_full().items_center().gap_2().child(
+        Label::new(lang.tr("Thinking Level").to_string())
+            .text_size(px(14.0))
+            .line_height(relative(1.375)),
+    );
     if let Some(e) = thinking {
         thinking_row = thinking_row.child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().child(framed_select(
+                e.clone(),
                 Select::new(&e)
-                    .w_full()
-                    .bg(cx.theme().button)
                     .text_size(px(16.0))
                     .accessibility_label(lang.tr("Thinking Level").to_string()),
-            ),
+                32.0,
+            )),
         );
     }
 
@@ -274,6 +263,7 @@ fn multi_model_body(
     };
     let bulk_button = Button::new("multi-model-bulk")
         .small()
+        .text_size(px(12.0))
         .secondary()
         .border_1()
         .border_color(cx.theme().border)
@@ -315,6 +305,7 @@ fn multi_model_body(
             Checkbox::new(ElementId::from(format!("multi-cb-{source_label}")))
                 .label(row_label)
                 .text_size(px(16.0))
+                .center_label()
                 .tooltip(tip)
                 .checked(multi.is_checked(source_label))
                 .on_change(on_bool_message(root, move |on| {

@@ -7,8 +7,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     Anchor, AnyElement, App as GpuiApp, ClipboardEntry, IntoElement, ParentElement as _,
@@ -19,14 +20,18 @@ use crate::app::{App, Message, PromptEvent, PromptMenu};
 use crate::app_view::{AppView, Bindings};
 use crate::system::WORKSPACE_TREE;
 use crate::views::theme::{active_colors, input_background};
-use crate::widgets::{dispatch_deferred, on_bool_message, on_message};
+use crate::widgets::{
+    CheckboxExt as _, always_scrollbar, dispatch_deferred, keyed_scroll_handle, menu_popover,
+    on_bool_message, on_message,
+};
 use gpui_kit::InteractiveElement as _;
 
 pub(crate) fn user_prompt_view(
     app: &App,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
-    cx: &GpuiApp,
+    window: &mut Window,
+    cx: &mut GpuiApp,
 ) -> AnyElement {
     let prompt = &app.prompt;
     let lang = app.settings.language;
@@ -72,6 +77,8 @@ pub(crate) fn user_prompt_view(
                 Checkbox::new("workmode-enable")
                     .label(lang.tr("Work mode").to_string())
                     .text_size(px(16.0))
+                    .center_label()
+                    .whitespace_nowrap()
                     .checked(prompt.workmode_enabled)
                     .on_change(on_bool_message(root, |v| {
                         Message::Prompt(PromptEvent::ToggleWorkMode(v))
@@ -85,6 +92,7 @@ pub(crate) fn user_prompt_view(
         !prompt.workspace.1.as_os_str().is_empty(),
         lang,
         root,
+        window,
         cx,
     );
 
@@ -122,35 +130,31 @@ pub(crate) fn user_prompt_view(
         );
 
     let recipe_popover = recipe_popover_view(app, root, lang, cx);
-    let attach_menu = Button::new("attach-menu-btn")
+    let attach_button = Button::new("attach-menu-btn")
         .small()
         .h(px(27.0))
         .px(px(8.0))
         .text_size(px(14.0))
         .border_1()
         .border_color(cx.theme().border)
-        .label(lang.tr("Attachment ▾").to_string())
-        .dropdown_menu({
-            let menu_root = root.clone();
-            move |menu, _, _| {
-                menu.item(
-                    PopupMenuItem::new(lang.tr("Attach text file").to_string()).on_click(
-                        on_message(
-                            &menu_root,
-                            Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Text)),
-                        ),
-                    ),
-                )
-                .item(
-                    PopupMenuItem::new(lang.tr("Attach image file").to_string()).on_click(
-                        on_message(
-                            &menu_root,
-                            Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Image)),
-                        ),
-                    ),
-                )
-            }
-        });
+        .label(lang.tr("Attachment ▾").to_string());
+    let attach_menu = menu_popover("menu:attach", attach_button, {
+        let menu_root = root.clone();
+        move |menu, _, _| {
+            menu.item(
+                PopupMenuItem::new(lang.tr("Attach text file").to_string()).on_click(on_message(
+                    &menu_root,
+                    Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Text)),
+                )),
+            )
+            .item(
+                PopupMenuItem::new(lang.tr("Attach image file").to_string()).on_click(on_message(
+                    &menu_root,
+                    Message::Prompt(PromptEvent::AttachFile(AttachmentKind::Image)),
+                )),
+            )
+        }
+    });
 
     let mut col = v_flex()
         .w_full()
@@ -208,17 +212,28 @@ pub(crate) fn user_prompt_view(
             .child(recipe_popover)
             .child(attach_menu)
             .child(div().flex_1())
-            .child(
-                Button::new("send-prompt-btn")
+            .child({
+                let mut send = Button::new("send-prompt-btn")
                     .primary()
                     .small()
                     .h(px(28.0))
                     .text_size(px(13.0))
                     .label(lang.tr("Send").to_string())
                     .w(px(80.0))
-                    .disabled(!can_send)
-                    .on_click(on_message(root, Message::Prompt(PromptEvent::SendPrompt))),
-            ),
+                    .on_click(on_message(root, Message::Prompt(PromptEvent::SendPrompt)));
+                if !can_send {
+                    // Half-strength accent fill with the normal label color.
+                    let c = active_colors(cx);
+                    send = send
+                        .disabled(true)
+                        .bg(gpui_kit::Hsla {
+                            a: 0.5,
+                            ..c.accent.into()
+                        })
+                        .text_color(c.on_accent);
+                }
+                send
+            }),
     )
     .into_any_element()
 }
@@ -239,9 +254,14 @@ fn recipe_popover_view(
         .unwrap_or_default();
     let open_root = root.clone();
     let content_root = root.clone();
+    let colors = active_colors(cx);
+    let hover_bg: gpui_kit::Hsla = colors.accent.into();
+    let hover_fg: gpui_kit::Hsla = colors.on_accent.into();
 
     Popover::new("recipe-popover")
         .anchor(Anchor::TopLeft)
+        .offset(px(1.0))
+        .p(px(4.0))
         .w(px(360.0))
         .open(prompt.recipe_dropdown_expanded)
         .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
@@ -261,6 +281,7 @@ fn recipe_popover_view(
                 .h(px(27.0))
                 .px(px(8.0))
                 .text_size(px(14.0))
+                .bg(input_background(cx))
                 .border_1()
                 .border_color(cx.theme().border)
                 .label(lang.tr("Recipes ▾").to_string()),
@@ -269,18 +290,17 @@ fn recipe_popover_view(
             let mut col = v_flex().w_full().gap(px(2.0));
             for (i, recipe) in recipes.iter().enumerate() {
                 col = col.child(
-                    Button::new(("recipe-item", i))
-                        .ghost()
-                        .small()
+                    div()
+                        .id(("recipe-item", i))
                         .w_full()
+                        .min_w_0()
                         .px(px(10.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .child(Label::new(recipe.clone())),
-                        )
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .text_size(px(14.0))
+                        .line_height(gpui_kit::relative(1.25))
+                        .child(div().w_full().min_w_0().child(recipe.clone()))
+                        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                         .on_click(on_message(
                             &content_root,
                             Message::Prompt(PromptEvent::SelectRecipe(i)),
@@ -302,7 +322,8 @@ fn files_field_view(
     workspace_set: bool,
     lang: crabot::i18n::Lang,
     root: &WeakEntity<AppView>,
-    cx: &GpuiApp,
+    window: &mut Window,
+    cx: &mut GpuiApp,
 ) -> AnyElement {
     let header = super::system_prompt::expandable_header(
         WORKSPACE_TREE,
@@ -310,6 +331,7 @@ fn files_field_view(
         files.expanded,
         lang,
         root,
+        cx,
     );
     if !files.expanded {
         return v_flex().w_full().child(header).into_any_element();
@@ -330,21 +352,53 @@ fn files_field_view(
             )
             .into_any_element()
     } else {
+        let scroll_handle = keyed_scroll_handle(window, cx, ("workspace-tree-scroll-state", 0u64));
         div()
-            .id("workspace-tree-scroll")
-            .h(px(200.0))
+            .relative()
             .w_full()
-            .pb(px(12.0))
+            .h(px(200.0))
+            .rounded(px(2.0))
+            .border_1()
+            .border_color(active_colors(cx).border_strong)
+            .bg(input_background(cx))
             .child(
-                div()
-                    .font_family(cx.theme().mono_font_family.clone())
+                h_flex()
+                    .id("workspace-tree-scroll")
+                    .size_full()
+                    .items_start()
+                    .overflow_scroll()
+                    .track_scroll(&scroll_handle)
                     .child(
-                        Label::new(files.tree.clone())
-                            .text_size(px(16.0))
-                            .line_height(gpui_kit::relative(1.375)),
+                        h_flex()
+                            .flex_none()
+                            .flex_nowrap()
+                            .items_start()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(
+                                Label::new(files.tree.clone())
+                                    .text_size(px(16.0))
+                                    .line_height(gpui_kit::relative(1.375))
+                                    .whitespace_nowrap(),
+                            ),
                     ),
             )
-            .overflow_y_scroll()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(always_scrollbar(
+                        &scroll_handle,
+                        "workspace-tree-vscroll",
+                        ScrollbarAxis::Vertical,
+                    ))
+                    .child(always_scrollbar(
+                        &scroll_handle,
+                        "workspace-tree-hscroll",
+                        ScrollbarAxis::Horizontal,
+                    )),
+            )
             .into_any_element()
     };
 

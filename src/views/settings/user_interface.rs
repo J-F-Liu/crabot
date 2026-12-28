@@ -33,17 +33,14 @@ pub(super) fn user_interface_page(
     let mut language_box = settings_card(cx)
         .py(px(6.0))
         .child(section_title(lang.tr("Language"), cx));
-    if let Some(select) = super::settings_select(&SelectKey::Language, bindings, cx) {
-        language_box = language_box.child(
-            div().w(px(220.0)).child(
-                select
-                    .id("settings-language-select")
-                    .h(px(28.0))
-                    .text_size(px(13.0))
-                    .placeholder(lang.tr("Language"))
-                    .accessibility_label(lang.tr("Language")),
-            ),
-        );
+    if let Some(select) = super::settings_select(&SelectKey::Language, bindings, 28.0, |select| {
+        select
+            .id("settings-language-select")
+            .text_size(px(13.0))
+            .placeholder(lang.tr("Language"))
+            .accessibility_label(lang.tr("Language"))
+    }) {
+        language_box = language_box.child(div().w(px(220.0)).child(select));
     }
 
     let mut scale_row = div().w_full().flex().items_center().gap_2();

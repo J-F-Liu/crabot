@@ -539,10 +539,12 @@ fn tier_row(
             .into_any_element()
     } else {
         let mut row = h_flex().flex_1().min_w_0().gap(px(4.0));
-        if let Some(select) = super::settings_select(&SelectKey::TaskProvider(tier), bindings, cx) {
+        if let Some(select) =
+            super::framed_settings_select(&SelectKey::TaskProvider(tier), bindings)
+        {
             row = row.child(div().flex_1().min_w_0().child(select));
         }
-        if let Some(select) = super::settings_select(&SelectKey::TaskModel(tier), bindings, cx) {
+        if let Some(select) = super::framed_settings_select(&SelectKey::TaskModel(tier), bindings) {
             row = row.child(div().flex_1().min_w_0().child(select));
         }
         row.into_any_element()

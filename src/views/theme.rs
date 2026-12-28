@@ -493,11 +493,13 @@ fn theme_config_for(preset: ThemePreset) -> ThemeConfig {
     colors.skeleton = Some(hex(c.surface));
     colors.border = Some(hex(c.border));
     colors.input = Some(hex(c.border));
-    colors.ring = Some(hex(c.border_strong));
+    // Focused borders and rings use the brand accent instead of a gray band.
+    colors.ring = Some(hex(c.accent));
     colors.drag_border = Some(hex(c.accent));
     colors.overlay = Some(hex(c.scrim));
     colors.window_border = Some(hex(c.border));
-    colors.popover = Some(hex(c.dialog));
+    // Popup menus use the old menu surface instead of the elevated dialog tone.
+    colors.popover = Some(hex(c.surface));
     colors.popover_foreground = Some(hex(c.text));
     colors.group_box = Some(hex(c.recessed));
     colors.group_box_foreground = Some(hex(c.text));
@@ -508,13 +510,14 @@ fn theme_config_for(preset: ThemePreset) -> ThemeConfig {
     colors.selection = Some(hex(c.selection));
     colors.drop_target = Some(hex(c.selection));
 
-    // `primary` is the brand accent; `accent` is hover/active-row fill in gpui-kit.
+    // `primary` is the brand accent; `accent` is the solid highlight fill
+    // shared by dropdown rows, menu items, and list selections.
     colors.primary = Some(hex(c.accent));
     colors.primary_hover = Some(hex(c.accent_hover));
     colors.primary_active = Some(hex(c.accent_pressed));
     colors.primary_foreground = Some(hex(c.on_accent));
-    colors.accent = Some(hex(c.hover));
-    colors.accent_foreground = Some(hex(c.text));
+    colors.accent = Some(hex(c.accent));
+    colors.accent_foreground = Some(hex(c.on_accent));
 
     colors.button = Some(hex(c.surface));
     colors.button_foreground = Some(hex(c.text));
@@ -610,7 +613,12 @@ pub(crate) fn apply_preset(preset: ThemePreset, cx: &mut GpuiApp) {
         .position(|candidate| *candidate == preset)
         .expect("every ThemePreset is listed in ALL");
     let config = Rc::new(PRESET_CONFIGS[index].clone());
-    Theme::update(cx, |theme| theme.apply_config(&config));
+    Theme::update(cx, |theme| {
+        theme.apply_config(&config);
+        // gpui-component's 3px outer focus ring is too heavy; keep its 1px
+        // tinted border style instead.
+        theme.focus_ring = false;
+    });
     cx.set_global(ActivePalette(colors_for(preset)));
     let appearance = if preset.is_dark() {
         WindowAppearance::Dark

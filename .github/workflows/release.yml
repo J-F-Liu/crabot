@@ -27,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Keep in sync with rust.yml: gbm-sys links -lgbm (from libgbm-dev)
+      # Keep in sync with rust.yml: fontconfig/xkbcommon/GL headers are needed
+      # by gpui-kit's Linux backend, and gbm-sys links -lgbm (from libgbm-dev)
       # unconditionally, so a missing dev package fails only at link time.
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'

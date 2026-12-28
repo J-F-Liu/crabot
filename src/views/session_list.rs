@@ -7,7 +7,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     Anchor, AnyElement, App as GpuiApp, ClickEvent, FontWeight, IntoElement as _,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
@@ -18,12 +19,19 @@ use std::path::{Path, PathBuf};
 
 use crate::app::{ConversationEvent, Message};
 use crate::app_view::AppView;
-use crate::widgets::dispatch_deferred;
+use crate::views::theme::input_background;
+use crate::widgets::{always_scrollbar, dispatch_deferred, keyed_scroll_handle};
 use gpui_kit::InteractiveElement as _;
 
 /// Translation keys for load-earlier rows.
 const LOAD_EARLIER_LABEL: &str = "Load earlier…";
 const LOADING_LABEL: &str = "Loading…";
+
+/// Padding between the session menu edge and its rows. The scroll area spans
+/// the full menu so its scrollbar hugs the edge.
+const MENU_PADDING: f32 = 4.0;
+/// Maximum menu height before the session list scrolls, padding included.
+const MENU_MAX_HEIGHT: f32 = 360.0 + MENU_PADDING * 2.0;
 
 /// What a [`SessionEntry`] row represents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +176,15 @@ fn session_click(
     move |_, window, cx| dispatch_deferred(&root, window, cx, msgs.clone())
 }
 
+/// Truncated 14px label shared by the session menu rows.
+fn row_label(text: String) -> gpui_kit::Div {
+    div().w_full().min_w_0().truncate().child(
+        Label::new(text)
+            .text_size(px(14.0))
+            .line_height(gpui_kit::relative(1.375)),
+    )
+}
+
 pub(crate) fn session_picker_view(
     session_options: &[SessionEntry],
     current_session_id: &str,
@@ -199,6 +216,8 @@ pub(crate) fn session_picker_view(
 
     let popover = Popover::new("session-picker-popover")
         .anchor(Anchor::TopLeft)
+        .offset(px(1.0))
+        .p(px(0.0))
         .w(px(600.0))
         .open(open)
         .on_open_change(
@@ -219,12 +238,17 @@ pub(crate) fn session_picker_view(
                 .w_full()
                 .h(px(30.0))
                 .text_size(px(14.0))
+                .bg(input_background(cx))
                 .dropdown_caret(true)
                 .border_1()
                 .border_color(cx.theme().border)
                 .label(trigger_label),
         )
-        .content(move |_, _, _| -> AnyElement {
+        .content(move |_, window, cx| -> AnyElement {
+            // The keyed state drops on close, so reopening starts at the top.
+            let scroll_handle =
+                keyed_scroll_handle(window, cx, ("session-popover-scroll-state", 0u64));
+
             let mut list_col = v_flex().w_full().gap_1();
             if loading {
                 list_col = list_col.child(
@@ -239,6 +263,7 @@ pub(crate) fn session_picker_view(
                         div().w_full().px_2().py_1().child(
                             Label::new(entry.title.clone())
                                 .id(format!("session-month-{}", entry.year_month))
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD),
                         ),
                     );
@@ -253,7 +278,7 @@ pub(crate) fn session_picker_view(
                             .w_full()
                             .min_w_0()
                             .selected(entry.id == current_id)
-                            .child(div().w_full().min_w_0().truncate().child(Label::new(label)))
+                            .child(row_label(label))
                             .on_click(session_click(
                                 &content_root,
                                 vec![
@@ -266,44 +291,51 @@ pub(crate) fn session_picker_view(
                                 ],
                             )),
                     );
+                } else {
+                    // The trailing load-earlier action is a regular scrolling row.
+                    let loading_row = entry.is_loading_earlier();
+                    let text = if loading_row {
+                        lang.tr(LOADING_LABEL)
+                    } else {
+                        lang.tr(LOAD_EARLIER_LABEL)
+                    };
+                    let mut item = ListItem::new("session-load-earlier")
+                        .w_full()
+                        .min_w_0()
+                        .disabled(loading_row)
+                        .child(row_label(text.to_string()));
+                    if let Some(before) = entry.load_before() {
+                        item = item.on_click(session_click(
+                            &content_root,
+                            vec![Message::Conversation(
+                                ConversationEvent::LoadEarlierSessions(before.to_string()),
+                            )],
+                        ));
+                    }
+                    list_col = list_col.child(item);
                 }
             }
 
-            let scroll_body = div()
-                .id("session-popover-scroll")
-                .max_h(px(360.0))
+            div()
+                .relative()
                 .w_full()
-                .child(list_col)
-                .overflow_y_scroll();
-
-            let cutoff = entries
-                .iter()
-                .find_map(|e| e.action_before())
-                .map(str::to_string);
-            let loading_earlier = entries.iter().any(SessionEntry::is_loading_earlier);
-
-            let mut outer = v_flex().w_full().gap_1().child(scroll_body);
-            if let Some(before) = cutoff {
-                outer = outer.child(
-                    Button::new("load-earlier-btn")
-                        .ghost()
-                        .small()
+                .child(
+                    div()
+                        .id("session-popover-list")
+                        .max_h(px(MENU_MAX_HEIGHT))
                         .w_full()
-                        .label(if loading_earlier {
-                            lang.tr(LOADING_LABEL).to_string()
-                        } else {
-                            lang.tr(LOAD_EARLIER_LABEL).to_string()
-                        })
-                        .disabled(loading_earlier)
-                        .on_click(session_click(
-                            &content_root,
-                            vec![Message::Conversation(
-                                ConversationEvent::LoadEarlierSessions(before),
-                            )],
-                        )),
-                );
-            }
-            outer.into_any_element()
+                        .px(px(MENU_PADDING))
+                        .py(px(MENU_PADDING))
+                        .child(list_col)
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll_handle),
+                )
+                .child(div().absolute().inset_0().child(always_scrollbar(
+                    &scroll_handle,
+                    "session-popover-scrollbar",
+                    ScrollbarAxis::Vertical,
+                )))
+                .into_any_element()
         });
 
     h_flex()
@@ -313,6 +345,7 @@ pub(crate) fn session_picker_view(
         .child(
             Label::new(lang.tr("Session").to_string())
                 .font_weight(FontWeight::BOLD)
+                .text_size(px(14.0))
                 .line_height(gpui_kit::relative(1.375)),
         )
         .child(div().flex_1().min_w_0().child(popover))

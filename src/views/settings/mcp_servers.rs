@@ -18,7 +18,7 @@ use super::{
     settings_click, settings_event_message, settings_input, toggle_expanded, unique_name,
 };
 use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
-use crate::widgets::on_bool_message;
+use crate::widgets::{CheckboxExt as _, on_bool_message};
 use crabot::i18n::Lang;
 use crabot::tools::mcp::{McpServer, McpTransport};
 
@@ -132,6 +132,7 @@ fn server_card(
         lang.tr("Toggle MCP server"),
         root,
         McpEvent::ToggleMcp(index),
+        cx,
         h_flex()
             .items_center()
             .gap(px(6.0))
@@ -200,10 +201,10 @@ fn server_form(
     cx: &GpuiApp,
 ) -> Div {
     let name_key = FieldKey::McpName(index);
-    let transport_widget = super::settings_select(&SelectKey::McpTransport(index), bindings, cx)
-        .map(|select| select.h(px(27.0)).text_size(px(12.0)))
-        .map(|select| select.into_any_element())
-        .unwrap_or_else(|| div().into_any_element());
+    let transport_widget =
+        super::compact_settings_select(&SelectKey::McpTransport(index), bindings)
+            .map(|select| select.into_any_element())
+            .unwrap_or_else(|| div().into_any_element());
 
     let (transport_fields, map) = match &server.transport {
         McpTransport::Stdio { env_vars, .. } => {
@@ -264,6 +265,7 @@ fn server_form(
             Checkbox::new(("mcp-qualify", index))
                 .label(qualify_label)
                 .text_size(px(16.0))
+                .center_label()
                 .checked(server.qualify_tool_names)
                 .on_change(on_bool_message(root, move |v| {
                     settings_event_message(McpEvent::ToggleMcpQualify(index, v))

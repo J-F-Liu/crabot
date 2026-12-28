@@ -17,7 +17,7 @@ use super::{
     textarea_field, toggle_expanded, unique_name,
 };
 use crate::app_view::{AppView, Bindings, FieldKey, SelectKey};
-use crate::widgets::on_bool_message;
+use crate::widgets::{CheckboxExt as _, on_bool_message};
 use crabot::i18n::Lang;
 use crabot::tools::custom::{
     CustomTool, HttpHeader, HttpMethod, HttpRequest, ParameterType, ToolKind, ToolMode,
@@ -165,6 +165,7 @@ fn tool_card(
         lang.tr("Toggle tool"),
         root,
         CustomToolsEvent::ToggleTool(index),
+        cx,
         h_flex()
             .items_center()
             .gap(px(6.0))
@@ -217,8 +218,7 @@ fn tool_form(
 ) -> Div {
     let name_key = FieldKey::CustomToolName(index);
     let desc_key = FieldKey::CustomToolDescription(index);
-    let kind_select = super::settings_select(&SelectKey::CustomToolMode(index), bindings, cx)
-        .map(|select| select.h(px(27.0)).text_size(px(12.0)))
+    let kind_select = super::compact_settings_select(&SelectKey::CustomToolMode(index), bindings)
         .map(|select| select.into_any_element())
         .unwrap_or_else(|| div().into_any_element());
 
@@ -283,8 +283,7 @@ fn http_form(
     let body_key = FieldKey::CustomToolBody(index);
     let tpl_key = FieldKey::CustomToolResponseTemplate(index);
     let method_widget =
-        super::settings_select(&SelectKey::CustomToolHttpMethod(index), bindings, cx)
-            .map(|select| select.h(px(27.0)).text_size(px(12.0)))
+        super::compact_settings_select(&SelectKey::CustomToolHttpMethod(index), bindings)
             .map(|select| select.into_any_element())
             .unwrap_or_else(|| div().into_any_element());
 
@@ -459,13 +458,9 @@ fn param_card(
         )
     });
     let kind_widget: AnyElement = if PARAM_KINDS.contains(&kind_name(&param.kind)) {
-        super::settings_select(
-            &SelectKey::CustomToolParamKind(tool_index, index),
-            bindings,
-            cx,
-        )
-        .map(|select| select.h(px(27.0)).text_size(px(12.0)).into_any_element())
-        .unwrap_or_else(|| div().into_any_element())
+        super::compact_settings_select(&SelectKey::CustomToolParamKind(tool_index, index), bindings)
+            .map(|select| select.into_any_element())
+            .unwrap_or_else(|| div().into_any_element())
     } else {
         Label::new(kind_name(&param.kind)).into_any_element()
     };
@@ -482,6 +477,7 @@ fn param_card(
                     Checkbox::new(("param-required", (tool_index << 16) + index))
                         .label(lang.tr("required"))
                         .text_size(px(12.0))
+                        .center_label()
                         .checked(param.required)
                         .on_change(on_bool_message(root, move |v| {
                             settings_event_message(CustomToolsEvent::ToggleParamRequired(

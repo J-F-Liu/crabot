@@ -3,14 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::button::{
-    Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _,
-};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, TextAlign, WeakEntity, Window, div, px,
@@ -26,7 +24,9 @@ use crate::tools::custom::{
 };
 use crate::tools::mcp::{McpList, McpServer, McpTransport};
 use crate::views::theme::{ModeColors, active_colors, input_background};
-use crate::widgets::{PlainSelect, on_message};
+use crate::widgets::{
+    PlainFramedSelect, PlainSelect, framed_select, on_message, text_button_variant,
+};
 use crabot::i18n::Lang;
 use crabot::model::{ModelConfig, ModelList, Provider, TaskModels};
 use crabot::model_database::ModelDatabase;
@@ -844,19 +844,33 @@ pub(crate) fn settings_textarea(
     )
 }
 
+/// Framed select for a settings key. `build` customizes the inner select before
+/// the fixed-height frame wraps it.
 pub(crate) fn settings_select(
     key: &SelectKey,
     bindings: &Bindings,
-    cx: &GpuiApp,
-) -> Option<PlainSelect> {
-    let entity = bindings.select(key)?;
-    Some(
-        Select::new(&entity)
-            .w_full()
-            .bg(palette(cx).surface)
-            .rounded(px(6.0))
-            .text_size(px(16.0)),
-    )
+    height: f32,
+    build: impl FnOnce(PlainSelect) -> PlainSelect,
+) -> Option<PlainFramedSelect> {
+    let state = bindings.select(key)?;
+    let select = build(Select::new(&state).text_size(px(16.0)));
+    Some(framed_select(state, select, height))
+}
+
+/// Standard 32px settings select.
+pub(crate) fn framed_settings_select(
+    key: &SelectKey,
+    bindings: &Bindings,
+) -> Option<PlainFramedSelect> {
+    settings_select(key, bindings, 32.0, |select| select)
+}
+
+/// Compact 27px select used by card forms.
+pub(crate) fn compact_settings_select(
+    key: &SelectKey,
+    bindings: &Bindings,
+) -> Option<PlainFramedSelect> {
+    settings_select(key, bindings, 27.0, |select| select.text_size(px(12.0)))
 }
 
 /// Active palette for the settings dialog chrome.
@@ -985,11 +999,12 @@ pub(crate) fn delete_button(
     cx: &GpuiApp,
 ) -> Button {
     let c = palette(cx);
-    let custom = ButtonCustomVariant::new(cx)
-        .foreground(c.text_muted.into())
-        .hover_foreground(c.danger_text.into());
     Button::new(id)
-        .custom(custom)
+        .custom(text_button_variant(
+            cx,
+            c.text_muted.into(),
+            c.danger_text.into(),
+        ))
         .xsmall()
         .rounded(ButtonRounded::Small)
         .label("✕")
@@ -1091,19 +1106,24 @@ pub(crate) fn collapse_toggle(
     accessibility: impl Into<SharedString>,
     root: &WeakEntity<AppView>,
     event: impl Into<SettingsEvent>,
+    cx: &GpuiApp,
     content: impl IntoElement,
 ) -> Button {
+    let foreground = cx.theme().foreground;
     Button::new(id)
-        .text()
+        .custom(text_button_variant(
+            cx,
+            cx.theme().muted_foreground,
+            cx.theme().primary,
+        ))
         .small()
-        .icon(if expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        })
+        .h_auto()
+        .px(px(0.0))
+        .py(px(0.0))
+        .icon(crate::views::icons::disclosure_icon(expanded))
         .accessibility_label(accessibility)
         .on_click(settings_click(root, event))
-        .child(content)
+        .child(div().text_color(foreground).child(content))
 }
 
 /// Label + "+ Add" action with indented sub-cards beneath.
@@ -1200,6 +1220,7 @@ impl Render for SettingsDialogContent {
                 let active = state.selected_tab == tab;
                 let button = Button::new(("settings-nav", index))
                     .small()
+                    .text_size(px(13.0))
                     .accessibility_label(tab_title(tab, lang))
                     .w_full()
                     .rounded(px(6.0))

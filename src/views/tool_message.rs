@@ -8,13 +8,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
     ObjectFit, ParentElement as _, Styled as _, WeakEntity, div, img, px,
 };
 
 use super::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
+use super::icons;
 use super::search_highlight::{SearchRef, highlighted_text};
 use super::tool_view::{self, ArgRow, EditRow, TodoState};
 use crate::app::session_state::{ASK_EXTEND_SECS, AskAction, AskRequest};
@@ -778,6 +779,7 @@ pub(crate) fn tool_turn_block(
 
     let mut uid = row_key.wrapping_mul(4096);
     let tool_accent: gpui_kit::Hsla = super::theme::active_colors(cx).tool_accent.into();
+    let tool_hover: gpui_kit::Hsla = cx.theme().primary;
     for (idx, (name, args, result, ts, streaming)) in items.into_iter().enumerate() {
         let badge_label = lang.tr("Tool - {name}").replacen("{name}", name, 1);
         let badge = div()
@@ -805,15 +807,14 @@ pub(crate) fn tool_turn_block(
             .text_color(status_color);
         let tool_header =
             |badge: AnyElement, status_icon: Label, ts: &str, expanded: Option<bool>| {
-                let mut header = h_flex().w_full().gap(px(6.0)).items_center();
+                let mut header = h_flex()
+                    .w_full()
+                    .gap(px(6.0))
+                    .items_center()
+                    .text_color(tool_accent);
                 header = header.child(badge).child(status_icon);
                 if let Some(expanded) = expanded {
-                    let icon = if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    };
-                    header = header.child(Icon::from(icon).text_color(tool_accent).size(px(12.0)));
+                    header = header.child(icons::disclosure_icon(expanded));
                 }
                 header
                     .child(div().flex_1())
@@ -867,6 +868,7 @@ pub(crate) fn tool_turn_block(
         if completed {
             header = header
                 .cursor_pointer()
+                .hover(move |style| style.text_color(tool_hover))
                 .aria_label(lang.tr("Toggle tool details"))
                 .on_click(on_message(
                     root,
