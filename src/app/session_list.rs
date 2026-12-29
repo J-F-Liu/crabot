@@ -329,3 +329,14 @@ pub(crate) fn insert_listed_entry(list: &mut Vec<SessionEntry>, entry: SessionEn
         .map_or(end, |off| header + 1 + off);
     list.insert(pos, entry);
 }
+
+/// Remove a session entry and drop any month header left without sessions.
+pub(crate) fn remove_listed_entry(list: &mut Vec<SessionEntry>, id: &str) {
+    list.retain(|entry| !(entry.is_session() && entry.id == id));
+    let mut entries = std::mem::take(list).into_iter().peekable();
+    while let Some(entry) = entries.next() {
+        if !entry.is_header() || entries.peek().is_some_and(|next| next.is_session()) {
+            list.push(entry);
+        }
+    }
+}

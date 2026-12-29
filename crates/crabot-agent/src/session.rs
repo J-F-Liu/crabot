@@ -1316,6 +1316,24 @@ impl Session {
         Some(base.join(&year_month).join(format!("{}.jsonl", self.id)))
     }
 
+    /// Delete this session's JSONL file; a missing file or unavailable workspace is a no-op.
+    pub fn delete_file(&self) -> Result<(), String> {
+        let Some(path) = self.save_path() else {
+            return Ok(());
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::debug!(session = %self.id, path = %path.display(), "session file deleted");
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Failed to delete session file {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
     /// Append new `Message` lines; re-append `Meta` whenever it changed (last one wins on load).
     /// No `Tally` — use [`Session::save_with_tally`] on terminal stream events.
     pub fn save(&mut self) -> Result<(), String> {

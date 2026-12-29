@@ -14,7 +14,7 @@ use crate::app::layout::SCROLL_STEP;
 use crate::app::search::{self, SearchEvent};
 use crate::app::session_list::{
     SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
-    mark_loading, relabel_actions, restore_load_earlier,
+    mark_loading, relabel_actions, remove_listed_entry, restore_load_earlier,
 };
 use crate::app::session_state::{
     self, AskAction, SessionEvent, SpawnKind, SuccessorSpawn, TASK_DROPPED, fail_task_spawn,
@@ -23,8 +23,8 @@ use crate::app::session_tab::{SessionTab, SourceBody, prune_stale_markdown_sourc
 use crate::app::snapshot;
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
-    App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, Message, PreviewContent,
-    PromptOptions,
+    App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, DeleteSessionConfirm, Message,
+    PreviewContent, PromptOptions,
 };
 use crabot::export;
 
@@ -149,6 +149,9 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
         }
         ConversationEvent::CompactSession => {
             return compact_session(app);
+        }
+        ConversationEvent::RequestDeleteSession => {
+            request_delete_session(app);
         }
         ConversationEvent::ExportSessionHtml => {
             return export_session_html(app);
@@ -464,6 +467,11 @@ fn push_tab(app: &mut App, tab: SessionTab) -> usize {
 /// `parent` is the spawning session's id, empty for user tabs.
 pub(crate) fn new_session(app: &mut App, options: PromptOptions, parent: String) -> AppTask {
     let pos = spawn_tab(app, &options, parent);
+    activate_fresh_tab(app, pos)
+}
+
+/// Scroll a fresh tab to the top, focus its composer, and restore its options.
+fn activate_fresh_tab(app: &mut App, pos: usize) -> AppTask {
     let tab_number = app.conversation.session_tabs[pos].number;
     let options_task = app.set_viewing(pos);
 
@@ -1471,6 +1479,69 @@ fn derive_session(app: &mut App, derive: fn(&Session) -> Session, verb: &str) ->
     };
     tracing::debug!(source = %source_id, "session {verb}");
     open_session_tab(app, session)
+}
+
+/// Ask the user to confirm deleting the viewing session from disk and resetting its tab.
+fn request_delete_session(app: &mut App) {
+    let tab = app.conversation.viewing();
+    if tab.running() || tab.session.is_empty() {
+        return;
+    }
+    let title = localized_header_title(app);
+    app.overlay.delete_session = Some(DeleteSessionConfirm {
+        tab: tab.number,
+        session_id: tab.session.id.clone(),
+        title,
+    });
+}
+
+/// Delete a session's persisted file and replace its idle tab slot with a fresh empty session.
+pub(crate) fn delete_session(app: &mut App, confirm: DeleteSessionConfirm) -> AppTask {
+    let Some(pos) = app.conversation.tab_pos(confirm.tab) else {
+        return AppTask::none();
+    };
+    let tab = &app.conversation.session_tabs[pos];
+    if tab.running() || tab.session.id != confirm.session_id {
+        return AppTask::none();
+    }
+    let (workspace, session_id) = (tab.session.workspace.clone(), tab.session.id.clone());
+
+    // Delete the file first; on failure keep the session and its owed reports untouched.
+    if let Err(error) = tab.session.delete_file() {
+        tracing::warn!(session = %session_id, "failed to delete session: {error}");
+        let lang = app.settings.language;
+        return show_message_dialog(
+            rfd::MessageLevel::Error,
+            lang.tr("Delete session failed"),
+            &error,
+        );
+    }
+    tracing::debug!(tab = confirm.tab, session = %session_id, "session deleted");
+    let was_viewing = pos == app.conversation.viewing;
+    let options = if was_viewing {
+        app.new_tab_options()
+    } else {
+        app.committed_options(pos)
+    };
+    // The old slot may still owe its parent a task report.
+    let confirm_front_changed = session_state::cancel_pending_task(app, confirm.tab);
+    crabot::snapshot::cleanup(&workspace, &session_id);
+    // Resolve leftover ACP feeds so their handlers cannot hang.
+    crate::acp::end_session(&session_id, false, Some("session deleted".into()));
+    app.conversation
+        .pending_ask_queue
+        .retain(|&n| n != confirm.tab);
+    update_session_lists(app, &workspace, |list| {
+        remove_listed_entry(list, &session_id)
+    });
+
+    app.conversation.session_tabs[pos] = SessionTab::new(confirm.tab, &options);
+    let base_task = if was_viewing {
+        activate_fresh_tab(app, pos)
+    } else {
+        AppTask::none()
+    };
+    session_state::subtask_confirm_followup(app, base_task, confirm_front_changed)
 }
 
 /// Delete a dialog and the history turns it owns, then repair tab UI state.

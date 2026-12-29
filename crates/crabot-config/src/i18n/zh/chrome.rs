@@ -30,6 +30,11 @@ pub static TABLE: &[(&str, &str)] = &[
         "Delete turns after the ask response in \"{}\"? The ask call and response are kept. This cannot be undone.",
         "删除“{}”中 ask 响应之后的轮次？ask 调用和响应会保留。此操作无法撤销。",
     ),
+    (
+        "Delete session \"{}\" and its saved history? The current tab will show a new empty session. This cannot be undone.",
+        "删除会话“{}”及其已保存的历史记录？当前标签页将显示为新的空会话。此操作无法撤销。",
+    ),
+    ("Delete session failed", "删除会话失败"),
     ("Stop Subtask", "停止子任务"),
     ("Subtask: {}", "子任务：{}"),
     ("Return \"{}\" to {}?", "是否返回“{}”结果给 {}？"),

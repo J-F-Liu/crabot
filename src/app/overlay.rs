@@ -119,6 +119,13 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
                 return crate::app::conversation::delete_dialog(app, confirm.tab, confirm.index);
             }
         }
+        OverlayEvent::DeleteSessionConfirm(confirmed) => {
+            if let Some(confirm) = app.overlay.delete_session.take()
+                && confirmed
+            {
+                return crate::app::conversation::delete_session(app, confirm);
+            }
+        }
         OverlayEvent::SubtaskConfirm { id, report } => {
             return crate::app::session_state::answer_subtask_confirm(app, id, report);
         }

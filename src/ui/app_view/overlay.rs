@@ -62,6 +62,8 @@ impl OverlayCoordinator {
                 Some(modal::revert_all_spec(lang))
             } else if let Some(confirm) = &app.overlay.delete_dialog {
                 Some(modal::delete_dialog_spec(confirm, lang))
+            } else if let Some(confirm) = &app.overlay.delete_session {
+                Some(modal::delete_session_spec(confirm, lang))
             } else {
                 app.overlay
                     .subtask_confirms

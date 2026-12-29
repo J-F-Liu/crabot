@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use crate::app::session_state::USER_CANCELLED_TASK;
-use crate::app::{DeleteDialogConfirm, OverlayEvent, SubtaskConfirm, SubtaskConfirmKind};
+use crate::app::{
+    DeleteDialogConfirm, DeleteSessionConfirm, OverlayEvent, SubtaskConfirm, SubtaskConfirmKind,
+};
 use crabot::i18n::Lang;
 use crabot::session::first_line_label;
 
@@ -20,6 +22,7 @@ pub(crate) enum ModalKind {
     Workspace,
     RevertAll,
     DeleteDialog,
+    DeleteSession,
     SubtaskConfirm(u64),
 }
 
@@ -82,6 +85,24 @@ pub(crate) fn delete_dialog_spec(confirm: &DeleteDialogConfirm, lang: Lang) -> M
         ok_danger: true,
         ok_event: OverlayEvent::DeleteDialogConfirm(true),
         cancel_event: OverlayEvent::DeleteDialogConfirm(false),
+    }
+}
+
+pub(crate) fn delete_session_spec(confirm: &DeleteSessionConfirm, lang: Lang) -> ModalSpec {
+    let title = first_line_label(&confirm.title, DELETE_TITLE_CHARS);
+    ModalSpec {
+        kind: ModalKind::DeleteSession,
+        title: lang.tr("Delete session").to_string(),
+        body: lang
+            .tr(
+                "Delete session \"{}\" and its saved history? The current tab will show a new empty session. This cannot be undone.",
+            )
+            .replace("{}", &title),
+        ok_label: lang.tr("Delete").to_string(),
+        cancel_label: lang.tr("Cancel").to_string(),
+        ok_danger: true,
+        ok_event: OverlayEvent::DeleteSessionConfirm(true),
+        cancel_event: OverlayEvent::DeleteSessionConfirm(false),
     }
 }
 

@@ -29,6 +29,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("Clone session", "克隆会话"),
     ("Compact session", "压缩会话"),
     ("Export as HTML", "导出为 HTML"),
+    ("Delete session", "删除会话"),
     ("Discard pending prompt", "撤销待发送的提示"),
     ("Model: {model_id}", "模型：{model_id}"),
     ("Spawned from {}", "由 {} 派生"),

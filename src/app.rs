@@ -422,6 +422,16 @@ pub(crate) struct DeleteDialogConfirm {
     pub(crate) ask: bool,
 }
 
+/// Pending confirmation for deleting a tab's session and resetting the tab.
+pub(crate) struct DeleteSessionConfirm {
+    /// Owning tab number captured when the modal opened.
+    pub(crate) tab: usize,
+    /// Session id captured when the modal opened; stale confirmations are ignored.
+    pub(crate) session_id: String,
+    /// Session title shown in the confirmation body.
+    pub(crate) title: String,
+}
+
 /// Overlays: empty-workspace confirmation, revert-all/delete/subtask confirms, update banner.
 pub(crate) struct OverlayState {
     pub(crate) show_workspace_dialog: bool,
@@ -432,6 +442,8 @@ pub(crate) struct OverlayState {
     pub(crate) revert_all_tab: usize,
     /// Pending dialog deletion confirmation.
     pub(crate) delete_dialog: Option<DeleteDialogConfirm>,
+    /// Pending session deletion confirmation.
+    pub(crate) delete_session: Option<DeleteSessionConfirm>,
     /// Pending subtask report confirmations, oldest first.
     pub(crate) subtask_confirms: VecDeque<SubtaskConfirm>,
     /// Monotonic id source for queued confirmations.
@@ -588,6 +600,8 @@ pub(crate) enum ConversationEvent {
     CloneSession,
     /// Compact the viewing session into a new tab.
     CompactSession,
+    /// Open the delete confirmation for the viewing session.
+    RequestDeleteSession,
     AskAction(session_state::AskAction),
     /// A session-streaming event tagged with the tab number that owns the stream.
     SessionEvent(usize, session_state::SessionEvent),
@@ -642,6 +656,8 @@ pub(crate) enum OverlayEvent {
     RevertAllConfirm(bool),
     /// User answered the dialog deletion confirmation.
     DeleteDialogConfirm(bool),
+    /// User answered the session deletion confirmation.
+    DeleteSessionConfirm(bool),
     /// User answered a subtask report confirmation.
     SubtaskConfirm {
         /// Confirmation id from the modal that was answered.
@@ -822,6 +838,7 @@ impl App {
                 show_revert_all_confirm: false,
                 revert_all_tab: 0,
                 delete_dialog: None,
+                delete_session: None,
                 subtask_confirms: VecDeque::new(),
                 next_subtask_confirm_id: 0,
                 update_available,

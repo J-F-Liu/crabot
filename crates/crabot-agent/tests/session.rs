@@ -515,6 +515,38 @@ fn delete_dialog_rewrites_owned_history() {
 }
 
 #[test]
+fn delete_file_removes_only_saved_jsonl() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    session.finalize_identity();
+
+    // A session that was never saved has no file; deleting is a no-op.
+    let unsaved_path = session.save_path().unwrap();
+    session.delete_file().expect("unsaved delete is ok");
+    assert!(!unsaved_path.exists());
+
+    session.push_message(ChatMessage::user("prompt"));
+    session.save().expect("save session");
+    let path = session.save_path().unwrap();
+    assert!(path.is_file());
+
+    let mut other = Session::new();
+    other.id = format!("{}0", session.id);
+    other.workspace = ws;
+    other.save().expect("save other session");
+    let other_path = other.save_path().unwrap();
+    assert_ne!(path, other_path);
+
+    session.delete_file().expect("delete saved session");
+    assert!(!path.exists());
+    assert!(other_path.is_file(), "other session file must remain");
+
+    // Deleting an already-removed file is idempotent.
+    session.delete_file().expect("repeat delete is ok");
+}
+
+#[test]
 fn delete_ask_dialog_keeps_exchange() {
     let (_tmp, ws) = temp_workspace();
     let mut session = Session::new();

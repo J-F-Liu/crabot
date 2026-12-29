@@ -69,6 +69,7 @@ pub(crate) fn session_header_block(
 
     let idle = !conversation.viewing_is_streaming();
     let has_reply = tab.session.has_reply();
+    let can_delete_session = idle && !tab.session.is_empty();
     let menu_items = [
         (
             lang.tr("Copy title").to_string(),
@@ -115,7 +116,15 @@ pub(crate) fn session_header_block(
                     .on_click(on_message(&menu_root, Message::Conversation(event.clone())));
                 menu = menu.item(item);
             }
-            menu
+            menu.separator().item(
+                PopupMenuItem::new(lang.tr("Delete session").to_string())
+                    .danger()
+                    .disabled(!can_delete_session)
+                    .on_click(on_message(
+                        &menu_root,
+                        Message::Conversation(ConversationEvent::RequestDeleteSession),
+                    )),
+            )
         },
     );
 
