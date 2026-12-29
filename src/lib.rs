@@ -4,7 +4,8 @@
 // The GUI-free agent core lives in its own crate so tests and examples build
 // without the GUI stack; re-exported here to keep the legacy module paths.
 pub use crabot_agent::{
-    chat, event, export, llm, math, prompt, search, session, snapshot, tool_view, user, workspace,
+    chat, event, export, llm, math, prompt, search, session, snapshot, system, tool_view, user,
+    workspace,
 };
 
 // The config schema lives in its own crate so the console checker builds

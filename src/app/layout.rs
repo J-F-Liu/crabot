@@ -1,7 +1,76 @@
+use crate::app::search::{self, SearchEvent};
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{App, LayoutEvent, MIN_PANE_WIDTH};
 use crate::app::{attention, conversation};
-use crate::views;
+
+/// Keyboard scroll step for page-up/page-down (px).
+pub(crate) const SCROLL_STEP: f32 = 40.0;
+
+/// Identifies a collapsible right-pane section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneSection {
+    ContextWindow,
+    TokenUsage,
+    CalledTools,
+    Processes,
+    TaskQueue,
+    AccessedFiles,
+    ModifiedFiles,
+}
+
+/// Expand/collapse state of the right-pane sections, shared across all
+/// session tabs so switching sessions keeps the current layout.
+#[derive(Debug)]
+pub(crate) struct PaneSections {
+    pub(crate) context_window: bool,
+    pub(crate) token_usage: bool,
+    pub(crate) called_tools: bool,
+    pub(crate) processes: bool,
+    pub(crate) task_queue: bool,
+    pub(crate) accessed_files: bool,
+    pub(crate) modified_files: bool,
+}
+
+impl Default for PaneSections {
+    fn default() -> Self {
+        Self {
+            context_window: true,
+            token_usage: true,
+            called_tools: true,
+            processes: true,
+            task_queue: true,
+            accessed_files: true,
+            modified_files: true,
+        }
+    }
+}
+
+/// Right-pane headers scrolled past the top, mirrored as pinned summaries.
+#[derive(Default)]
+pub(crate) struct PanePinned {
+    context_window: bool,
+    token_usage: bool,
+}
+
+impl PanePinned {
+    /// Whether `section` is pinned.
+    pub(crate) fn pinned(&self, section: PaneSection) -> bool {
+        match section {
+            PaneSection::ContextWindow => self.context_window,
+            PaneSection::TokenUsage => self.token_usage,
+            _ => false,
+        }
+    }
+
+    /// Pin or unpin a section.
+    pub(crate) fn set(&mut self, section: PaneSection, pinned: bool) {
+        match section {
+            PaneSection::ContextWindow => self.context_window = pinned,
+            PaneSection::TokenUsage => self.token_usage = pinned,
+            _ => {}
+        }
+    }
+}
 
 /// Update application layout and global input state.
 pub(crate) fn update(app: &mut App, event: LayoutEvent) -> AppTask {
@@ -65,7 +134,7 @@ fn escape(app: &mut App) -> AppTask {
         // Reuse the search-bar close path to keep the current match in view.
         let tab_number = app.conversation.viewing_tab_number();
         let tab = app.conversation.viewing_mut();
-        views::search_bar::update_on(views::SearchEvent::ToggleSearch, tab, tab_number)
+        search::update_on(SearchEvent::ToggleSearch, tab, tab_number)
     } else if !app.conversation.viewing().markdown_source_turns.is_empty() {
         conversation::set_markdown_source(app, None)
     } else {

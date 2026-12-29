@@ -1,6 +1,6 @@
 use crate::app::task::AppTask;
+use crate::app::update::{self, UpdateDownloadState};
 use crate::app::{App, Message, OverlayEvent};
-use crate::views::update::{self, UpdateDownloadState};
 
 pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
     match event {

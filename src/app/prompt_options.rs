@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crabot::HashSetExt;
 use crabot::model::ModelList;
+use crabot::prompt::PromptSettings;
 use crabot::session::{Session, SessionOptions};
 use crabot::user::WorkMode;
 
@@ -49,6 +50,23 @@ pub(crate) struct PromptOptions {
 }
 
 impl PromptOptions {
+    /// Prompt-section settings consumed by `crabot::prompt` assembly.
+    pub(crate) fn prompt_settings(&self) -> PromptSettings<'_> {
+        PromptSettings {
+            selected_preamble: &self.selected_preamble,
+            preamble_enabled: self.preamble_enabled,
+            skills_enabled: self.skills_enabled,
+            selected_skills: &self.selected_skills,
+            workspace_enabled: self.workspace_enabled,
+            workspace: &self.workspace,
+            agents_md: &self.agents_md,
+            agents_md_enabled: self.agents_md_enabled,
+            date_enabled: self.date_enabled,
+            workmode_enabled: self.workmode_enabled,
+            enabled_mcp_servers: &self.enabled_mcp_servers,
+        }
+    }
+
     /// This session's workspace when it still exists, else `fallback`.
     pub(crate) fn workspace_or(&self, fallback: &Path) -> PathBuf {
         if self.workspace.is_dir() {
@@ -207,7 +225,7 @@ impl App {
         let mut options =
             PromptOptions::from_session(&tab.session, &self.models, &self.tools, agents_md);
         // Drop skill files that vanished since the session was recorded.
-        crate::system::retain_available_skills(
+        crabot::system::retain_available_skills(
             &self.prompt.skills_options,
             &mut options.selected_skills,
         );
@@ -250,7 +268,7 @@ impl App {
             crate::app::prompt::restore_workspace(self, workspace)
         } else if workspace == self.prompt.workspace.1 {
             // Refresh AGENTS.md without changing its toggle.
-            crate::system::scan_workspace_content(workspace, None)
+            crate::app::prompt::scan_workspace_content(workspace, None)
         } else {
             AppTask::none()
         };

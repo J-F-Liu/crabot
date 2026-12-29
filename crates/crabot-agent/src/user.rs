@@ -7,6 +7,11 @@ use std::sync::LazyLock;
 
 use crate::i18n::Lang;
 
+/// Bundled work-mode instructions injected into the system prompt.
+pub fn workmode_instructions() -> &'static str {
+    include_str!("../assets/workmode.md")
+}
+
 /// A work mode parsed from the bundled `assets/workmode.md` at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkMode {
@@ -17,7 +22,7 @@ impl WorkMode {
     /// All work modes extracted from the embedded `workmode.md`.
     pub fn all() -> &'static [WorkMode] {
         static MODES: LazyLock<Vec<WorkMode>> = LazyLock::new(|| {
-            let content = include_str!("../assets/workmode.md");
+            let content = workmode_instructions();
             // Match: ## {Name} Mode (`work-mode: {tag}`)
             let re = Regex::new(r"## (\w+) Mode \(`work-mode: \w+`\)").unwrap();
             re.captures_iter(content)

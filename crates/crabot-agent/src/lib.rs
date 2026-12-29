@@ -1,5 +1,6 @@
 //! Headless agent core: conversation view-model, session persistence, prompt
-//! assembly, workspace snapshots, and the LLM tool-calling loop.
+//! assembly (`prompt`), system-/user-prompt sections, workspace snapshots,
+//! and the LLM tool-calling loop.
 //!
 //! This crate is free of the GUI stack; the root `crabot` package re-exports
 //! its modules under `crabot::*` so legacy paths keep working.
@@ -18,6 +19,7 @@ pub mod prompt;
 pub mod search;
 pub mod session;
 pub mod snapshot;
+pub mod system;
 pub mod tool_view;
 pub mod user;
 pub mod workspace;

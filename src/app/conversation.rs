@@ -1,6 +1,7 @@
 use crabot::HashSetExt;
-use crabot::chat::{Turn, TurnBody, markdown_to_plain};
+use crabot::chat::{Dialog, Turn, TurnBody, markdown_to_plain};
 use crabot::event::AgentEvent;
+use crabot::i18n::Lang;
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
 use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserAttachment, UserPrompt, WorkMode};
@@ -9,6 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::app::layout::SCROLL_STEP;
+use crate::app::search::{self, SearchEvent};
+use crate::app::session_list::{
+    SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
+    mark_loading, relabel_actions, restore_load_earlier,
+};
 use crate::app::session_state::{
     self, AskAction, SessionEvent, SpawnKind, SuccessorSpawn, TASK_DROPPED, fail_task_spawn,
 };
@@ -19,14 +26,34 @@ use crate::app::{
     App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, Message, PreviewContent,
     PromptOptions,
 };
-use crate::system;
-use crate::views::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
-use crate::views::export;
-use crate::views::session_list::{
-    SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
-    mark_loading, relabel_actions, restore_load_earlier,
-};
-use crate::views::{self, SCROLL_STEP};
+use crabot::export;
+
+/// Largest on-screen attachment preview width (px); decoded at twice this size on HiDPI.
+pub(crate) const PREVIEW_MAX_WIDTH: f32 = 480.0;
+/// Largest on-screen attachment preview height (px); decoded at twice this size on HiDPI.
+pub(crate) const PREVIEW_MAX_HEIGHT: f32 = 360.0;
+
+/// Dialog header title with a localized `Dialog N` fallback.
+pub(crate) fn dialog_header_title(dialog: &Dialog, index: usize, lang: Lang) -> String {
+    if dialog.title.is_empty() {
+        lang.tr("Dialog {}")
+            .replacen("{}", &(index + 1).to_string(), 1)
+    } else {
+        dialog.display_title(index)
+    }
+}
+
+/// Index of the dialog containing the global flat turn index `flat_turn`.
+pub(crate) fn dialog_index_for_flat_turn(session: &Session, flat_turn: usize) -> Option<usize> {
+    let mut base = 0usize;
+    for (di, dialog) in session.dialogs.iter().enumerate() {
+        if flat_turn >= base && flat_turn < base + dialog.turns.len() {
+            return Some(di);
+        }
+        base += dialog.turns.len();
+    }
+    None
+}
 
 /// Outcome of an HTML export attempt.
 #[derive(Debug, Clone)]
@@ -278,7 +305,7 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
                 return AppTask::none();
             }
             let dialog = &tab.session.dialogs[index];
-            let title = views::dialog_header_title(dialog, index, lang);
+            let title = dialog_header_title(dialog, index, lang);
             let ask = tab.session.dialog_is_ask(index);
             app.overlay.delete_dialog = Some(DeleteDialogConfirm {
                 tab: tab.number,
@@ -866,7 +893,7 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
     }
     // Compose from the spawned session's options, not the live pane's.
     let system_prompt = preamble.as_deref().map(|preamble| {
-        system::compose(
+        super::prompt::compose_system_prompt(
             &app.prompt,
             &options,
             Some(preamble),
@@ -878,10 +905,10 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
 }
 
 /// Handle search-bar events on the viewing tab.
-fn search_event(app: &mut App, event: crate::views::SearchEvent) -> AppTask {
+fn search_event(app: &mut App, event: SearchEvent) -> AppTask {
     let tab_number = app.conversation.viewing_tab_number();
     let tab = app.conversation.viewing_mut();
-    views::search_bar::update_on(event, tab, tab_number)
+    search::update_on(event, tab, tab_number)
 }
 
 // ── send / resend ──────────────────────────────────────────────────
@@ -1542,7 +1569,7 @@ fn start_dialog(
     // Needs `&app`, so build it before re-borrowing the tab below.
     let system_prompt = match system_prompt_override {
         Some(override_prompt) => override_prompt,
-        None => system::build(&app.prompt, options, &app.tools.tool_registry),
+        None => super::prompt::build_system_prompt(&app.prompt, options, &app.tools.tool_registry),
     };
 
     // Re-borrow for the remaining setup.

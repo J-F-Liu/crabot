@@ -1,38 +1,20 @@
-//! System prompt assembly, section identifiers, and prompt file options.
+//! Overall prompt settings and assembly: joins the enabled sections into one
+//! system prompt, falling back to a minimal default when none contributes.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::tools::{ToolRegistry, convert_path_to_unix_style};
+use crate::system;
+use crate::tools::ToolRegistry;
+
+// Keep the legacy `prompt::*` paths working for callers of the moved helpers.
+pub use crate::system::{
+    AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE, WORKSPACE_TREE, current_date,
+    load_agents_md, load_prompt_file, load_prompt_files,
+};
 
 /// Minimal prompt used when no section contributes any text.
 const DEFAULT_PROMPT: &str = "You are a helpful software engineer assistant.";
-
-pub const PREAMBLE: &str = "Preamble";
-pub const SKILLS: &str = "Skills";
-pub const WORKSPACE: &str = "Workspace";
-pub const AGENTS_MD: &str = "AGENTS.md";
-pub const WORKSPACE_TREE: &str = "Workspace tree";
-pub const DATE: &str = "Date";
-
-/// A picker entry for a workspace or a markdown file section (preamble / skill).
-#[derive(Debug, Clone)]
-pub struct FilepathEntry {
-    pub display: String,
-    pub path: PathBuf,
-}
-
-impl std::fmt::Display for FilepathEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.display)
-    }
-}
-
-impl PartialEq for FilepathEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
-    }
-}
 
 /// Prompt-section settings consumed by [`build`] and [`compose`].
 #[derive(Debug, Clone, Copy)]
@@ -71,7 +53,7 @@ pub fn build(
 ) -> String {
     let preamble = settings
         .preamble_enabled
-        .then(|| load_prompt_file(preamble_options, settings.selected_preamble));
+        .then(|| system::load_prompt_file(preamble_options, settings.selected_preamble));
     compose(
         settings,
         preamble.as_deref(),
@@ -97,12 +79,12 @@ pub fn compose(
         push_section(&mut prompt, content);
     }
     if settings.workmode_enabled {
-        push_section(&mut prompt, include_str!("../assets/workmode.md"));
+        push_section(&mut prompt, crate::user::workmode_instructions());
     }
     if settings.skills_enabled {
         push_section(
             &mut prompt,
-            &load_prompt_files(skills_options, settings.selected_skills),
+            &system::load_prompt_files(skills_options, settings.selected_skills),
         );
     }
     // Enabled MCP servers inject their usage guidance into the prompt.
@@ -111,15 +93,18 @@ pub fn compose(
             push_section(&mut prompt, &server.prompt);
         }
     }
-    if settings.workspace_enabled && settings.workspace.is_dir() {
-        let path = convert_path_to_unix_style(settings.workspace);
-        push_section(&mut prompt, &format!("Current Workspace: {path}"));
+    if settings.workspace_enabled
+        && let Some(line) = system::workspace_line(settings.workspace)
+    {
+        push_section(&mut prompt, &line);
     }
     if settings.agents_md_enabled {
         push_section(&mut prompt, settings.agents_md);
     }
-    if settings.date_enabled && !date.is_empty() {
-        push_section(&mut prompt, &format!("Current Date: {date}"));
+    if settings.date_enabled
+        && let Some(line) = system::date_line(date)
+    {
+        push_section(&mut prompt, &line);
     }
     with_default(prompt)
 }
@@ -140,57 +125,4 @@ fn push_section(prompt: &mut String, content: &str) {
         prompt.push_str(content);
         prompt.push('\n');
     }
-}
-
-/// Today's local date in the format shown in the Date field.
-pub fn current_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// Read `AGENTS.md` from the workspace root, returning (exists, content).
-pub fn load_agents_md(workspace: &Path) -> (bool, String) {
-    if !workspace.as_os_str().is_empty() {
-        let path = workspace.join("AGENTS.md");
-        if path.is_file() {
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            return (true, content);
-        }
-    }
-    (false, String::new())
-}
-
-/// Read a prompt file from disk by looking up the display name in the options.
-/// Missing files or empty selections yield an empty string.
-pub fn load_prompt_file(options: &[FilepathEntry], selected: &str) -> String {
-    options
-        .iter()
-        .find(|e| e.display == selected)
-        .and_then(|e| {
-            std::fs::read_to_string(&e.path)
-                .inspect_err(|err| {
-                    tracing::warn!("Failed to read prompt file {}: {err}", e.path.display());
-                })
-                .ok()
-        })
-        .unwrap_or_default()
-}
-
-/// Read each selected file in order, separating non-empty contents by a blank line.
-pub fn load_prompt_files(options: &[FilepathEntry], selected: &[String]) -> String {
-    let mut joined = String::new();
-    for name in selected {
-        let content = load_prompt_file(options, name);
-        if content.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() {
-            if joined.ends_with('\n') {
-                joined.push('\n');
-            } else {
-                joined.push_str("\n\n");
-            }
-        }
-        joined.push_str(&content);
-    }
-    joined
 }

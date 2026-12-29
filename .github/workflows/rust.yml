@@ -42,3 +42,5 @@ jobs:
         cargo test -p crabot-tools
         cargo test -p crabot-config
         cargo test -p crabot-agent --all-features
+    - name: Test app domain state
+      run: cargo test -p crabot --bin crabot

@@ -1,12 +1,18 @@
 use std::path::{Path, PathBuf};
 
+use crabot::system::{
+    FilepathEntry, PREAMBLE, SKILLS, WORKSPACE, WORKSPACE_TREE, build_workspace_options,
+    retain_available_skills,
+};
+use crabot::tools::ToolRegistry;
 use crabot::user::{AttachmentKind, UserPrompt, add_attachments, validate_attachments};
 use crabot::workspace;
 
 use crate::app::conversation::{ensure_current_listed, refresh_session_list};
 use crate::app::task::AppTask;
-use crate::app::{App, Message, PromptEvent, PromptMenu};
-use crate::system;
+use crate::app::{
+    App, ConversationEvent, Message, PromptEvent, PromptMenu, PromptOptions, PromptWorkspaceState,
+};
 
 /// File types offered by the attachment picker's text filter.
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -29,10 +35,10 @@ fn attachment_dialog(kind: AttachmentKind, title: &str) -> rfd::AsyncFileDialog 
 pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
     match event {
         PromptEvent::ToggleEnabled(name, enabled) => match name {
-            system::WORKSPACE => app.prompt.workspace.0 = enabled,
-            system::WORKSPACE_TREE => app.prompt.files.enabled = enabled,
-            system::PREAMBLE => app.prompt.preamble_enabled = enabled,
-            system::SKILLS => app.prompt.skills_enabled = enabled,
+            WORKSPACE => app.prompt.workspace.0 = enabled,
+            WORKSPACE_TREE => app.prompt.files.enabled = enabled,
+            PREAMBLE => app.prompt.preamble_enabled = enabled,
+            SKILLS => app.prompt.skills_enabled = enabled,
             _ => {
                 if let Some(field) = app.prompt.get_mut(name) {
                     field.0 = enabled;
@@ -40,7 +46,7 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
             }
         },
         PromptEvent::ToggleExpanded(name) => {
-            if name == system::WORKSPACE_TREE {
+            if name == WORKSPACE_TREE {
                 app.prompt.files.expanded = !app.prompt.files.expanded;
                 if app.prompt.files.expanded {
                     // Fetch a fresh tree each time the pane is expanded.
@@ -75,7 +81,7 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
             app.prompt.selected_preamble = entry.display;
         }
         PromptEvent::RefreshPreambleOptions => {
-            app.prompt.preamble_options = system::build_md_file_options("preamble");
+            app.prompt.preamble_options = build_md_file_options("preamble");
         }
         PromptEvent::ToggleSkill(name, enabled) => {
             let skills = &mut app.prompt.selected_skills;
@@ -248,8 +254,8 @@ pub(crate) fn validate_candidates(
 
 /// Rescan skill picker options on open and drop vanished live selections.
 fn refresh_skills_options(app: &mut App) {
-    let available = system::build_md_file_options("skills");
-    system::retain_available_skills(&available, &mut app.prompt.selected_skills);
+    let available = build_md_file_options("skills");
+    retain_available_skills(&available, &mut app.prompt.selected_skills);
     app.prompt.skills_options = available;
 }
 
@@ -276,8 +282,7 @@ pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> AppTask {
     app.save_settings();
 
     // The tree and AGENTS.md are scanned off the UI thread.
-    system::scan_workspace_content(path.clone(), Some(preferred))
-        .chain(session_list_task(app, path, false))
+    scan_workspace_content(path.clone(), Some(preferred)).chain(session_list_task(app, path, false))
 }
 
 /// Make `path` the current prompt workspace: restore its AGENTS.md preference
@@ -298,13 +303,94 @@ fn switch_workspace(app: &mut App, path: &Path) -> bool {
 fn set_workspace_path(app: &mut App, path: &Path) {
     app.prompt.workspace.1 = path.to_path_buf();
     app.prompt.files.tree.clear();
-    app.prompt.workspace_options = system::build_workspace_options(&app.settings.recent_workspaces);
+    app.prompt.workspace_options = build_workspace_options(&app.settings.recent_workspaces);
 }
 
 /// Switch the pane to a tab's workspace without touching its AGENTS.md toggle.
 pub(crate) fn restore_workspace(app: &mut App, path: PathBuf) -> AppTask {
     set_workspace_path(app, &path);
-    system::scan_workspace_content(path.clone(), None).chain(session_list_task(app, path, true))
+    scan_workspace_content(path.clone(), None).chain(session_list_task(app, path, true))
+}
+
+/// Build picker options for a prompt file directory under the config dir.
+pub(crate) fn build_md_file_options(subdir: &str) -> Vec<FilepathEntry> {
+    crabot::system::build_md_file_options(&crabot::setup::config_dir().join(subdir))
+}
+
+/// Build the configured system prompt for `options`.
+pub(crate) fn build_system_prompt(
+    state: &PromptWorkspaceState,
+    options: &PromptOptions,
+    registry: &ToolRegistry,
+) -> String {
+    crabot::prompt::build(
+        &options.prompt_settings(),
+        &state.preamble_options,
+        &state.skills_options,
+        &state.date.1,
+        registry,
+    )
+}
+
+/// Like [`build_system_prompt`], but with a caller-provided preamble (`None` omits it).
+pub(crate) fn compose_system_prompt(
+    state: &PromptWorkspaceState,
+    options: &PromptOptions,
+    preamble: Option<&str>,
+    registry: &ToolRegistry,
+) -> String {
+    crabot::prompt::compose(
+        &options.prompt_settings(),
+        preamble,
+        &state.skills_options,
+        &state.date.1,
+        registry,
+    )
+}
+
+impl PromptWorkspaceState {
+    /// Refresh the Date field after a date rollover.
+    pub(crate) fn refresh_date(&mut self) {
+        let today = crabot::system::current_date();
+        if self.date.1 != today {
+            self.date.1 = today;
+        }
+    }
+}
+
+/// Result of an off-thread workspace scan: AGENTS.md presence and content.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceScan {
+    pub(crate) workspace: PathBuf,
+    pub(crate) agents_md_exists: bool,
+    pub(crate) agents_md_content: String,
+    /// When set (workspace switch), AGENTS.md is enabled only while the file
+    /// exists; `None` (tab restore) leaves the toggle to the caller.
+    pub(crate) agents_md_preferred: Option<bool>,
+}
+
+/// Scan AGENTS.md off the UI thread; the result is applied to the prompt
+/// state via `WorkspaceContentReady` when it lands.
+pub(crate) fn scan_workspace_content(
+    workspace: PathBuf,
+    agents_md_preferred: Option<bool>,
+) -> AppTask {
+    AppTask::perform(
+        async move {
+            let path = workspace.clone();
+            let (agents_md_exists, agents_md_content) =
+                tokio::task::spawn_blocking(move || crabot::system::load_agents_md(&path))
+                    .await
+                    .unwrap_or_default();
+            WorkspaceScan {
+                workspace,
+                agents_md_exists,
+                agents_md_content,
+                agents_md_preferred,
+            }
+        },
+        |scan| Message::Conversation(ConversationEvent::WorkspaceContentReady(Box::new(scan))),
+    )
 }
 
 /// Show `path`'s sessions: cached entries when `reuse_cache` and present,

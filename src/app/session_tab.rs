@@ -3,10 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::app::prompt_options::PromptOptions;
+use crate::app::search::SearchState;
 use crate::app::session_state::SessionState;
 use crate::llm::DialogPhase;
 use crate::tools::todo::{self, TodoList};
-use crate::views::search_bar::SearchState;
 use crabot::chat::{TextContent, TurnBody};
 use crabot::session::Session;
 

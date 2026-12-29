@@ -1,22 +1,35 @@
 use std::collections::HashSet;
 
-use crate::app::task::{AppTask, InputFocus, UiCommand};
-use crate::app::{App, Message, ModelSettingsEvent, session_state, tool_state};
-use crate::tools;
-use crate::views::model_config;
-use crate::views::session_list::relabel_actions;
-use crate::views::settings::{
-    self, SettingsTab,
+use crate::app::model_config;
+use crate::app::session_list::relabel_actions;
+use crate::app::settings::{
     about::{AboutEvent, HOMEPAGE, UpdateCheck},
     ai_models::ModelsEvent,
     builtin_tools::BuiltinToolsEvent,
     custom_tools::CustomToolsEvent,
     mcp_servers::McpEvent,
     prompt_recipes::RecipesEvent,
+    state::SettingsState,
     tool_playground::PlaygroundEvent,
+    types::{SettingsEvent, SettingsTab},
 };
-use crate::views::update;
-use crate::views::{SettingsEvent, SettingsState};
+use crate::app::task::{AppTask, InputFocus, UiCommand};
+use crate::app::update;
+use crate::app::{App, Message, ModelSettingsEvent, session_state, tool_state};
+use crate::tools;
+
+pub(crate) mod about;
+pub(crate) mod ai_models;
+pub(crate) mod builtin_tools;
+pub(crate) mod custom_tools;
+pub(crate) mod mcp_servers;
+pub(crate) mod prompt_recipes;
+mod row_uids;
+pub(crate) mod state;
+pub(crate) mod tool_playground;
+pub(crate) mod types;
+
+pub(crate) use row_uids::RowUidMap;
 
 /// Open the settings dialog, loading working copies of all state.
 pub(crate) fn open_settings(app: &mut App) -> AppTask {
@@ -29,9 +42,10 @@ pub(crate) fn open_settings(app: &mut App) -> AppTask {
     app.settings_dialog.load_builtin_tools(&app.settings);
     app.settings_dialog.select_first_provider();
     if app.settings_dialog.selected_tab == SettingsTab::ToolPlayground {
-        app.settings_dialog.load_playground_tools(
-            settings::tool_playground::build_playground_tools(&app.tools.tool_registry),
-        );
+        app.settings_dialog
+            .load_playground_tools(tool_playground::build_playground_tools(
+                &app.tools.tool_registry,
+            ));
     }
     // Load About tab state.
     app.settings_dialog.auto_check_updates = app.settings.auto_check_updates;
@@ -167,7 +181,7 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> AppTask {
             app.settings_dialog.update(event);
             if tab == SettingsTab::ToolPlayground {
                 app.settings_dialog.refresh_playground_tools(
-                    settings::tool_playground::build_playground_tools(&app.tools.tool_registry),
+                    tool_playground::build_playground_tools(&app.tools.tool_registry),
                 );
             }
         }
@@ -242,7 +256,7 @@ fn execute_playground_tool(app: &mut App, event: SettingsEvent) -> AppTask {
     app.settings_dialog.update(event);
 
     let generation = app.settings_dialog.playground_generation;
-    let args = settings::tool_playground::build_params_json(&info.schema_raw, &param_values);
+    let args = tool_playground::build_params_json(&info.schema_raw, &param_values);
     let workspace = app.prompt.workspace.1.clone();
     let cancel = app.settings_dialog.playground_cancel.clone();
     let is_todo = info.name == "todo";

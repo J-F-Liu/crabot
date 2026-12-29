@@ -12,32 +12,36 @@ use std::time::{Duration, Instant};
 use crabot::model::{self, ModelConfig, ModelList};
 use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, ThemePreset};
 use crabot::setup;
+use crabot::system::{self, FilepathEntry};
 use crabot::tools;
 use crabot::user::{AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 
-use crate::system::{self, FilepathEntry};
-use crate::views::model_config::MultiModelState;
-use crate::views::right_pane::{PanePinned, PaneSection, PaneSections};
-use crate::views::session_list::{OlderSessions, SessionEntry};
-use crate::views::settings::SettingsState;
-use crate::views::tool_list::ToolListState;
+use crate::app::layout::{PanePinned, PaneSection, PaneSections};
+use crate::app::model_config::MultiModelState;
+use crate::app::session_list::{OlderSessions, SessionEntry};
+use crate::app::settings::state::SettingsState;
+use crate::app::tool_list::ToolListState;
 
 pub(crate) mod conversation;
 pub(crate) mod diff;
-mod layout;
+pub(crate) mod layout;
+pub(crate) mod model_config;
 mod overlay;
 pub(crate) mod prompt;
 pub(crate) mod prompt_options;
+pub(crate) mod search;
+pub(crate) mod session_list;
 pub(crate) mod session_state;
 pub(crate) mod session_tab;
 pub(crate) mod settings;
 pub(crate) mod snapshot;
 pub(crate) mod subscription;
 pub(crate) mod task;
+pub(crate) mod tool_list;
 pub(crate) mod tool_state;
+pub(crate) mod update;
 
 pub(crate) mod attention;
-pub(crate) mod notice;
 pub(crate) mod paste;
 
 pub(crate) use prompt_options::PromptOptions;
@@ -401,7 +405,7 @@ pub(crate) struct OverlayState {
     /// Pending sub-agent stop confirmation.
     pub(crate) stop_subtask: Option<StopSubtaskConfirm>,
     pub(crate) update_available: Option<String>,
-    pub(crate) download_state: crate::views::update::UpdateDownloadState,
+    pub(crate) download_state: update::UpdateDownloadState,
 }
 
 pub(crate) struct App {
@@ -518,7 +522,7 @@ pub(crate) enum ConversationEvent {
     /// Older-month batch finished off-thread; `None` clears loading without changing the list.
     EarlierSessionsLoaded(PathBuf, Option<OlderSessions>),
     /// A finished off-thread AGENTS.md scan, tagged with the workspace it scanned.
-    WorkspaceContentReady(Box<system::WorkspaceScan>),
+    WorkspaceContentReady(Box<prompt::WorkspaceScan>),
     /// A prepared task-tool spawn whose blocking workspace scan finished.
     TaskSpawnReady(Box<session_state::SuccessorSpawn>),
     /// A prepared renew spawn whose blocking workspace scan finished.
@@ -565,8 +569,8 @@ pub(crate) enum ConversationEvent {
     /// Export the current session to an HTML file (opens a save dialog).
     ExportSessionHtml,
     /// Result of the HTML export.
-    ExportSessionHtmlDone(crate::app::conversation::ExportOutcome),
-    SearchEvent(crate::views::SearchEvent),
+    ExportSessionHtmlDone(conversation::ExportOutcome),
+    SearchEvent(search::SearchEvent),
     /// Files dropped onto the main window in one OS drop batch.
     FilesDropped(Vec<PathBuf>),
 }
@@ -574,8 +578,8 @@ pub(crate) enum ConversationEvent {
 /// Events for model configuration and settings dialog.
 #[derive(Clone)]
 pub(crate) enum ModelSettingsEvent {
-    ModelConfig(crate::views::model_config::Event),
-    Settings(crate::views::SettingsEvent),
+    ModelConfig(model_config::Event),
+    Settings(settings::types::SettingsEvent),
 }
 
 /// Events for overlays: update banner, external links, version check.
@@ -669,8 +673,8 @@ impl App {
             .filter(|name| saved.agent_tools.get(name).copied().unwrap_or(true))
             .collect();
 
-        let preamble_options = system::build_md_file_options("preamble");
-        let skills_options = system::build_md_file_options("skills");
+        let preamble_options = prompt::build_md_file_options("preamble");
+        let skills_options = prompt::build_md_file_options("skills");
 
         // Drop skills whose files vanished since the last run.
         system::retain_available_skills(&skills_options, &mut saved.selected_skills);
@@ -699,7 +703,7 @@ impl App {
         let update_available = saved
             .last_update_version
             .as_ref()
-            .filter(|v| crate::views::update::version_gt(v, crate::views::update::CURRENT_VERSION))
+            .filter(|v| update::version_gt(v, update::CURRENT_VERSION))
             .cloned();
 
         let workspace_options = system::build_workspace_options(&saved.recent_workspaces);
@@ -774,7 +778,7 @@ impl App {
                 delete_dialog: None,
                 stop_subtask: None,
                 update_available,
-                download_state: crate::views::update::UpdateDownloadState::Idle,
+                download_state: update::UpdateDownloadState::Idle,
             },
             quit_requested: false,
             shutdown_cleanup_done: false,
@@ -795,14 +799,14 @@ impl App {
         let workspace_path = self.prompt.workspace.1.clone();
         self.conversation.session_list_loading = !workspace_path.as_os_str().is_empty();
         let session_task = conversation::refresh_session_list(workspace_path.clone());
-        let workspace_task = system::scan_workspace_content(workspace_path, None);
+        let workspace_task = prompt::scan_workspace_content(workspace_path, None);
         let discover_task = mcp_servers
             .into_iter()
             .map(|server| self.tools.start_discovery(server))
             .fold(AppTask::none(), |acc, next| acc.chain(next));
         let update_task =
             if self.settings.auto_check_updates && self.overlay.update_available.is_none() {
-                AppTask::perform(crate::views::update::check_for_updates(), |result| {
+                AppTask::perform(update::check_for_updates(), |result| {
                     Message::Overlay(OverlayEvent::VersionCheckResult(result))
                 })
             } else {
@@ -833,7 +837,7 @@ impl App {
             Message::Overlay(event) => overlay::update(self, event),
             Message::ModelSettings(event) => match event {
                 ModelSettingsEvent::ModelConfig(e) => {
-                    if matches!(e, crate::views::model_config::Event::OpenSettings) {
+                    if matches!(e, model_config::Event::OpenSettings) {
                         settings::open_settings(self)
                     } else {
                         settings::handle_model_config(self, e)
@@ -878,7 +882,7 @@ impl App {
                 AppTask::none()
             }
             Message::DateTick => {
-                system::refresh_date(self);
+                self.prompt.refresh_date();
                 AppTask::none()
             }
             Message::Acp(event) => crate::acp::update(self, event),

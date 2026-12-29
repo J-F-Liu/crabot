@@ -5,11 +5,7 @@
 use gpui_kit::{AppContext as _, AsyncApp};
 mod acp;
 mod app;
-mod app_view;
-mod notice;
-mod system;
-mod views;
-mod widgets;
+mod ui;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,11 +14,10 @@ use gpui_kit::WindowOptions;
 use gpui_kit::{Bounds, WindowBounds, point, px, size};
 
 use app::task;
-use app_view::AppView;
 use crabot::setup;
 pub(crate) use crabot::{llm, model, tools};
-
-use views::icons::AppAssets;
+use ui::app_view::AppView;
+use ui::icons::AppAssets;
 
 /// Open GPUI platform application with default component theme.
 pub fn main() {
@@ -82,14 +77,14 @@ pub fn main() {
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            app_view::bind_workspace_keys(cx);
+            ui::app_view::bind_workspace_keys(cx);
 
             let saved_for_view = saved.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let open_task = cx.update(|cx| {
                     gpui_kit::open_window(options, cx, move |window, cx| {
                         // Probe real backend (X11/XWayland vs Wayland) for screen notice support.
-                        let supported = app::notice::supports_overlay(window);
+                        let supported = crate::ui::notice::platform::supports_overlay(window);
                         crabot::tools::notice::set_overlay_supported(supported);
                         window.set_window_title(crabot::app_title());
                         cx.new(|cx| AppView::new(saved_for_view, window, cx))

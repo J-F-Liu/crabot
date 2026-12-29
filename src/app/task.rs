@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use super::Message;
 use super::attention::AttentionCommand;
-use crate::app_view::AppView;
+use crate::ui::app_view::AppView;
 
 static TOKIO_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 

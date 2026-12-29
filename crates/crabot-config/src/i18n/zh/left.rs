@@ -6,13 +6,13 @@ pub static TABLE: &[(&str, &str)] = &[
     // ── pane labels (left_pane.rs) ──
     ("System Prompt", "系统提示词"),
     ("User Prompt", "用户提示词"),
-    // ── system prompt fields (system_prompt.rs) ──
+    // ── system prompt fields (prompt.rs) ──
     ("Preamble", "前言"),
     ("Skills", "技能"),
     ("Workspace", "工作区"),
     ("Date", "日期"),
     ("None selected", "未选择"),
-    // ── user prompt area (user_prompt.rs) ──
+    // ── user prompt area (prompt.rs) ──
     ("Workspace tree", "工作区文件树"),
     ("Recipes ▾", "配方 ▾"),
     ("Attachment ▾", "附件 ▾"),
@@ -36,7 +36,7 @@ pub static TABLE: &[(&str, &str)] = &[
         "{} 已不存在，请移除后重试。",
     ),
     ("Work mode", "工作模式"),
-    // Work-mode names, shared by user_prompt / center_pane / prompt_recipes / export.
+    // Work-mode names, shared by prompt / center_pane / prompt_recipes / export.
     ("Plan", "计划"),
     ("Code", "代码"),
     ("Review", "审查"),
@@ -76,7 +76,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("tool listing failed", "工具列表失败"),
     ("no tools", "无工具"),
     ("timed out", "超时"),
-    // ── workspace picker pseudo-entry (system_prompt.rs) ──
+    // ── workspace picker pseudo-entry (prompt.rs) ──
     ("📁 Select new...", "📁 选择新文件夹…"),
     // ── prompt controls ──
     ("Refresh", "刷新"),
