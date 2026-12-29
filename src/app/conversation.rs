@@ -578,7 +578,7 @@ fn close_tab(app: &mut App, number: usize) -> AppTask {
     // The last tab is replaced by a fresh one inheriting the closed tab's options.
     let replacement = (app.conversation.session_tabs.len() == 1).then(|| app.new_tab_options());
     // A child stopped with "No" still owes its parent a task result.
-    session_state::cancel_pending_task(app, number);
+    let confirm_front_changed = session_state::cancel_pending_task(app, number);
     let removed_session = &app.conversation.session_tabs[pos].session;
     tracing::debug!(tab = number, session = %removed_session.id, "session tab closed");
     crabot::snapshot::cleanup(&removed_session.workspace, &removed_session.id);
@@ -598,10 +598,12 @@ fn close_tab(app: &mut App, number: usize) -> AppTask {
     }
 
     // Restore the newly-viewed tab's state (options + scroll) if the closed tab was viewing.
-    if was_viewing {
-        return restore_viewing_tab(app, app.conversation.viewing);
-    }
-    AppTask::none()
+    let restore_task = if was_viewing {
+        restore_viewing_tab(app, app.conversation.viewing)
+    } else {
+        AppTask::none()
+    };
+    session_state::subtask_confirm_followup(app, restore_task, confirm_front_changed)
 }
 
 /// Remove tool-turn expansion keys from `expanded_turns`.
@@ -664,11 +666,12 @@ fn load_session_entry(app: &mut App, entry: SessionEntry) -> AppTask {
     // An idle tab takes the session over, keeping its number.
     let number = app.conversation.viewing_tab_number();
     // The replaced tab may owe its parent a task result.
-    session_state::cancel_pending_task(app, number);
+    let confirm_front_changed = session_state::cancel_pending_task(app, number);
     *app.conversation.viewing_mut() = SessionTab::from_session(number, session);
     // Scroll to the loaded session's start before option scans; options_task must not delay it.
     let options_task = app.set_viewing(app.conversation.viewing);
-    AppTask::ui(UiCommand::scroll(number, ScrollTarget::Start)).chain(options_task)
+    let load_task = AppTask::ui(UiCommand::scroll(number, ScrollTarget::Start)).chain(options_task);
+    session_state::subtask_confirm_followup(app, load_task, confirm_front_changed)
 }
 
 /// Load the next batch of older months into the session dropdown.
@@ -1572,6 +1575,9 @@ fn start_dialog(
         None => super::prompt::build_system_prompt(&app.prompt, options, &app.tools.tool_registry),
     };
 
+    // A new run on this tab supersedes earlier undecided confirmations (implicit "No").
+    let confirm_task = session_state::discard_subtask_confirms(app, tab_number);
+
     // Re-borrow for the remaining setup.
     let tab = &mut app.conversation.session_tabs[tab_pos];
     // Session id captured by the stream callback for ACP feed routing.
@@ -1662,7 +1668,7 @@ fn start_dialog(
         };
         crate::llm::send_stream(request, control, history, &mut callback).await;
     });
-    AppTask::batch([scroll_task, AppTask::stream(rx, producer)])
+    AppTask::batch([scroll_task, AppTask::stream(rx, producer), confirm_task])
 }
 
 /// Refresh the session list dropdown entries from disk.

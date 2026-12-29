@@ -15,7 +15,8 @@ use crate::app::session_tab::{
 };
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
-    App, ConversationEvent, Message, SessionEndStatus, SessionTab, StopSubtaskConfirm,
+    App, ConversationEvent, Message, SessionEndStatus, SessionTab, SubtaskConfirm,
+    SubtaskConfirmKind,
 };
 use crate::llm::DialogPhase;
 use crate::model::{Cost, ModelConfig, TaskTier, TokenAmount};
@@ -551,12 +552,13 @@ pub(crate) fn update(
                 state.live_md.reset();
             } else if phase == DialogPhase::ToolExecuting {
                 session.stamp_response();
-                // Suggest renew past the fill threshold unless a prompt is pending or the tool was not sent.
+                // Suggest renew when full unless a prompt is pending or renew was already called.
                 let cooldown = state.renew_hint_cooldown.get();
                 if cooldown > 0 {
                     state.renew_hint_cooldown.set(cooldown - 1);
                 } else if state.pending_prompt.is_none()
                     && session.tool_names().is_some_and(|n| n.contains("renew"))
+                    && !session.tool_call_counts().contains_key("renew")
                     && let Some(cw) = context_window
                     && cw >= MIN_CW_FOR_RENEW_HINT
                     && let Some(tokens) = session.latest_usage()
@@ -813,40 +815,167 @@ pub(super) fn fail_task_spawn(app: &mut App, number: usize, call_id: &str, messa
     deliver_task_report(app, number, call_id, Err(message));
 }
 
-/// Stop confirmation data when a sub-agent's parent still waits; `None` otherwise.
-fn stop_confirmation(app: &App, number: usize) -> Option<StopSubtaskConfirm> {
-    let tab = app
-        .conversation
-        .session_tabs
-        .iter()
-        .find(|tab| tab.number == number && tab.running())?;
-    let parent = tab.task_parent()?;
-    let call_id = tab.task_call_id.as_deref()?;
-    let parent_pos = app.conversation.waiting_task_pos(parent, call_id)?;
-    Some(StopSubtaskConfirm {
-        tab: number,
+/// Queue a confirmation if `tab` still owes its waiting parent a report; returns whether queued.
+fn queue_subtask_confirm(app: &mut App, tab: usize, kind: SubtaskConfirmKind) -> bool {
+    let Some(tab_pos) = app.conversation.tab_pos(tab) else {
+        return false;
+    };
+    let child = &app.conversation.session_tabs[tab_pos];
+    let Some(parent) = child.task_parent() else {
+        return false;
+    };
+    let Some(call_id) = child.task_call_id.as_deref() else {
+        return false;
+    };
+    let Some(parent_pos) = app.conversation.waiting_task_pos(parent, call_id) else {
+        return false;
+    };
+    let stream_gen = child.session_state.stream_gen;
+    let tab_label = child.tab_title();
+    let parent_label = app.conversation.session_tabs[parent_pos].tab_title();
+
+    // One child owes at most one report.
+    app.overlay
+        .subtask_confirms
+        .retain(|confirm| confirm.tab != tab);
+    let id = app.overlay.next_confirm_id();
+    tracing::info!(
+        subtask_tab = tab,
+        parent_tab = parent,
+        is_error = matches!(kind, SubtaskConfirmKind::Error(_)),
+        "sub-agent report requires parent confirmation"
+    );
+    app.overlay.subtask_confirms.push_back(SubtaskConfirm {
+        id,
+        tab,
+        stream_gen,
+        tab_label,
         parent,
-        parent_label: app.conversation.session_tabs[parent_pos].tab_title(),
-    })
+        parent_label,
+        kind,
+    });
+    true
 }
 
-/// Answer a pending sub-agent task call with a cancellation.
-pub(super) fn cancel_pending_task(app: &mut App, number: usize) {
+/// Focus the subtask of the active confirmation and raise attention.
+fn activate_subtask_confirm(app: &mut App) -> AppTask {
+    let Some(number) = app
+        .overlay
+        .subtask_confirms
+        .front()
+        .map(|confirm| confirm.tab)
+    else {
+        return AppTask::none();
+    };
+    switch_tab(app, number).chain(attention::raise(
+        app.layout.window_focused,
+        Attention::UntilFocused,
+        Owner::Session,
+    ))
+}
+
+fn subtask_confirm_front_id(app: &App) -> Option<u64> {
     app.overlay
-        .stop_subtask
-        .take_if(|confirm| confirm.tab == number || confirm.parent == number);
+        .subtask_confirms
+        .front()
+        .map(|confirm| confirm.id)
+}
+
+/// Unpause queued spawns and activate a changed front, concurrently with `base_task`.
+pub(super) fn subtask_confirm_followup(
+    app: &mut App,
+    base_task: AppTask,
+    front_changed: bool,
+) -> AppTask {
+    let mut tasks = vec![base_task, process_task_queue(app)];
+    if front_changed {
+        tasks.push(activate_subtask_confirm(app));
+    }
+    AppTask::batch(tasks)
+}
+
+/// Apply a queue mutation, then run the shared follow-up tasks.
+fn update_subtask_confirms(app: &mut App, update: impl FnOnce(&mut App)) -> AppTask {
+    let front_before = subtask_confirm_front_id(app);
+    update(app);
+    let front_changed = subtask_confirm_front_id(app) != front_before;
+    subtask_confirm_followup(app, AppTask::none(), front_changed)
+}
+
+/// Drop confirmations tied to `number` without touching owed reports; returns front change.
+fn remove_involving_confirms(app: &mut App, number: usize) -> bool {
+    let front_before = subtask_confirm_front_id(app);
+    app.overlay
+        .subtask_confirms
+        .retain(|confirm| !confirm.involves(number));
+    subtask_confirm_front_id(app) != front_before
+}
+
+/// Drop confirmations superseded by a new run on `number` without taking its owed report.
+pub(super) fn discard_subtask_confirms(app: &mut App, number: usize) -> AppTask {
+    remove_involving_confirms(app, number);
+    process_task_queue(app)
+}
+
+/// Cancel owed report and drop confirms for `number`; caller runs `subtask_confirm_followup`.
+pub(super) fn cancel_pending_task(app: &mut App, number: usize) -> bool {
+    let front_changed = remove_involving_confirms(app, number);
     if let Some((parent, call_id)) = take_task_report(app, number) {
         deliver_task_report(app, parent, &call_id, Err(USER_CANCELLED_TASK.into()));
     }
+    front_changed
+}
+
+/// Resolve one queued subtask confirmation, then run follow-ups if the queue changed.
+pub(super) fn answer_subtask_confirm(app: &mut App, id: u64, report: bool) -> AppTask {
+    let Some(index) = app
+        .overlay
+        .subtask_confirms
+        .iter()
+        .position(|confirm| confirm.id == id)
+    else {
+        return AppTask::none();
+    };
+    update_subtask_confirms(app, move |app| {
+        let Some(confirm) = app.overlay.subtask_confirms.remove(index) else {
+            return;
+        };
+        // Stale confirmations from before a resumed run must not consume its report slot.
+        let current = app.conversation.tab_pos(confirm.tab).is_some_and(|pos| {
+            app.conversation.session_tabs[pos].session_state.stream_gen == confirm.stream_gen
+        });
+        if report
+            && current
+            && let Some(call_id) = take_task_call(app, confirm.tab, confirm.parent)
+        {
+            let result = match &confirm.kind {
+                SubtaskConfirmKind::Stop => Err(USER_CANCELLED_TASK.into()),
+                SubtaskConfirmKind::Error(error) => Err(format!("Subtask failed: {error}")),
+            };
+            deliver_task_report(app, confirm.parent, &call_id, result);
+        }
+        if report {
+            app.overlay
+                .subtask_confirms
+                .retain(|other| !other.involves(confirm.tab));
+        }
+    })
+}
+
+/// Take the child's pending task call id when it belongs to `parent`.
+fn take_task_call(app: &mut App, child: usize, parent: usize) -> Option<String> {
+    let pos = app.conversation.tab_pos(child)?;
+    let tab = &mut app.conversation.session_tabs[pos];
+    if tab.task_parent() != Some(parent) {
+        return None;
+    }
+    tab.task_call_id.take()
 }
 
 /// Take a tab's pending `(parent, call_id)` task report.
 fn take_task_report(app: &mut App, number: usize) -> Option<(usize, String)> {
-    let tab = app
-        .conversation
-        .session_tabs
-        .iter_mut()
-        .find(|tab| tab.number == number)?;
+    let pos = app.conversation.tab_pos(number)?;
+    let tab = &mut app.conversation.session_tabs[pos];
     let parent = tab.task_parent()?;
     tab.task_call_id.take().map(|call_id| (parent, call_id))
 }
@@ -954,34 +1083,39 @@ fn handle_task_request(app: &mut App, number: usize, request: TaskRequest) -> Ap
     process_task_queue(app)
 }
 
-/// Start queued sub-agent spawns while slots are free, oldest request first.
+/// Spawn queued subtasks as slots allow; parents with undecided error reports stay parked.
 pub(super) fn process_task_queue(app: &mut App) -> AppTask {
     let limit = app.settings.task_max_concurrency.max(1);
     let mut spawns = Vec::new();
-    while app.conversation.task_slots_used() < limit {
-        let Some(queued) = app.conversation.task_queue.pop_front() else {
-            break;
-        };
-        // An orphaned request has nowhere to go — fail its `task` call instead.
-        if app
+    // Remove in place (no rotation) to preserve FIFO order of kept items.
+    let mut index = 0;
+    while index < app.conversation.task_queue.len() {
+        let parent = app.conversation.task_queue[index].parent;
+        let waiting = app
             .conversation
-            .waiting_task_pos(queued.parent, &queued.request.call_id)
-            .is_none()
-        {
+            .waiting_task_pos(parent, &app.conversation.task_queue[index].request.call_id)
+            .is_some();
+        let paused_for_error = app
+            .overlay
+            .subtask_confirms
+            .iter()
+            .any(|confirm| confirm.parent == parent && confirm.is_error());
+        if waiting && (paused_for_error || app.conversation.task_slots_used() >= limit) {
+            index += 1;
+            continue;
+        }
+        let queued = app.conversation.task_queue.remove(index).unwrap();
+        if waiting {
+            spawns.push(start_task_spawn(app, parent, queued.request));
+        } else {
+            // Orphaned request has nowhere to go — fail its `task` call instead.
             tracing::warn!(
-                parent_tab = queued.parent,
+                parent_tab = parent,
                 call_id = %queued.request.call_id,
                 "queued task dropped: parent no longer waits for it"
             );
-            fail_task_spawn(
-                app,
-                queued.parent,
-                &queued.request.call_id,
-                TASK_DROPPED.into(),
-            );
-            continue;
+            fail_task_spawn(app, parent, &queued.request.call_id, TASK_DROPPED.into());
         }
-        spawns.push(start_task_spawn(app, queued.parent, queued.request));
     }
     AppTask::batch(spawns)
 }
@@ -1190,22 +1324,19 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
     };
 
     // A stopped sub-agent asks whether its parent gets a cancellation result.
-    if matches!(event, SessionEvent::Stop) {
-        // One confirmation at a time.
-        if app.overlay.stop_subtask.is_some() {
-            return AppTask::none();
-        }
-        if let Some(confirm) = stop_confirmation(app, number) {
-            tracing::info!(
-                subtask_tab = number,
-                parent_tab = confirm.parent,
-                "sub-agent stop requires parent report confirmation"
-            );
-            app.overlay.stop_subtask = Some(confirm);
+    if matches!(event, SessionEvent::Stop)
+        && app.conversation.session_tabs[pos].running()
+        && !app.conversation.session_tabs[pos]
+            .session_state
+            .stop_requested()
+    {
+        let front_before = subtask_confirm_front_id(app);
+        if queue_subtask_confirm(app, number, SubtaskConfirmKind::Stop) {
             let tab = &mut app.conversation.session_tabs[pos];
             tab.suppress_cancel_report = true;
             tab.session_state.stop();
-            return AppTask::none();
+            let front_changed = subtask_confirm_front_id(app) != front_before;
+            return subtask_confirm_followup(app, AppTask::none(), front_changed);
         }
     }
 
@@ -1313,42 +1444,44 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         );
     }
 
-    // Task sub-agent that just terminated — deliver its final report to the parent.
-    if terminated
-        && !cancel_report_held
-        && let Some((parent, call_id)) = take_task_report(app, number)
-    {
-        let result = if let Some(err) = task_error {
-            Err(format!("Subtask failed: {err}"))
-        } else if is_cancelled {
-            Err(USER_CANCELLED_TASK.into())
-        } else {
-            Ok(
-                final_assistant_text(&app.conversation.session_tabs[pos].session).unwrap_or_else(
-                    || "Subtask completed without a final text response.".to_string(),
-                ),
-            )
-        };
-        tracing::info!(
-            subtask_tab = number,
-            parent_tab = parent,
-            ok = result.is_ok(),
-            "sub-agent finished, delivering report to parent"
-        );
-        deliver_task_report(app, parent, &call_id, result);
-    }
-
-    // A terminal parent no longer waits; a finished child resolves the question.
-    if terminated {
-        app.overlay.stop_subtask.take_if(|confirm| {
-            confirm.parent == number || (confirm.tab == number && !is_cancelled)
-        });
-    }
-
-    // Free this run's slot: trim its own requests early, then start the next one.
-    let task_queue_task = if terminated {
+    // Settle this run's subtask confirmations and owed parent report on termination.
+    let confirm_followup_task = if terminated {
         app.conversation.task_queue.retain(|q| q.parent != number);
-        process_task_queue(app)
+        update_subtask_confirms(app, |app| {
+            // Keep only a held Stop confirm; terminal runs drop child confirms.
+            app.overlay.subtask_confirms.retain(|confirm| {
+                let keep_stop =
+                    cancel_report_held && matches!(confirm.kind, SubtaskConfirmKind::Stop);
+                confirm.parent != number && (confirm.tab != number || keep_stop)
+            });
+            let error_held = task_error.as_deref().is_some_and(|message| {
+                queue_subtask_confirm(app, number, SubtaskConfirmKind::Error(message.to_owned()))
+            });
+            if !cancel_report_held
+                && !error_held
+                && let Some((parent, call_id)) = take_task_report(app, number)
+            {
+                let result = if let Some(err) = task_error {
+                    Err(format!("Subtask failed: {err}"))
+                } else if is_cancelled {
+                    Err(USER_CANCELLED_TASK.into())
+                } else {
+                    Ok(
+                        final_assistant_text(&app.conversation.session_tabs[pos].session)
+                            .unwrap_or_else(|| {
+                                "Subtask completed without a final text response.".to_string()
+                            }),
+                    )
+                };
+                tracing::info!(
+                    subtask_tab = number,
+                    parent_tab = parent,
+                    ok = result.is_ok(),
+                    "sub-agent finished, delivering report to parent"
+                );
+                deliver_task_report(app, parent, &call_id, result);
+            }
+        })
     } else {
         AppTask::none()
     };
@@ -1369,10 +1502,13 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         None => AppTask::none(),
     };
 
-    switch_task
-        .chain(update_task)
-        .chain(dispatch_task)
-        .chain(queue_task)
-        .chain(task_queue_task)
-        .chain(attention_task)
+    // Keep follow-ups out of `dispatch_task`'s chain, which may run a whole stream.
+    AppTask::batch([
+        switch_task
+            .chain(update_task)
+            .chain(dispatch_task)
+            .chain(queue_task),
+        confirm_followup_task,
+        attention_task,
+    ])
 }

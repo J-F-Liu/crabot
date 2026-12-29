@@ -986,7 +986,7 @@ fn message_ui_dirty(msg: &Message) -> (bool, list::ListDirty) {
             OverlayEvent::EmptyWorkspaceConfirm(_)
             | OverlayEvent::RevertAllConfirm(_)
             | OverlayEvent::DeleteDialogConfirm(_)
-            | OverlayEvent::StopSubtaskConfirm(_),
+            | OverlayEvent::SubtaskConfirm { .. },
         ) => (true, list::ListDirty::All),
         Message::Tools(_)
         | Message::Overlay(_)

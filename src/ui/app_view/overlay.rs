@@ -11,6 +11,8 @@ use gpui_kit::{
     px, relative,
 };
 
+use crabot::i18n::Lang;
+
 use crate::ui::theme::active_colors;
 
 use crate::app::settings::types::{SettingsEvent, settings_event_message};
@@ -23,7 +25,7 @@ use crate::ui::widgets::{dispatch_deferred, on_message};
 #[derive(Clone, PartialEq, Eq)]
 enum OverlayKey {
     Settings,
-    Modal(ModalKind, String, String),
+    Modal(ModalKind, Lang, String),
 }
 
 #[derive(Default)]
@@ -62,13 +64,17 @@ impl OverlayCoordinator {
                 Some(modal::delete_dialog_spec(confirm, lang))
             } else {
                 app.overlay
-                    .stop_subtask
-                    .as_ref()
-                    .map(|confirm| modal::stop_subtask_spec(confirm, lang))
+                    .subtask_confirms
+                    .front()
+                    .map(|confirm| modal::subtask_confirm_spec(confirm, lang))
             };
             spec.map(|spec| {
-                let key = OverlayKey::Modal(spec.kind, spec.title.clone(), spec.body.clone());
-                (key, Some(spec))
+                // Subtask confirmations are immutable per id; only language changes their text.
+                let context = match spec.kind {
+                    ModalKind::SubtaskConfirm(_) => String::new(),
+                    _ => spec.body.clone(),
+                };
+                (OverlayKey::Modal(spec.kind, lang, context), Some(spec))
             })
         };
 
@@ -211,6 +217,7 @@ fn open_modal_dialog(
 
         dialog
             .close_button(false)
+            .overlay_closable(false)
             .bg(colors.dialog)
             .border_color(colors.dialog)
             .w(px(400.0))
@@ -235,15 +242,16 @@ fn open_modal_dialog(
                                 )
                                 .in_paint_order(),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(20.0))
-                            .pt(px(10.0))
-                            .child(ok_btn)
-                            .child(cancel_btn),
                     ),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(20.0))
+                    .child(ok_btn)
+                    .child(cancel_btn),
             )
             .on_ok(move |_, window, app_cx| {
                 dispatch_deferred(

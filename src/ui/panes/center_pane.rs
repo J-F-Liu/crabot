@@ -342,6 +342,7 @@ pub(crate) fn center_status_bar(
                 .label(lang.tr("⏹ Stop"))
                 .ghost()
                 .small()
+                .disabled(stopping)
                 .on_click(on_message(
                     root,
                     Message::Conversation(ConversationEvent::SessionEvent(

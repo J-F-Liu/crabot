@@ -1880,16 +1880,19 @@ fn bashkit_env_print_shows_interpreter_env() {
 }
 
 /// `watch`'s stub never runs the command; the script falls back to real bash.
-/// Host `watch` times out or exits early without a terminal, but its output
-/// must show the wrapped command.
+/// Host `watch` needs `TERM` to initialize ncurses before printing the
+/// wrapped command; it times out after the first frame.
 #[test]
 fn bashkit_watch_runs_host_command() {
     if !host_command_exists("watch") {
         eprintln!("skipping: no host `watch` executable");
         return;
     }
-    let (result, chunks) =
-        stream_and_collect("watch -n 1 git --version", &crabot_workspace(), Some(3000));
+    let (result, chunks) = stream_and_collect(
+        "TERM=xterm watch -n 1 git --version",
+        &crabot_workspace(),
+        Some(3000),
+    );
     let text = format!("{}{}", chunks.concat(), result.unwrap_or_else(|e| e));
     assert!(text.contains("git version"), "unexpected: {text}");
 }

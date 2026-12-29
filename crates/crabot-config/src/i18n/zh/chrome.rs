@@ -31,7 +31,11 @@ pub static TABLE: &[(&str, &str)] = &[
         "删除“{}”中 ask 响应之后的轮次？ask 调用和响应会保留。此操作无法撤销。",
     ),
     ("Stop Subtask", "停止子任务"),
+    ("Subtask: {}", "子任务：{}"),
     ("Return \"{}\" to {}?", "是否返回“{}”结果给 {}？"),
+    ("Subtask Error", "子任务错误"),
+    ("Subtask {} failed:", "子任务 {} 运行出错："),
+    ("Report this error to {}?", "是否将此错误上报给 {}？"),
     (
         "No: keep this session open and send a new prompt or resend; the result is returned to the parent when the session finishes. Closing this tab or opening another session in it reports cancellation to the parent immediately.",
         "否：保持此会话打开，发送新提示词或重新发送；会话完成后会将结果返回给父级。关闭此标签页或在此标签页打开其他会话，会立即向父级返回取消结果。",

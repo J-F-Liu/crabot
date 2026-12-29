@@ -370,14 +370,44 @@ impl ConversationState {
     }
 }
 
-/// Pending "return cancellation to parent?" decision for a stopped sub-agent.
-pub(crate) struct StopSubtaskConfirm {
-    /// Stopped child tab.
+/// Outcome a pending subtask confirmation will report to the waiting parent.
+#[derive(Debug)]
+pub(crate) enum SubtaskConfirmKind {
+    /// Cancellation from a user-requested stop.
+    Stop,
+    /// Run failure message.
+    Error(String),
+}
+
+/// Pending "report this outcome to parent?" decision for a sub-agent.
+#[derive(Debug)]
+pub(crate) struct SubtaskConfirm {
+    /// Unique id so stale modal clicks cannot answer a newer confirmation.
+    pub(crate) id: u64,
+    /// Child tab that produced the outcome.
     pub(crate) tab: usize,
+    /// Stream generation that produced this outcome; ignores resumed runs.
+    pub(crate) stream_gen: u64,
+    /// Child tab label; identifies the failed subtask in dialogs.
+    pub(crate) tab_label: String,
     /// Waiting parent tab.
     pub(crate) parent: usize,
     /// Parent label; the view localizes it.
     pub(crate) parent_label: String,
+    /// Outcome to report if confirmed.
+    pub(crate) kind: SubtaskConfirmKind,
+}
+
+impl SubtaskConfirm {
+    /// Whether this confirmation asks to report an error.
+    pub(crate) fn is_error(&self) -> bool {
+        matches!(self.kind, SubtaskConfirmKind::Error(_))
+    }
+
+    /// Whether `number` is either the child or the waiting parent.
+    pub(crate) fn involves(&self, number: usize) -> bool {
+        self.tab == number || self.parent == number
+    }
 }
 
 /// Pending confirmation for deleting a dialog (or an ask dialog's later turns).
@@ -392,7 +422,7 @@ pub(crate) struct DeleteDialogConfirm {
     pub(crate) ask: bool,
 }
 
-/// Overlays: empty-workspace confirmation, revert-all/delete/stop confirms, update banner.
+/// Overlays: empty-workspace confirmation, revert-all/delete/subtask confirms, update banner.
 pub(crate) struct OverlayState {
     pub(crate) show_workspace_dialog: bool,
     pub(crate) default_workspace_path: PathBuf,
@@ -402,10 +432,21 @@ pub(crate) struct OverlayState {
     pub(crate) revert_all_tab: usize,
     /// Pending dialog deletion confirmation.
     pub(crate) delete_dialog: Option<DeleteDialogConfirm>,
-    /// Pending sub-agent stop confirmation.
-    pub(crate) stop_subtask: Option<StopSubtaskConfirm>,
+    /// Pending subtask report confirmations, oldest first.
+    pub(crate) subtask_confirms: VecDeque<SubtaskConfirm>,
+    /// Monotonic id source for queued confirmations.
+    next_subtask_confirm_id: u64,
     pub(crate) update_available: Option<String>,
     pub(crate) download_state: update::UpdateDownloadState,
+}
+
+impl OverlayState {
+    /// Allocate a unique id for a queued subtask confirmation.
+    pub(crate) fn next_confirm_id(&mut self) -> u64 {
+        let id = self.next_subtask_confirm_id;
+        self.next_subtask_confirm_id = id.wrapping_add(1);
+        id
+    }
 }
 
 pub(crate) struct App {
@@ -601,8 +642,13 @@ pub(crate) enum OverlayEvent {
     RevertAllConfirm(bool),
     /// User answered the dialog deletion confirmation.
     DeleteDialogConfirm(bool),
-    /// User answered the sub-agent stop confirmation.
-    StopSubtaskConfirm(bool),
+    /// User answered a subtask report confirmation.
+    SubtaskConfirm {
+        /// Confirmation id from the modal that was answered.
+        id: u64,
+        /// Whether to report the outcome to the waiting parent.
+        report: bool,
+    },
 }
 
 // ── Root Message ──────────────────────────────────────────────────
@@ -776,7 +822,8 @@ impl App {
                 show_revert_all_confirm: false,
                 revert_all_tab: 0,
                 delete_dialog: None,
-                stop_subtask: None,
+                subtask_confirms: VecDeque::new(),
+                next_subtask_confirm_id: 0,
                 update_available,
                 download_state: update::UpdateDownloadState::Idle,
             },

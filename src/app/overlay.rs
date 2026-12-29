@@ -119,12 +119,8 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
                 return crate::app::conversation::delete_dialog(app, confirm.tab, confirm.index);
             }
         }
-        OverlayEvent::StopSubtaskConfirm(report_to_parent) => {
-            if let Some(confirm) = app.overlay.stop_subtask.take()
-                && report_to_parent
-            {
-                crate::app::session_state::cancel_pending_task(app, confirm.tab);
-            }
+        OverlayEvent::SubtaskConfirm { id, report } => {
+            return crate::app::session_state::answer_subtask_confirm(app, id, report);
         }
     }
     AppTask::none()

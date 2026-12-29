@@ -2,22 +2,25 @@
 //!
 //! `OverlayCoordinator` turns these into default-styled GPUI `Dialog`s.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::app::session_state::USER_CANCELLED_TASK;
-use crate::app::{DeleteDialogConfirm, OverlayEvent, StopSubtaskConfirm};
+use crate::app::{DeleteDialogConfirm, OverlayEvent, SubtaskConfirm, SubtaskConfirmKind};
 use crabot::i18n::Lang;
 use crabot::session::first_line_label;
 
 /// Max title characters quoted in the dialog-delete confirmation.
 const DELETE_TITLE_CHARS: usize = 40;
+/// Max error characters quoted in the subtask error confirmation.
+const ERROR_PREVIEW_CHARS: usize = 1_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModalKind {
     Workspace,
     RevertAll,
     DeleteDialog,
-    StopSubtask,
+    SubtaskConfirm(u64),
 }
 
 pub(crate) struct ModalSpec {
@@ -82,24 +85,59 @@ pub(crate) fn delete_dialog_spec(confirm: &DeleteDialogConfirm, lang: Lang) -> M
     }
 }
 
-pub(crate) fn stop_subtask_spec(confirm: &StopSubtaskConfirm, lang: Lang) -> ModalSpec {
+pub(crate) fn subtask_confirm_spec(confirm: &SubtaskConfirm, lang: Lang) -> ModalSpec {
+    let child = localize_tab_label(&confirm.tab_label, lang);
     let parent = localize_tab_label(&confirm.parent_label, lang);
-    let question = lang
-        .tr("Return \"{}\" to {}?")
-        .replacen("{}", USER_CANCELLED_TASK, 1)
-        .replacen("{}", &parent, 1);
-    let explanation = lang.tr(
+    let hint = lang.tr(
         "No: keep this session open and send a new prompt or resend; the result is returned to the parent when the session finishes. Closing this tab or opening another session in it reports cancellation to the parent immediately.",
     );
+    let (title, details) = match &confirm.kind {
+        SubtaskConfirmKind::Stop => {
+            let subtask = lang.tr("Subtask: {}").replacen("{}", &child, 1);
+            let question = lang
+                .tr("Return \"{}\" to {}?")
+                .replacen("{}", USER_CANCELLED_TASK, 1)
+                .replacen("{}", &parent, 1);
+            (
+                lang.tr("Stop Subtask").to_string(),
+                format!("{subtask}\n\n{question}"),
+            )
+        }
+        SubtaskConfirmKind::Error(error) => {
+            let failed = lang.tr("Subtask {} failed:").replacen("{}", &child, 1);
+            let question = lang
+                .tr("Report this error to {}?")
+                .replacen("{}", &parent, 1);
+            let preview = error_preview(error);
+            (
+                lang.tr("Subtask Error").to_string(),
+                format!("{failed}\n\n{preview}\n\n{question}"),
+            )
+        }
+    };
     ModalSpec {
-        kind: ModalKind::StopSubtask,
-        title: lang.tr("Stop Subtask").to_string(),
-        body: format!("{question}\n\n{explanation}"),
+        kind: ModalKind::SubtaskConfirm(confirm.id),
+        title,
+        body: format!("{details}\n\n{hint}"),
         ok_label: lang.tr("Yes").to_string(),
         cancel_label: lang.tr("No").to_string(),
         ok_danger: false,
-        ok_event: OverlayEvent::StopSubtaskConfirm(true),
-        cancel_event: OverlayEvent::StopSubtaskConfirm(false),
+        ok_event: OverlayEvent::SubtaskConfirm {
+            id: confirm.id,
+            report: true,
+        },
+        cancel_event: OverlayEvent::SubtaskConfirm {
+            id: confirm.id,
+            report: false,
+        },
+    }
+}
+
+/// Cap the displayed error at a char boundary; the full error is still reported.
+fn error_preview(error: &str) -> Cow<'_, str> {
+    match error.char_indices().nth(ERROR_PREVIEW_CHARS) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &error[..end])),
+        None => Cow::Borrowed(error),
     }
 }
 
