@@ -1,4 +1,4 @@
-//! Shared helpers for the app-level integration tests.
+//! Shared helpers for the agent integration tests.
 #![allow(dead_code)] // the full helper API is kept for every test binary
 
 use std::path::PathBuf;

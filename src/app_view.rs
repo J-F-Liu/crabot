@@ -23,6 +23,7 @@ use crate::views::SearchEvent;
 use crate::views::settings::{SettingsDialogContent, SettingsEvent};
 use crate::views::{center_pane, left_pane, right_pane, session_tabs, theme, update};
 use crate::widgets::dispatch_deferred;
+use crabot::event::AgentEvent;
 use crabot::settings::ThemePreset;
 
 mod bindings;
@@ -945,24 +946,27 @@ fn message_ui_dirty(msg: &Message) -> (bool, list::ListDirty) {
         Message::Conversation(ConversationEvent::SessionEvent(number, event)) => {
             let needs_bindings = matches!(
                 event,
-                SessionEvent::AskRequest(_)
-                    | SessionEvent::ToolResult(_)
-                    | SessionEvent::Done
-                    | SessionEvent::Error { .. }
-                    | SessionEvent::Cancelled
+                SessionEvent::Agent(
+                    AgentEvent::AskRequest(_)
+                        | AgentEvent::ToolResult(_)
+                        | AgentEvent::Done
+                        | AgentEvent::Error { .. }
+                        | AgentEvent::Cancelled
+                )
             );
             // Only mark list rows dirty for events that change turns, dialogs, or
             // cached markdown flags; header/status-only events re-render via notify.
             let affects_rows = !matches!(
                 event,
-                SessionEvent::SnapshotsCaptured(_)
-                    | SessionEvent::AskRequest(_)
-                    | SessionEvent::AskCountdown(_)
-                    | SessionEvent::RenewRequest(_)
-                    | SessionEvent::TaskRequest(_)
-                    | SessionEvent::Tools(_)
-                    | SessionEvent::RetryCountdown { .. }
-                    | SessionEvent::RetryNow
+                SessionEvent::Agent(
+                    AgentEvent::SnapshotsCaptured(_)
+                        | AgentEvent::AskRequest(_)
+                        | AgentEvent::AskCountdown(_)
+                        | AgentEvent::RenewRequest(_)
+                        | AgentEvent::TaskRequest(_)
+                        | AgentEvent::Tools(_)
+                        | AgentEvent::RetryCountdown { .. }
+                ) | SessionEvent::RetryNow
                     | SessionEvent::Stop
             );
             let list_dirty = if affects_rows {

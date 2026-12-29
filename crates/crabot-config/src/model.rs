@@ -90,8 +90,8 @@ impl ModelList {
 
     /// Persist to `~/.crabot/models.ron`.
     ///
-    /// Loading lives in the app (`crabot::model::load_models`), which seeds the
-    /// bundled `assets/models.ron` on first boot.
+    /// Loading lives in [`load_models`], which seeds the bundled
+    /// `assets/models.ron` on first boot.
     pub fn save(&self) {
         save_models_to_ron(self);
     }
@@ -364,4 +364,72 @@ fn save_models_to_ron(list: &ModelList) {
     if let Err(e) = crabot_tools::atomic::save_ron(&path, list, ron::ser::PrettyConfig::default()) {
         tracing::error!(path = %path.display(), "failed to save models.ron: {e}");
     }
+}
+
+// ── Runtime helpers ────────────────────────────────────────────────
+
+/// Load providers from `~/.crabot/models.ron`, seeding bundled defaults on
+/// first boot or when the file is unreadable.
+pub fn load_models() -> ModelList {
+    let path = models_ron_path();
+    if let Some(models) = crabot_tools::atomic::load_ron(&path) {
+        return models;
+    }
+    let defaults = include_str!("../assets/models.ron");
+    if let Err(e) = crabot_tools::atomic::write_atomic(&path, defaults.as_bytes()) {
+        tracing::warn!(path = %path.display(), "failed to seed default models.ron: {e}");
+    }
+    ron::from_str(defaults).unwrap_or_default()
+}
+
+/// If `api_key` is an environment variable name, resolve it to the actual value.
+/// Otherwise return the literal string as-is.
+pub fn resolve_api_key(api_key: &str) -> String {
+    std::env::var(api_key).unwrap_or_else(|_| api_key.to_string())
+}
+
+/// Fetch available model IDs from a provider's `/models` endpoint.
+pub async fn fetch_available_models(
+    base_url: &str,
+    api_key: &str,
+    user_agent: &str,
+) -> Result<Vec<String>, String> {
+    let api_key = resolve_api_key(api_key);
+    let url = if base_url.ends_with('/') {
+        format!("{}models", base_url)
+    } else {
+        format!("{}/models", base_url)
+    };
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let resp = client
+        .get(&url)
+        .header("Content-Type", "application/json")
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response: {e}"))?;
+    if !status.is_success() {
+        let detail = body.chars().take(200).collect::<String>();
+        return Err(format!("HTTP {status}: {detail}"));
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let models = json["data"]
+        .as_array()
+        .ok_or_else(|| "Invalid response format: missing 'data' array".to_string())?;
+    let ids: Vec<String> = models
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    Ok(ids)
 }

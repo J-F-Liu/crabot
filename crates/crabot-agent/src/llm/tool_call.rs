@@ -10,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 
 use genai::chat::{ToolCall, ToolResponse};
 
-use crate::app::session_state::{ASK_TIMEOUT_SECS, AskRequest, SessionEvent};
+use crate::chat::{ToolResult as ChatToolResult, envelope_error};
+use crate::event::{ASK_TIMEOUT_SECS, AgentEvent, AskRequest, EventCallback};
+use crate::lock;
 use crate::tools::ask::{
     CANCELLED_BY_USER, EVENT_CHANNEL_CLOSED, RESPONSE_CHANNEL_CLOSED, TIMEOUT_REASON, ask_question,
 };
 use crate::tools::{self, ToolOutput, ToolRef, await_tool, group_repeated_paths};
-use crabot::chat::{ToolResult as ChatToolResult, envelope_error};
-use crabot::lock;
-use crabot::tools::{FileAccess, ImageAttachment};
+use crate::tools::{FileAccess, ImageAttachment};
 
 // ── Shared execution context ───────────────────────────────────────
 
@@ -86,7 +86,7 @@ async fn call_tool(
     output
 }
 
-/// Execute a tool, forwarding its live output as [`SessionEvent::ToolOutput`],
+/// Execute a tool, forwarding its live output as [`AgentEvent::ToolOutput`],
 /// coalesced and capped at `max_output_bytes` so noisy tools can't flood the UI.
 async fn call_tool_streaming(
     tool: Option<ToolRef>,
@@ -94,7 +94,7 @@ async fn call_tool_streaming(
     workspace: std::path::PathBuf,
     cancel_token: CancellationToken,
     tab_number: usize,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) -> ToolOutput {
     let Some(tool) = tool else {
         return ToolOutput::new(Err(tools::unknown_tool_message(&tc.fn_name)));
@@ -137,7 +137,7 @@ async fn call_tool_streaming(
             None => {}                           // batch aged out: flush
         }
         if forwarding {
-            forwarding = on_event(SessionEvent::ToolOutput {
+            forwarding = on_event(AgentEvent::ToolOutput {
                 call_id: Some(call_id.clone()),
                 chunk: std::mem::take(&mut pending),
             })
@@ -208,7 +208,7 @@ pub(super) async fn run_parallel_batch(
     task_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Result<String, String>)>,
     tool_responses: &mut Vec<ToolResponse>,
     attachments: &mut Vec<ImageAttachment>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) {
     if batch.is_empty() {
         return;
@@ -224,7 +224,7 @@ pub(super) async fn run_parallel_batch(
         attachments.extend(output.images);
         let (response, result) = build_tool_result(tc, output.result, output.files);
         tool_responses.push(response);
-        on_event(SessionEvent::ToolResult(result)).await;
+        on_event(AgentEvent::ToolResult(result)).await;
         return;
     }
 
@@ -243,7 +243,7 @@ pub(super) async fn run_parallel_batch(
                 ));
             } else {
                 // Emit up front so every sub-agent tab spawns before any future waits.
-                if !on_event(SessionEvent::TaskRequest(request)).await {
+                if !on_event(AgentEvent::TaskRequest(request)).await {
                     // The UI can't spawn the subtask — fail it instead of hanging forever.
                     let _ = tx.send(Err("Task request event channel closed.".into()));
                 } else {
@@ -282,7 +282,7 @@ pub(super) async fn run_parallel_batch(
                 let Some((response, result, images)) = item else { break };
                 tool_responses.push(response);
                 attachments.extend(images);
-                on_event(SessionEvent::ToolResult(result)).await;
+                on_event(AgentEvent::ToolResult(result)).await;
             }
             report = task_receiver.recv(), if receiver_open => match report {
                 Some((id, result)) => {
@@ -309,7 +309,7 @@ pub(super) async fn run_serial_tool(
     renew_executed: &mut bool,
     tool_responses: &mut Vec<ToolResponse>,
     attachments: &mut Vec<ImageAttachment>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) {
     let start = Instant::now();
     let output = match tc.fn_name.as_str() {
@@ -324,7 +324,7 @@ pub(super) async fn run_serial_tool(
                 Err("Renew called with an empty prompt — no new session created.".into())
             } else if *renew_executed {
                 Err("Only the first 'renew' call is effective.".into())
-            } else if !on_event(SessionEvent::RenewRequest(prompt.into())).await {
+            } else if !on_event(AgentEvent::RenewRequest(prompt.into())).await {
                 Err("Renew event channel closed.".into())
             } else {
                 *renew_executed = true;
@@ -352,7 +352,7 @@ pub(super) async fn run_serial_tool(
     attachments.extend(output.images);
     let (response, result) = build_tool_result(tc, output.result, output.files);
     tool_responses.push(response);
-    on_event(SessionEvent::ToolResult(result)).await;
+    on_event(AgentEvent::ToolResult(result)).await;
 }
 
 // ── Builtin ask tool ───────────────────────────────────────────────
@@ -371,9 +371,9 @@ fn event_send_error(cancel_token: &CancellationToken) -> String {
 /// the UI can extend the deadline.
 async fn wait_for_result(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
     cancel_token: &CancellationToken,
-    event: SessionEvent,
+    event: AgentEvent,
     ask_deadline: &Arc<Mutex<Instant>>,
     timeout: (Duration, &'static str),
 ) -> Result<String, String> {
@@ -390,7 +390,7 @@ async fn wait_for_result(
         if remaining.is_zero() {
             return Ok(timeout_msg.into());
         }
-        if !on_event(SessionEvent::AskCountdown(remaining.as_secs())).await {
+        if !on_event(AgentEvent::AskCountdown(remaining.as_secs())).await {
             return Err(event_send_error(cancel_token));
         }
         tokio::select! {
@@ -407,7 +407,7 @@ async fn handle_ask_tool(
     tc: &ToolCall,
     ask_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
     ctx: &ExecutionCtx<'_>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) -> Result<String, String> {
     let question = ask_question(&tc.fn_arguments).to_string();
     let options: Vec<String> = tc
@@ -425,7 +425,7 @@ async fn handle_ask_tool(
         ask_receiver,
         on_event,
         ctx.cancel_token,
-        SessionEvent::AskRequest(AskRequest { question, options }),
+        AgentEvent::AskRequest(AskRequest { question, options }),
         ctx.ask_deadline,
         (Duration::from_secs(ASK_TIMEOUT_SECS), TIMEOUT_REASON),
     )

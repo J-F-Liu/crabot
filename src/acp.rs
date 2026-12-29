@@ -38,8 +38,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::conversation;
-use crate::app::session_state::SessionEvent;
 use crate::app::{App, Message};
+use crabot::event::AgentEvent;
 use crabot::lock;
 use crabot::user::UserPrompt;
 
@@ -594,35 +594,35 @@ fn end_message(session_id: &str) {
 /// Forward a session stream event to every ACP feed registered for the
 /// session. Called from the stream callback in `conversation::start_dialog`;
 /// never blocks (feeds are unbounded channels).
-pub(crate) fn forward_event(session_id: &str, event: &SessionEvent) {
+pub(crate) fn forward_event(session_id: &str, event: &AgentEvent) {
     // Plain UI sessions have no registered feed — skip message-id bookkeeping.
     if !lock(&FEED_REGISTRY).contains_key(session_id) {
         return;
     }
     let event = match event {
-        SessionEvent::Content(chunk) => AcpEvent::Text {
+        AgentEvent::Content(chunk) => AcpEvent::Text {
             chunk: chunk.clone(),
             message_id: current_message_id(session_id),
         },
-        SessionEvent::Reasoning(chunk) => AcpEvent::Thought {
+        AgentEvent::Reasoning(chunk) => AcpEvent::Thought {
             chunk: chunk.clone(),
             message_id: current_message_id(session_id),
         },
-        SessionEvent::Done => {
+        AgentEvent::Done => {
             end_message(session_id);
             AcpEvent::Done { cancelled: false }
         }
-        SessionEvent::Cancelled => {
+        AgentEvent::Cancelled => {
             end_message(session_id);
             AcpEvent::Done { cancelled: true }
         }
-        SessionEvent::Error { message, .. } => {
+        AgentEvent::Error { message, .. } => {
             end_message(session_id);
             AcpEvent::Error(message.clone())
         }
         // Warnings (e.g. a truncated reply) are shown as their own message
         // before the turn ends.
-        SessionEvent::Notice(text) => {
+        AgentEvent::Notice(text) => {
             end_message(session_id);
             AcpEvent::Text {
                 chunk: text.clone(),
@@ -631,7 +631,7 @@ pub(crate) fn forward_event(session_id: &str, event: &SessionEvent) {
         }
         // `MessageReady` marks a recorded message boundary (system, user,
         // tool, or assistant); the next content chunk starts a new ACP message.
-        SessionEvent::MessageReady(_) => {
+        AgentEvent::MessageReady(_) => {
             end_message(session_id);
             return;
         }

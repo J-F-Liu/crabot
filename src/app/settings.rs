@@ -274,7 +274,9 @@ fn maybe_fetch_models(state: &SettingsState) -> Option<AppTask> {
     let generation = state.models_fetch_generation;
     Some(AppTask::perform(
         async move {
-            let models = crabot::model::fetch_available_models(&base_url, &api_key).await;
+            let models =
+                crabot::model::fetch_available_models(&base_url, &api_key, crabot::app_title())
+                    .await;
             (provider_id, generation, models)
         },
         |(provider_id, generation, result)| {

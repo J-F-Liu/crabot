@@ -725,8 +725,8 @@ pub fn markdown_to_plain(text: &str) -> String {
         match event {
             Event::Start(Tag::MetadataBlock(_)) => metadata = true,
             Event::Text(t) | Event::Code(t) => out.push_str(&t),
-            Event::InlineMath(t) => out.push_str(&crate::math::delimited_source(&t, false)),
-            Event::DisplayMath(t) => out.push_str(&crate::math::delimited_source(&t, true)),
+            Event::InlineMath(t) => out.push_str(&delimited_source(&t, false)),
+            Event::DisplayMath(t) => out.push_str(&delimited_source(&t, true)),
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {
@@ -847,4 +847,13 @@ pub fn streaming_tool_ids(dialog: &Dialog) -> HashSet<&str> {
         .filter(|tr| tr.streaming)
         .filter_map(|tr| tr.call_id.as_deref())
         .collect()
+}
+
+/// Re-wrap TeX source in its original inline or display delimiters.
+pub fn delimited_source(source: &str, display: bool) -> String {
+    if display {
+        format!("$${source}$$")
+    } else {
+        format!("${source}$")
+    }
 }

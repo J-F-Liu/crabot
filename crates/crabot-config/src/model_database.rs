@@ -75,13 +75,7 @@ impl ModelDatabase {
     /// Load the database from the embedded `assets/models.json`.
     pub fn load_embedded() -> Self {
         let models = MODEL_DB.get_or_init(|| {
-            let raw = crate::setup::ASSETS
-                .get_file("models.json")
-                .and_then(|f| f.contents_utf8())
-                .unwrap_or("");
-            if raw.is_empty() {
-                return Arc::new(HashMap::new());
-            }
+            let raw = include_str!("../assets/models.json");
             match serde_json::from_str::<RawDatabase>(raw) {
                 Ok(json) => Arc::new(parse_models(json)),
                 Err(e) => {

@@ -1,10 +1,9 @@
 //! Renderer-agnostic model of a tool call's arguments, shared by the live
-//! center pane ([`super::tool_message`]) and the HTML export
-//! ([`super::export`]) so the two never drift apart.
+//! center pane and the HTML export so the two never drift apart.
 
-use crabot::tools::arg_path;
-use crabot::tools::edit::EditParam;
-use crabot::tools::todo::{TodoItem, TodoStatus};
+use crate::tools::arg_path;
+use crate::tools::edit::EditParam;
+use crate::tools::todo::{TodoItem, TodoStatus};
 use serde_json::Value;
 
 /// One entry of an `edits` argument: parsed old/new text, or the raw JSON when

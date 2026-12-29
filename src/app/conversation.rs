@@ -1,5 +1,6 @@
 use crabot::HashSetExt;
 use crabot::chat::{Turn, TurnBody, markdown_to_plain};
+use crabot::event::AgentEvent;
 use crabot::model::ModelConfig;
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
 use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserAttachment, UserPrompt, WorkMode};
@@ -26,6 +27,19 @@ use crate::views::session_list::{
     mark_loading, relabel_actions, restore_load_earlier,
 };
 use crate::views::{self, SCROLL_STEP};
+
+/// Outcome of an HTML export attempt.
+#[derive(Debug, Clone)]
+pub(crate) enum ExportOutcome {
+    /// The save dialog was cancelled.
+    Cancelled,
+    /// The file was written and opened in the default browser.
+    Saved,
+    /// The file was written but could not be opened in a browser.
+    SavedButNotOpened(String),
+    /// The export failed (e.g. the file could not be written).
+    Failed(String),
+}
 
 /// Header title for copy/export, with the untitled placeholder localized.
 fn localized_header_title(app: &App) -> String {
@@ -113,8 +127,8 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
             return export_session_html(app);
         }
         ConversationEvent::ExportSessionHtmlDone(outcome) => match outcome {
-            export::ExportOutcome::Cancelled | export::ExportOutcome::Saved => {}
-            export::ExportOutcome::SavedButNotOpened(error) => {
+            ExportOutcome::Cancelled | ExportOutcome::Saved => {}
+            ExportOutcome::SavedButNotOpened(error) => {
                 let lang = app.settings.language;
                 return show_message_dialog(
                     rfd::MessageLevel::Warning,
@@ -122,7 +136,7 @@ pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
                     &error,
                 );
             }
-            export::ExportOutcome::Failed(error) => {
+            ExportOutcome::Failed(error) => {
                 let lang = app.settings.language;
                 return show_message_dialog(
                     rfd::MessageLevel::Error,
@@ -373,7 +387,7 @@ fn export_session_html(app: &App) -> AppTask {
         async move {
             let Some(handle) = dialog.save_file().await else {
                 return Message::Conversation(ConversationEvent::ExportSessionHtmlDone(
-                    export::ExportOutcome::Cancelled,
+                    ExportOutcome::Cancelled,
                 ));
             };
             let path = handle.path().to_path_buf();
@@ -388,15 +402,15 @@ fn export_session_html(app: &App) -> AppTask {
                     theme_preset,
                 );
                 if let Err(e) = std::fs::write(&path, html) {
-                    return export::ExportOutcome::Failed(
+                    return ExportOutcome::Failed(
                         lang.tr("Failed to write {}: {e}")
                             .replacen("{}", &path.display().to_string(), 1)
                             .replacen("{e}", &e.to_string(), 1),
                     );
                 }
                 match open::that(&path) {
-                    Ok(()) => export::ExportOutcome::Saved,
-                    Err(e) => export::ExportOutcome::SavedButNotOpened(
+                    Ok(()) => ExportOutcome::Saved,
+                    Err(e) => ExportOutcome::SavedButNotOpened(
                         lang.tr("Wrote {} but could not open it in a browser: {e}")
                             .replacen("{}", &path.display().to_string(), 1)
                             .replacen("{e}", &e.to_string(), 1),
@@ -405,7 +419,7 @@ fn export_session_html(app: &App) -> AppTask {
             })
             .await
             .unwrap_or_else(|e| {
-                export::ExportOutcome::Failed(format!("{}: {e}", lang.tr("Export task failed")))
+                ExportOutcome::Failed(format!("{}: {e}", lang.tr("Export task failed")))
             });
             Message::Conversation(ConversationEvent::ExportSessionHtmlDone(outcome))
         }
@@ -540,7 +554,7 @@ fn close_tab(app: &mut App, number: usize) -> AppTask {
     session_state::cancel_pending_task(app, number);
     let removed_session = &app.conversation.session_tabs[pos].session;
     tracing::debug!(tab = number, session = %removed_session.id, "session tab closed");
-    snapshot::cleanup(&removed_session.workspace, &removed_session.id);
+    crabot::snapshot::cleanup(&removed_session.workspace, &removed_session.id);
     // Resolve any ACP feed still registered for this session so its handler cannot hang.
     crate::acp::end_session(&removed_session.id, false, Some("session closed".into()));
     app.conversation.session_tabs.remove(pos);
@@ -1179,7 +1193,11 @@ fn restore_multi_draft(app: &mut App, pending: &PendingMultiSend) -> AppTask {
         "⚠️ Multi-model prompt was **not executed** because a selected model became unavailable:",
     );
     let notice = session_state::unexecuted_prompt_notice(reason, &pending.prompt);
-    session_state::session_event(app, pending.source_tab_number, SessionEvent::Notice(notice))
+    session_state::session_event(
+        app,
+        pending.source_tab_number,
+        SessionEvent::Agent(AgentEvent::Notice(notice)),
+    )
 }
 
 /// Create (or reuse for the first target) the target sessions and launch all streams.
@@ -1377,7 +1395,7 @@ fn cancel_pending_prompt(app: &mut App, number: usize) -> AppTask {
         "⚠️ The pending prompt was discarded and **not executed**:",
         &prompt,
     );
-    session_state::session_event(app, number, SessionEvent::Notice(notice))
+    session_state::session_event(app, number, SessionEvent::Agent(AgentEvent::Notice(notice)))
 }
 
 fn resend_session(app: &mut App) -> AppTask {
@@ -1558,24 +1576,28 @@ fn start_dialog(
     // Fresh token and retry/stop state per stream: stale state can't leak in.
     let (cancel_token, stream_gen) = tab.session_state.begin_stream();
 
-    let config = crate::llm::SendConfig {
+    let request = crate::llm::AgentRequest {
         model,
         workspace,
         session_id: tab.session.id.clone(),
-        tab_number,
         system_prompt,
         user_prompt,
         tools,
-        injected_prompt: tab.session_state.injected_prompt.clone(),
-        ask_receiver: ask_rx,
-        ask_deadline: tab.session_state.ask_deadline.clone(),
-        task_receiver: task_rx,
         user_agent: crabot::app_title().to_string(),
+        max_iterations: app.settings.max_iterations,
+        stream_stall_timeout_secs: app.settings.stream_stall_timeout,
+    };
+    let control = crate::llm::RunControl {
+        tab_number,
+        injected_prompt: tab.session_state.injected_prompt.clone(),
+        ask: crate::llm::AskChannel {
+            receiver: ask_rx,
+            deadline: tab.session_state.ask_deadline.clone(),
+        },
+        task_receiver: task_rx,
         cancel_token: cancel_token.clone(),
         stream_gen,
         retry_signal: tab.session_state.retry_signal.clone(),
-        max_iterations: app.settings.max_iterations,
-        stream_stall_timeout_secs: app.settings.stream_stall_timeout,
         image_cache: tab.session_state.image_cache.clone(),
     };
 
@@ -1594,11 +1616,12 @@ fn start_dialog(
     let handle = crate::app::task::tokio_handle();
     let producer = handle.spawn(async move {
         let cancel = cancel_token.clone();
-        let mut callback = move |msg: SessionEvent| {
+        let mut callback = move |msg: AgentEvent| {
             let cancel = cancel.clone();
             let tx = tx.clone();
             // Feed the ACP bridge while the stream runs (sync, non-blocking).
             crate::acp::forward_event(&session_id, &msg);
+            let msg = SessionEvent::Agent(msg);
             async move {
                 let ok = tx
                     .send(Message::Conversation(ConversationEvent::SessionEvent(
@@ -1610,7 +1633,7 @@ fn start_dialog(
             }
             .boxed()
         };
-        crate::llm::send_stream(config, history, &mut callback).await;
+        crate::llm::send_stream(request, control, history, &mut callback).await;
     });
     AppTask::batch([scroll_task, AppTask::stream(rx, producer)])
 }

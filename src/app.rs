@@ -5,7 +5,6 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -428,7 +427,7 @@ pub(crate) struct App {
     pub(crate) acp: crate::acp::AcpState,
     pub overlay: OverlayState,
     /// Per-workspace shared snapshot locks held until exit.
-    pub(crate) snapshot_locks: HashMap<PathBuf, File>,
+    pub(crate) snapshot_locks: HashMap<PathBuf, snapshot::WorkspaceLock>,
     /// Set when the domain asks GPUI to quit the application after cleanup.
     pub(crate) quit_requested: bool,
     /// Guards one-time process cleanup (`save_settings`, snapshot cleanup, process stop).
@@ -566,7 +565,7 @@ pub(crate) enum ConversationEvent {
     /// Export the current session to an HTML file (opens a save dialog).
     ExportSessionHtml,
     /// Result of the HTML export.
-    ExportSessionHtmlDone(crate::views::export::ExportOutcome),
+    ExportSessionHtmlDone(crate::app::conversation::ExportOutcome),
     SearchEvent(crate::views::SearchEvent),
     /// Files dropped onto the main window in one OS drop batch.
     FilesDropped(Vec<PathBuf>),

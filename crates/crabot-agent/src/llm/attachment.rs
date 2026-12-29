@@ -5,9 +5,9 @@ use std::path::Path;
 
 use genai::chat::{ChatMessage, ContentPart, MessageContent};
 
-use crabot::chat::{attachment_marker_items, attachment_text, image_marker_text};
-use crabot::tools::{read_text_attachment, resolve_path};
-use crabot::user::AttachmentKind;
+use crate::chat::{attachment_marker_items, attachment_text, image_marker_text};
+use crate::tools::{read_text_attachment, resolve_path};
+use crate::user::AttachmentKind;
 
 /// Read text attachments and rewrite image attachments in place. Idempotent:
 /// messages without attachment markers pass through unchanged.

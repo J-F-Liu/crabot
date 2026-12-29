@@ -1734,39 +1734,28 @@ version = "2.0.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
- "arrayvec",
  "axum",
- "base64 0.23.1",
  "chrono",
+ "crabot-agent",
  "crabot-config",
  "crabot-tools",
  "dunce",
  "flate2",
  "futures",
  "genai",
- "gh-emoji",
  "gpui-kit",
  "http",
- "ignore",
  "image",
  "include_dir",
  "indexmap 2.15.0",
  "libc",
- "linkify",
  "objc2-app-kit 0.3.2",
  "open",
- "pulldown-cmark",
- "pulldown-cmark-escape",
- "ratex-layout",
- "ratex-parser",
- "ratex-svg",
- "ratex-types",
  "raw-window-handle",
  "regex",
  "reqwest 0.13.5",
  "resvg",
  "rfd",
- "ron",
  "semver",
  "serde",
  "serde_json",
@@ -1786,6 +1775,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabot-agent"
+version = "2.0.0"
+dependencies = [
+ "arrayvec",
+ "base64 0.23.1",
+ "chrono",
+ "crabot-config",
+ "crabot-tools",
+ "dunce",
+ "futures",
+ "genai",
+ "gh-emoji",
+ "ignore",
+ "linkify",
+ "pulldown-cmark",
+ "pulldown-cmark-escape",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
+ "regex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "crabot-config"
 version = "2.0.0"
 dependencies = [
@@ -1799,8 +1819,10 @@ dependencies = [
  "ron",
  "serde",
  "serde_ignored",
+ "serde_json",
  "shell-words",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

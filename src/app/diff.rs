@@ -4,10 +4,10 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::snapshot::{diff_root, diff_sides};
 use super::task::AppTask;
 use super::{App, Message, spawn_detached};
 use crabot::i18n::Lang;
+use crabot::snapshot::{diff_root, diff_sides};
 
 /// Outcome of opening a diff — only a failure carries a message for the UI.
 type DiffOutcome = Result<(), String>;

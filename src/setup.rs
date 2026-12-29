@@ -15,14 +15,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 pub static ASSETS: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets");
 
-/// Embedded default models configuration.
-pub fn default_models() -> &'static str {
-    ASSETS
-        .get_file("models.ron")
-        .and_then(|f| f.contents_utf8())
-        .unwrap_or("")
-}
-
 /// Embedded default custom-tools configuration.
 pub use crabot_tools::setup::default_tools;
 

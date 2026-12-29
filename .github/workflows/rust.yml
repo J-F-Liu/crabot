@@ -28,3 +28,17 @@ jobs:
       run: cargo clippy --workspace --all-targets -- -D warnings
     - name: Lint without the embedded interpreter
       run: cargo clippy -p crabot-tools --all-targets --no-default-features -- -D warnings
+    - name: Check GUI-free crates
+      run: |
+        for pkg in crabot-tools crabot-config crabot-agent; do
+          deps=$(cargo tree --locked -p "$pkg" --all-features --edges all --prefix none)
+          for banned in gpui gpui-kit gpui-component rfd open; do
+            if printf '%s\n' "$deps" | grep -qE "^${banned} v"; then
+              echo "$pkg must not depend on $banned" >&2
+              exit 1
+            fi
+          done
+        done
+        cargo test -p crabot-tools
+        cargo test -p crabot-config
+        cargo test -p crabot-agent --all-features

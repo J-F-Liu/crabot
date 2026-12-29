@@ -1,7 +1,7 @@
 //! LLM stream lifecycle: acquisition, event forwarding, the stall watchdog,
 //! and transient-failure retry classification.
 
-use futures::{StreamExt, future::BoxFuture};
+use futures::StreamExt;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,9 @@ use genai::chat::{
 };
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
-use crate::app::session_state::{RetryInfo, RetrySignal, SessionEvent};
-use crabot::chat::assistant_msg_is_empty;
-use crabot::model::ModelInfo;
+use crate::chat::assistant_msg_is_empty;
+use crate::event::{AgentEvent, EventCallback, RetryInfo, RetrySignal};
+use crate::model::ModelInfo;
 
 /// Default wait between auto-retry attempts after a transient failure.
 pub(super) const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -528,13 +528,13 @@ pub(super) fn failure_message(
 
 /// Emit the thinking phase once, then `event`; false = cancelled.
 async fn emit_chunk(
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
     thinking_signaled: &mut bool,
-    event: SessionEvent,
+    event: AgentEvent,
 ) -> bool {
     if !*thinking_signaled {
         *thinking_signaled = true;
-        if !on_event(SessionEvent::PhaseChange(DialogPhase::LlmThinking)).await {
+        if !on_event(AgentEvent::PhaseChange(DialogPhase::LlmThinking)).await {
             return false;
         }
     }
@@ -555,7 +555,7 @@ pub(super) async fn stream_attempt(
     ctx: &StreamCtx<'_>,
     chat_req: &ChatRequest,
     stall_timeout_secs: u64,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) -> AttemptOutcome {
     let (mut stream, mut pending_event) = match try_acquire_stream(ctx, chat_req).await {
         Ok(Some(acquired)) => (acquired.stream, acquired.first),
@@ -596,10 +596,10 @@ pub(super) async fn stream_attempt(
         let session_event = match event {
             // Skip empty chunks, so a UI placeholder isn't created for them.
             Ok(ChatStreamEvent::Chunk(chunk)) if !chunk.content.is_empty() => {
-                Some(SessionEvent::Content(chunk.content))
+                Some(AgentEvent::Content(chunk.content))
             }
             Ok(ChatStreamEvent::ReasoningChunk(chunk)) if !chunk.content.is_empty() => {
-                Some(SessionEvent::Reasoning(chunk.content))
+                Some(AgentEvent::Reasoning(chunk.content))
             }
             Ok(ChatStreamEvent::End(end)) => {
                 tracing::debug!(
@@ -608,7 +608,7 @@ pub(super) async fn stream_attempt(
                     end.captured_usage
                 );
                 let usage = end.captured_usage.clone();
-                if !on_event(SessionEvent::TokenUsage(usage)).await {
+                if !on_event(AgentEvent::TokenUsage(usage)).await {
                     return AttemptOutcome::Cancelled;
                 }
                 return attempt_finished(ctx, end);
@@ -639,7 +639,7 @@ pub(super) async fn pause_before_retry(
     delay: Duration,
     reason: &str,
     status: Cow<'static, str>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
     ctx: &StreamCtx<'_>,
 ) -> bool {
     // Drop a click that landed after an earlier countdown had already ended.
@@ -653,7 +653,7 @@ pub(super) async fn pause_before_retry(
         "transient LLM failure, retrying in {delay_secs}s"
     );
     for seconds_left in (1..=delay_secs).rev() {
-        if !on_event(SessionEvent::RetryCountdown {
+        if !on_event(AgentEvent::RetryCountdown {
             stream_gen: ctx.stream_gen,
             info: RetryInfo {
                 attempt: attempt + 1,
@@ -677,5 +677,5 @@ pub(super) async fn pause_before_retry(
         }
     }
     // Countdown finished — clear the stale countdown status before the next attempt.
-    on_event(SessionEvent::PhaseChange(DialogPhase::LlmLoading)).await
+    on_event(AgentEvent::PhaseChange(DialogPhase::LlmLoading)).await
 }

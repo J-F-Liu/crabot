@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [workspace]
-members = ["crates/crabot-tools", "crates/crabot-config"]
+members = ["crates/crabot-tools", "crates/crabot-config", "crates/crabot-agent"]
 
 [workspace.package]
 version = "2.0.0"
@@ -89,6 +89,8 @@ python = ["bashkit", "crabot-tools/python"]
 crabot-tools = { path = "crates/crabot-tools", default-features = false }
 # Persisted config schema; re-exported as `crabot::config`/`model`/`settings`/`i18n`.
 crabot-config = { path = "crates/crabot-config" }
+# Headless agent core; re-exported under the legacy `crabot::*` module paths.
+crabot-agent = { path = "crates/crabot-agent", features = ["export"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -99,14 +101,9 @@ tokio.workspace = true
 indexmap.workspace = true
 regex = "1.12.4"
 
-ignore.workspace = true
 dunce.workspace = true
-gh-emoji = "1.0.8"
-ron.workspace = true
-pulldown-cmark.workspace = true
 include_dir = "0.7.4"
 http.workspace = true
-arrayvec = { version = "0.7.8", features = ["serde"] }
 # The app decodes the window icon and clipboard images; the shared image entry supplies the rest.
 image = { workspace = true, features = ["ico", "pnm", "tiff"] }
 reqwest.workspace = true
@@ -120,23 +117,16 @@ zip = { version = "9.9.0", default-features = false, features = [
 ] }
 flate2 = "1.1.9"
 tar = "0.4.46"
-linkify = "0.12.0"
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2.5"
 tempfile.workspace = true
 strum.workspace = true
-pulldown-cmark-escape = "0.11"
 agent-client-protocol = { version = "5", features = ["stdio"] }
 agent-client-protocol-http = { version = "5", features = ["server"] }
 axum = "0.8"
 which.workspace = true
-base64 = "0.23.1"
-ratex-parser = "0.1.16"
-ratex-layout = "0.1.16"
-ratex-types = "0.1.16"
-ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
 gpui-kit = { version = "=1.2.0", features = ["syntect"] }
 raw-window-handle = "0.6"
 resvg = "0.49.0"

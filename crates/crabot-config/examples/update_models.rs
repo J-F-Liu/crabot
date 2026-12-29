@@ -1,12 +1,12 @@
-//! Regenerate `assets/models.json` from models.dev and models-cn.
+//! Regenerate `crates/crabot-config/assets/models.json` from models.dev and models-cn.
 //!
 //! models.dev supplies the base model catalog plus USD offers. models-cn
 //! overlays official CNY offers for mainland Chinese providers.
 //!
 //! Usage:
-//!   cargo run --example update_models
-//!   cargo run --example update_models -- --models-dev tmp/models_dev.json --models-cn tmp/models_cn.json
-//!   cargo run --example update_models -- --output /tmp/models.json
+//!   cargo run -p crabot-config --example update_models
+//!   cargo run -p crabot-config --example update_models -- --models-dev tmp/models_dev.json --models-cn tmp/models_cn.json
+//!   cargo run -p crabot-config --example update_models -- --output /tmp/models.json
 //!
 //! The output keeps one compact model per line: small enough for the binary,
 //! while still producing readable diffs.
@@ -165,7 +165,7 @@ struct CnTokenRange {
     max_inclusive: Option<u32>,
 }
 
-// ── output schema (parsed by src/model_database.rs) ─────────────────
+// ── output schema (parsed by crates/crabot-config/src/model_database.rs) ──
 
 #[derive(Debug, Default)]
 struct Catalog {
@@ -338,7 +338,7 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 fn print_usage() {
     println!(
         "Usage: update_models [--models-dev URL|PATH] [--models-cn URL|PATH] [--output PATH]\n\
-         Defaults: models.dev api.json, models-cn v1 api.json, assets/models.json"
+         Defaults: models.dev api.json, models-cn v1 api.json, crates/crabot-config/assets/models.json"
     );
 }
 
@@ -350,9 +350,10 @@ async fn load_source(source: &str) -> Result<String, String> {
             .map_err(|e| format!("Failed to read {source}: {e}"));
     }
 
-    crabot::setup::install_crypto_provider();
+    crabot_tools::setup::install_crypto_provider();
+    crabot_tools::set_app_title(concat!("Crabot v", env!("CARGO_PKG_VERSION")));
     let client = reqwest::Client::builder()
-        .user_agent(crabot::app_title())
+        .user_agent(crabot_tools::app_title())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .build()

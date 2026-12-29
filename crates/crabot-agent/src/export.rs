@@ -10,18 +10,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use base64::Engine as _;
-use crabot::chat::{Dialog, Turn, TurnBody, markdown_options, streaming_tool_ids, tool_items};
-use crabot::i18n::Lang;
-use crabot::session::Session;
-use crabot::settings::ThemePreset;
-use crabot::tools::ImageBudget;
-use crabot::user::AttachmentKind;
-use gpui_kit::Rgba;
+use crabot_config::palette::{self, ModeColors, PaletteColor};
+use crabot_config::settings::ThemePreset;
 use pulldown_cmark::{Event, Tag, html};
 use serde_json::Value;
 
-use super::theme::{self, ModeColors};
-use super::tool_view::{self, ArgRow, EditRow, TodoRow, TodoState};
+use crate::chat::{Dialog, Turn, TurnBody, markdown_options, streaming_tool_ids, tool_items};
+use crate::i18n::Lang;
+use crate::session::Session;
+use crate::tool_view::{self, ArgRow, EditRow, TodoRow, TodoState};
+use crate::tools::ImageBudget;
+use crate::user::AttachmentKind;
 
 /// Write a formatted string into `out`, ignoring the infallible `fmt::Error`.
 macro_rules! w {
@@ -34,19 +33,6 @@ macro_rules! w {
 /// fetches (images included) — the file is opened in a real browser with
 /// LLM-derived content, so it must not execute anything or phone home.
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
-
-/// Outcome of an HTML export attempt.
-#[derive(Debug, Clone)]
-pub(crate) enum ExportOutcome {
-    /// The save dialog was cancelled.
-    Cancelled,
-    /// The file was written and opened in the default browser.
-    Saved,
-    /// The file was written but could not be opened in a browser.
-    SavedButNotOpened(String),
-    /// The export failed (e.g. the file could not be written).
-    Failed(String),
-}
 
 /// Shared rendering context for a single export pass.
 struct RenderCtx<'a> {
@@ -81,7 +67,7 @@ impl<'a> ImageEmbedder<'a> {
     /// `data:` URI for a session image path; `None` when it cannot be embedded.
     /// Failures are cached too, so repeats skip disk I/O.
     fn data_uri(&self, path: &str) -> Option<Rc<str>> {
-        let resolved = crabot::tools::resolve_path(path, self.workspace)
+        let resolved = crate::tools::resolve_path(path, self.workspace)
             .inspect_err(|error| {
                 tracing::warn!(path, %error, "export image path could not be resolved");
             })
@@ -98,7 +84,7 @@ impl<'a> ImageEmbedder<'a> {
 
 /// Encode one image file within [`EXPORT_IMAGE_BUDGET`] as a `data:` URI.
 fn encode_data_uri(path: &Path) -> Option<Rc<str>> {
-    let encoded = crabot::tools::encode_for_request(path, &EXPORT_IMAGE_BUDGET)
+    let encoded = crate::tools::encode_for_request(path, &EXPORT_IMAGE_BUDGET)
         .inspect_err(|error| {
             tracing::warn!(path = %path.display(), %error, "failed to encode image for export");
         })
@@ -111,7 +97,7 @@ fn encode_data_uri(path: &Path) -> Option<Rc<str>> {
 }
 
 /// Render the whole session as a standalone HTML document.
-pub(crate) fn render_session_html(
+pub fn render_session_html(
     session: &Session,
     title: &str,
     lang: Lang,
@@ -123,7 +109,7 @@ pub(crate) fn render_session_html(
         expanded_dialogs,
         expanded_turns,
         lang,
-        colors: theme::colors_for(preset),
+        colors: palette::colors_for(preset),
         images: ImageEmbedder::new(&session.workspace),
     };
     let mut body = String::new();
@@ -171,7 +157,7 @@ pub(crate) fn render_session_html(
 
 /// CSS variables derived from the selected theme preset.
 fn theme_css(colors: &ModeColors) -> String {
-    let alpha = |color: Rgba, a: f32| Rgba { a, ..color };
+    let alpha = |color: PaletteColor, a: f32| PaletteColor { a, ..color };
     let variables = [
         ("--bg", colors.bg),
         ("--card", colors.card),
@@ -204,14 +190,14 @@ fn theme_css(colors: &ModeColors) -> String {
     ];
     let mut css = String::from(":root{");
     for (name, color) in variables {
-        w!(css, "{name}:{};", theme::css_color(color));
+        w!(css, "{name}:{};", palette::css_color(color));
     }
     css.push('}');
     css
 }
 
 /// Derive a filesystem-safe default file name from the session title.
-pub(crate) fn default_export_filename(title: &str) -> String {
+pub fn default_export_filename(title: &str) -> String {
     let mut name: String = title
         .chars()
         .map(|c| {
@@ -665,7 +651,7 @@ fn render_tool_image(
     let Some(Ok(text)) = result else {
         return;
     };
-    let Some(path) = crabot::tools::image_result_path(text) else {
+    let Some(path) = crate::tools::image_result_path(text) else {
         return;
     };
     let Some(uri) = ctx.images.data_uri(path) else {
@@ -745,8 +731,8 @@ fn render_ask_answer(label: &str, class: &str, answer: &str, out: &mut String) {
 /// Escape table-cell math pipes and linkify bare URLs (matching the center
 /// pane), then render Markdown to HTML with raw HTML and unsafe destinations
 /// neutralized.
-fn markdown_to_html(text: &str, text_color: Rgba) -> String {
-    let source = crabot::chat::markdown_source(text);
+fn markdown_to_html(text: &str, text_color: PaletteColor) -> String {
+    let source = crate::chat::markdown_source(text);
     let parser =
         pulldown_cmark::Parser::new_ext(&source, markdown_options()).map(|event| match event {
             Event::Html(text) => Event::Html(escape_html(&text).into()),
@@ -799,9 +785,9 @@ fn markdown_to_html(text: &str, text_color: Rgba) -> String {
 }
 
 /// Render a formula as inline SVG for the exported page, falling back to source.
-fn math_html(source: &str, display: bool, text_color: Rgba) -> String {
-    let rgba = theme::rgba_u8(text_color);
-    match crabot::math::render_formula(source, display, 14.0, rgba) {
+fn math_html(source: &str, display: bool, text_color: PaletteColor) -> String {
+    let rgba = palette::rgba_u8(text_color);
+    match crate::math::render_formula(source, display, 14.0, rgba) {
         Ok(rendered) => {
             if display {
                 format!("<span class=\"math math-display\">{}</span>", rendered.svg)
@@ -814,7 +800,7 @@ fn math_html(source: &str, display: bool, text_color: Rgba) -> String {
             }
         }
         Err(_) => {
-            let raw = crabot::math::delimited_source(source, display);
+            let raw = crate::math::delimited_source(source, display);
             format!(
                 "<span class=\"math math-fallback\">{}</span>",
                 escape_html(&raw)

@@ -79,14 +79,7 @@ fn render_formula_inner(
     })
 }
 
-/// Re-wrap TeX source in its original inline or display delimiters.
-pub fn delimited_source(source: &str, display: bool) -> String {
-    if display {
-        format!("$${source}$$")
-    } else {
-        format!("${source}$")
-    }
-}
+pub use crate::chat::delimited_source;
 
 /// Drop the `pt` suffix on RaTeX's root `width`/`height`, which already hold the
 /// exact user-unit values of `viewBox`, so SVG dimensions match widget layout.

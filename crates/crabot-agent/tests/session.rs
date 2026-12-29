@@ -1,4 +1,4 @@
-//! Integration tests for session persistence in `crabot::session`.
+//! Integration tests for session persistence in `crabot_agent::session`.
 
 mod common;
 
@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use common::TempDir;
-use crabot::chat::{ToolResult, TurnBody};
-use crabot::model::ModelConfig;
-use crabot::session::{
+use crabot_agent::chat::{ToolResult, TurnBody};
+use crabot_agent::model::ModelConfig;
+use crabot_agent::session::{
     RENEW_HINT_PROMPT, Session, SessionOptions, SessionRecord, list_session_months,
     list_session_paths, recent_months,
 };
-use crabot::tools::FileAccess;
+use crabot_agent::tools::FileAccess;
 use genai::chat::{
     ChatMessage, ChatRole, ContentPart, MessageContent, Tool as GenaiTool, ToolCall, ToolResponse,
 };
@@ -431,8 +431,8 @@ fn tool_call_counts_track_history() {
 
 #[test]
 fn rebuild_dialogs_groups_prompts_ask_and_attachments() {
-    use crabot::chat::attachment_marker_message;
-    use crabot::user::{AttachmentKind, UserAttachment, WorkMode};
+    use crabot_agent::chat::attachment_marker_message;
+    use crabot_agent::user::{AttachmentKind, UserAttachment, WorkMode};
 
     let attachments = vec![
         UserAttachment::new(AttachmentKind::Text, "notes.txt"),
@@ -625,7 +625,7 @@ fn compact_keeps_prompts_and_final_replies() {
 
 #[test]
 fn compact_preserves_ask_exchanges() {
-    use crabot::tools::ask::TIMEOUT_REASON;
+    use crabot_agent::tools::ask::TIMEOUT_REASON;
 
     let mut session = Session::new();
     session.push_message(user_prompt("code", "fix it"));
@@ -1018,9 +1018,9 @@ fn tracked_files_use_one_workspace_key_per_file() {
 
 #[test]
 fn search_finds_dialog_and_turn_headers() {
-    use crabot::chat::{ToolCall, Turn};
-    use crabot::session::SearchHitKind;
-    use crabot::user::WorkMode;
+    use crabot_agent::chat::{ToolCall, Turn};
+    use crabot_agent::session::SearchHitKind;
+    use crabot_agent::user::WorkMode;
 
     let mut session = Session::new();
     session.add_dialog("Fix the script".into(), Some(WorkMode::from("code")));
@@ -1094,7 +1094,7 @@ fn search_finds_dialog_and_turn_headers() {
 
 #[test]
 fn pop_last_turn_drops_empty_dialogs() {
-    use crabot::chat::Turn;
+    use crabot_agent::chat::Turn;
 
     let mut session = Session::new();
     session.add_dialog("test".into(), None);

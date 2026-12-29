@@ -12,6 +12,7 @@ publish = false
 # `bashkit` feature out of config-only builds.
 crabot-tools = { path = "../crabot-tools", default-features = false }
 serde.workspace = true
+serde_json.workspace = true
 # Report unknown config-file fields instead of silently ignoring typos.
 serde_ignored = "0.1"
 ron.workspace = true
@@ -28,3 +29,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true

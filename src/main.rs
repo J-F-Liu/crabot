@@ -6,7 +6,6 @@ use gpui_kit::{AppContext as _, AsyncApp};
 mod acp;
 mod app;
 mod app_view;
-mod llm;
 mod notice;
 mod system;
 mod views;
@@ -21,7 +20,7 @@ use gpui_kit::{Bounds, WindowBounds, point, px, size};
 use app::task;
 use app_view::AppView;
 use crabot::setup;
-pub(crate) use crabot::{model, tools};
+pub(crate) use crabot::{llm, model, tools};
 
 use views::icons::AppAssets;
 

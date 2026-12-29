@@ -1,56 +1,74 @@
-//! Per-session file snapshots backing the right-pane Revert buttons: the first
-//! `write`/`edit` on a file stores its pre-image in `.agent/snapshots/{session_id}`
-//! (`{hash}.existed`, or an empty `{hash}.created` for new files), Revert
-//! restores or deletes it, and a click diffs it in VS Code against a copy in
-//! `.agent/diffs/`. Snapshots may hold secrets — `.agent/` is gitignored and
-//! deleted on tab close / app exit.
+//! App-side snapshot glue: still holds the Revert buttons' `AppTask` plumbing
+//! and per-workspace locks; the file store lives in `crabot-agent::snapshot`.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use super::task::AppTask;
+use crabot::i18n::Lang;
+use crabot::snapshot::{self, SnapshotError};
 
 use super::session_tab::SessionTab;
+use super::task::AppTask;
 use super::{App, Message};
-use crabot::chat::ToolCall;
-use crabot::i18n::Lang;
-use crabot::tools::{arg_path, resolve_path_partial, workspace_key};
 
 /// Outcome of a single background revert — `Ok(raw)` unlists the file, `Err` shows the message.
 type RevertOutcome = Result<String, String>;
-
-fn snapshots_root(workspace: &Path) -> PathBuf {
-    workspace.join(".agent").join("snapshots")
-}
-
-fn snapshot_dir(workspace: &Path, session_id: &str) -> PathBuf {
-    snapshots_root(workspace).join(session_id)
-}
-
-/// Diff-side copies live beside the snapshots, so removing one never blocks the other.
-fn diffs_root(workspace: &Path) -> PathBuf {
-    workspace.join(".agent").join("diffs")
-}
 
 /// Advisory-lock file marking an instance as active on a workspace.
 fn lock_file(workspace: &Path) -> PathBuf {
     workspace.join(".agent").join("snapshots.lock")
 }
 
-// ── cross-instance workspace locks ────────────────────────────────
-// Every running instance holds a shared lock per active workspace for its
-// whole lifetime; exit-time cleanup takes an exclusive lock (after dropping
-// its own shared one) to detect whether another instance is still alive.
-fn open_lock_file(workspace: &Path) -> std::io::Result<File> {
+fn open_lock_file(workspace: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(lock_file(workspace))
+}
+
+/// Shared workspace lock held for the lifetime of an instance on that workspace.
+///
+/// Every running instance holds a shared lock per active workspace; exit-time
+/// cleanup probes an exclusive lock (after dropping its own) to detect whether
+/// another instance is still alive.
+pub(crate) struct WorkspaceLock {
+    /// Held only to keep the shared lock alive until this guard is dropped.
+    #[allow(dead_code)]
+    file: File,
+}
+
+impl WorkspaceLock {
+    /// Take the shared lock once; callers keep it until app exit.
+    pub(crate) fn acquire_shared(workspace: &Path) -> io::Result<Self> {
+        let file = open_lock_file(workspace)?;
+        file.lock_shared()?;
+        Ok(Self { file })
+    }
+}
+
+/// Outcome of clearing snapshot roots at exit.
+enum CleanupStatus {
+    /// No other instance held the workspace lock; roots were cleared.
+    Cleaned,
+    /// Another instance still holds the shared lock; snapshots kept.
+    Busy,
+}
+
+/// Clear a workspace's snapshot roots when no other instance still holds the
+/// workspace lock. The caller must drop its own lock first.
+fn cleanup_if_unused(workspace: &Path) -> io::Result<CleanupStatus> {
+    let probe = open_lock_file(workspace)?;
+    match probe.try_lock() {
+        Ok(()) => {
+            snapshot::clear_workspace(workspace)?;
+            Ok(CleanupStatus::Cleaned)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(CleanupStatus::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// Take the shared workspace lock once, held until app exit, so a concurrent
@@ -60,152 +78,14 @@ pub(crate) fn retain_workspace_lock(app: &mut App, workspace: &Path) {
     if workspace.as_os_str().is_empty() || app.snapshot_locks.contains_key(workspace) {
         return;
     }
-    match open_lock_file(workspace).and_then(|file| file.lock_shared().map(|()| file)) {
-        Ok(file) => {
-            app.snapshot_locks.insert(workspace.to_path_buf(), file);
+    match WorkspaceLock::acquire_shared(workspace) {
+        Ok(lock) => {
+            app.snapshot_locks.insert(workspace.to_path_buf(), lock);
         }
         Err(e) => {
             tracing::debug!(workspace = %workspace.display(), "failed to lock snapshots.lock: {e}")
         }
     }
-}
-
-/// Stable per-file filename — hash of the canonical key, so capture and
-/// revert agree without any path sanitization.
-fn key_file(key: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-/// Canonical key for a tool path — same resolution at capture and revert.
-fn canonical_key(workspace: &Path, path: &str) -> Option<String> {
-    resolve_path_partial(path, workspace)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Snapshot paths for a canonical key — `existed` holds the original content,
-/// `created` (empty) marks a file the session created.
-fn snapshot_paths(dir: &Path, key: &str) -> (PathBuf, PathBuf) {
-    let hash = key_file(key);
-    (
-        dir.join(format!("{hash}.existed")),
-        dir.join(format!("{hash}.created")),
-    )
-}
-
-/// Capture the original content of `path` — first capture wins.
-/// Returns `false` (no Revert button) for unresolvable paths or binary files.
-fn capture_into(workspace: &Path, session_id: &str, path: &str) -> bool {
-    let Some(key) = canonical_key(workspace, path) else {
-        return false;
-    };
-    let dir = snapshot_dir(workspace, session_id);
-    let (existed_file, created_file) = snapshot_paths(&dir, &key);
-    if existed_file.exists() || created_file.exists() {
-        return true;
-    }
-    // `existed` → Revert restores content; `created` → Revert deletes the file.
-    let (file, content) = match std::fs::read_to_string(&key) {
-        Ok(content) => (existed_file, content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (created_file, String::new()),
-        Err(_) => return false,
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    // `create_new` → first writer wins; a racing capture keeps the original pre-image.
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)
-    else {
-        return true; // already snapshotted
-    };
-    let Ok(()) = f.write_all(content.as_bytes()) else {
-        // No snapshot means no Revert button — worth surfacing in the log.
-        tracing::warn!(path = %key, "failed to write snapshot, revert unavailable");
-        let _ = std::fs::remove_file(&file);
-        return false;
-    };
-    true
-}
-
-/// Snapshot `write`/`edit` targets off the UI thread, returning each target's
-/// workspace key. Awaited before execution so the pre-image read wins.
-pub(crate) async fn capture_tool_targets(
-    workspace: PathBuf,
-    session_id: String,
-    tcs: &[ToolCall],
-) -> Vec<String> {
-    if workspace.as_os_str().is_empty() {
-        return Vec::new();
-    }
-    // Only `write`/`edit` modify files — extract their target paths first.
-    let paths: Vec<String> = tcs
-        .iter()
-        .filter(|tc| matches!(tc.name.as_str(), "write" | "edit"))
-        .filter_map(|tc| arg_path(&tc.args).map(str::to_string))
-        .collect();
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    tokio::task::spawn_blocking(move || {
-        paths
-            .into_iter()
-            .filter(|p| capture_into(&workspace, &session_id, p))
-            .map(|p| workspace_key(&p, &workspace))
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// Restore the original content of `path` (Revert action).
-fn restore(workspace: &Path, session_id: &str, path: &str, lang: Lang) -> Result<(), String> {
-    let key = canonical_key(workspace, path).ok_or_else(|| {
-        lang.tr("Failed to resolve path '{path}'")
-            .replacen("{path}", path, 1)
-            .to_string()
-    })?;
-    let dir = snapshot_dir(workspace, session_id);
-    let (existed_file, created_file) = snapshot_paths(&dir, &key);
-    if existed_file.exists() {
-        let content = std::fs::read_to_string(&existed_file).map_err(|e| {
-            lang.tr("Failed to read snapshot for '{path}': {e}")
-                .replacen("{path}", path, 1)
-                .replacen("{e}", &e.to_string(), 1)
-        })?;
-        if let Some(parent) = Path::new(&key).parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                lang.tr("Failed to create parent dir: {e}")
-                    .replacen("{e}", &e.to_string(), 1)
-            })?;
-        }
-        std::fs::write(&key, content).map_err(|e| {
-            lang.tr("Failed to restore '{path}': {e}")
-                .replacen("{path}", path, 1)
-                .replacen("{e}", &e.to_string(), 1)
-        })?;
-        let _ = std::fs::remove_file(&existed_file);
-    } else if created_file.exists() {
-        match std::fs::remove_file(&key) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(lang
-                    .tr("Failed to delete '{path}': {e}")
-                    .replacen("{path}", path, 1)
-                    .replacen("{e}", &e.to_string(), 1));
-            }
-        }
-        let _ = std::fs::remove_file(&created_file);
-    } else {
-        return Err(lang
-            .tr("No snapshot for '{path}' — nothing to revert")
-            .replacen("{path}", path, 1)
-            .to_string());
-    }
-    Ok(())
 }
 
 /// Reset the snapshot scope for a new dialog — clears the in-memory Revert
@@ -214,24 +94,7 @@ pub(crate) fn clear_snapshots(tab: &mut SessionTab) {
     if !tab.snapshot_files.is_empty() {
         tab.snapshot_files.clear();
         tab.modified_files_error = None;
-        cleanup(&tab.session.workspace, &tab.session.id);
-    }
-}
-
-/// Delete the session's snapshots and diff-side copies (tab closed / scope reset).
-pub(crate) fn cleanup(workspace: &Path, session_id: &str) {
-    if workspace.as_os_str().is_empty() {
-        return;
-    }
-    for dir in [
-        snapshot_dir(workspace, session_id),
-        diff_root(workspace, session_id),
-    ] {
-        if let Err(e) = std::fs::remove_dir_all(&dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(session = %session_id, dir = %dir.display(), "failed to clean up: {e}");
-        }
+        snapshot::cleanup(&tab.session.workspace, &tab.session.id);
     }
 }
 
@@ -242,70 +105,61 @@ pub(crate) fn cleanup(workspace: &Path, session_id: &str) {
 pub(crate) fn cleanup_snapshots(app: &mut App) {
     for (workspace, lock) in app.snapshot_locks.drain() {
         drop(lock);
-        let Ok(probe) = open_lock_file(&workspace) else {
-            tracing::debug!(workspace = %workspace.display(), "failed to open snapshots.lock");
-            continue;
-        };
-        match probe.try_lock() {
-            Ok(()) => {
-                // Keep the roots themselves, clear only their entries.
-                for root in [snapshots_root(&workspace), diffs_root(&workspace)] {
-                    if let Err(e) = clear_dir(&root) {
-                        tracing::debug!(root = %root.display(), "failed to clean up: {e}");
-                    }
-                }
-            }
-            // Another instance still holds the shared lock — keep its snapshots.
+        match cleanup_if_unused(&workspace) {
+            Ok(CleanupStatus::Cleaned) => {}
+            Ok(CleanupStatus::Busy) => tracing::debug!(
+                workspace = %workspace.display(),
+                "another crabot instance active, keeping snapshots"
+            ),
             Err(e) => tracing::debug!(
                 workspace = %workspace.display(),
-                "another crabot instance active, keeping snapshots ({e})"
+                "failed to clean up snapshots: {e}"
             ),
         }
     }
 }
 
-/// Empty a directory but keep it — removes every entry (dirs recursively).
-fn clear_dir(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
-// ── Pre-image ↔ current pair ────────────────────────────────────
-// `super::diff` owns the flow; this module only supplies both sides.
-
-/// Snapshot content file of `path` plus its current on-disk location; `None`
-/// when either side is gone (nothing to diff).
-pub(crate) fn diff_sides(
-    workspace: &Path,
-    session_id: &str,
-    path: &str,
-) -> Option<(PathBuf, PathBuf)> {
-    let key = canonical_key(workspace, path)?;
-    let current = PathBuf::from(&key);
-    let (existed_file, created_file) = snapshot_paths(&snapshot_dir(workspace, session_id), &key);
-    // `created` is the empty marker of a file this session introduced.
-    let source = [existed_file, created_file]
-        .into_iter()
-        .find(|p| p.exists())?;
-    current.exists().then_some((source, current))
-}
-
-/// Directory holding diff-side copies; cleaned up with the session snapshots.
-pub(crate) fn diff_root(workspace: &Path, session_id: &str) -> PathBuf {
-    diffs_root(workspace).join(session_id)
-}
-
 // ── Background revert ──────────────────────────────────────────────
+
+/// Localize a snapshot error for the right-pane Modified Files row.
+fn localize_error(error: SnapshotError, lang: Lang) -> String {
+    match error {
+        SnapshotError::UnresolvedPath { path } => lang
+            .tr("Failed to resolve path '{path}'")
+            .replacen("{path}", &path, 1)
+            .to_string(),
+        SnapshotError::Read { path, error } => lang
+            .tr("Failed to read snapshot for '{path}': {e}")
+            .replacen("{path}", &path, 1)
+            .replacen("{e}", &error.to_string(), 1)
+            .to_string(),
+        SnapshotError::CreateDir { error } => lang
+            .tr("Failed to create parent dir: {e}")
+            .replacen("{e}", &error.to_string(), 1)
+            .to_string(),
+        SnapshotError::Restore { path, error } => lang
+            .tr("Failed to restore '{path}': {e}")
+            .replacen("{path}", &path, 1)
+            .replacen("{e}", &error.to_string(), 1)
+            .to_string(),
+        SnapshotError::Delete { path, error } => lang
+            .tr("Failed to delete '{path}': {e}")
+            .replacen("{path}", &path, 1)
+            .replacen("{e}", &error.to_string(), 1)
+            .to_string(),
+        SnapshotError::Missing { path } => lang
+            .tr("No snapshot for '{path}' — nothing to revert")
+            .replacen("{path}", &path, 1)
+            .to_string(),
+    }
+}
+
+/// Restore one file and localize any failure.
+fn revert_file(workspace: &Path, session_id: &str, raw: String, lang: Lang) -> RevertOutcome {
+    snapshot::restore(workspace, session_id, &raw)
+        .map(|()| raw)
+        .map_err(|error| localize_error(error, lang))
+}
 
 /// Revert one file off the UI thread.
 async fn revert_one(
@@ -314,14 +168,9 @@ async fn revert_one(
     raw: String,
     lang: Lang,
 ) -> RevertOutcome {
-    tokio::task::spawn_blocking(move || restore(&workspace, &session_id, &raw, lang).map(|()| raw))
+    tokio::task::spawn_blocking(move || revert_file(&workspace, &session_id, raw, lang))
         .await
-        .unwrap_or_else(|e| {
-            Err(lang
-                .tr("Revert task failed: {e}")
-                .replacen("{e}", &e.to_string(), 1)
-                .to_string())
-        })
+        .unwrap_or_else(|e| Err(revert_task_error(e, lang)))
 }
 
 /// Revert all `raws` off the UI thread; outcomes stay ordered for the UI.
@@ -333,16 +182,18 @@ async fn revert_many(
 ) -> Vec<RevertOutcome> {
     tokio::task::spawn_blocking(move || {
         raws.into_iter()
-            .map(|raw| restore(&workspace, &session_id, &raw, lang).map(|()| raw))
+            .map(|raw| revert_file(&workspace, &session_id, raw, lang))
             .collect()
     })
     .await
-    .unwrap_or_else(|e| {
-        vec![Err(lang
-            .tr("Revert task failed: {e}")
-            .replacen("{e}", &e.to_string(), 1)
-            .to_string())]
-    })
+    .unwrap_or_else(|e| vec![Err(revert_task_error(e, lang))])
+}
+
+/// Localized error for a failed blocking revert task.
+fn revert_task_error(error: tokio::task::JoinError, lang: Lang) -> String {
+    lang.tr("Revert task failed: {e}")
+        .replacen("{e}", &error.to_string(), 1)
+        .to_string()
 }
 
 /// Revert a single file (Revert button) — restores in the background.

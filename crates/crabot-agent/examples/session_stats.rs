@@ -12,15 +12,15 @@
 //! their statistics are merged into a single report.
 //!
 //! Usage:
-//!   cargo run --release --example session_stats -- [--month YYYY-MM]
+//!   cargo run --release -p crabot-agent --example session_stats -- [--month YYYY-MM]
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use crabot::model::{Currency, currency_symbol};
-use crabot::session::{self, Session, SessionRecord};
+use crabot_agent::model::{Currency, currency_symbol};
+use crabot_agent::session::{self, Session, SessionRecord};
 
 /// Usage accrued while one model was active.
 #[derive(Debug, Default)]
@@ -168,7 +168,7 @@ fn main() {
     // Workspaces to aggregate: all `recent_workspaces` entries, de-duplicated.
     let mut workspaces: Vec<PathBuf> = Vec::new();
     {
-        let settings = crabot::settings::Settings::load();
+        let settings = crabot_agent::settings::Settings::load();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for (path, _) in &settings.recent_workspaces {
             if seen.insert(path.clone()) {
@@ -180,7 +180,10 @@ fn main() {
     let target_month =
         month_arg.unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
 
-    println!("Settings: {}", crabot::settings::Settings::path().display());
+    println!(
+        "Settings: {}",
+        crabot_agent::settings::Settings::path().display()
+    );
     if workspaces.is_empty() {
         println!("No recent workspaces configured.");
         return;

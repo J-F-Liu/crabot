@@ -8,6 +8,24 @@ use crate::app::task::AppTask;
 use crate::app::{App, Message, PromptEvent, PromptMenu};
 use crate::system;
 
+/// File types offered by the attachment picker's text filter.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js",
+    "jsx", "ts", "tsx", "py", "go", "java", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh",
+    "bash", "zsh", "ps1", "bat", "cmd", "sql", "csv", "log", "ini", "cfg", "conf", "lock", "env",
+];
+
+/// Native async file picker filtered to the attachment kind.
+fn attachment_dialog(kind: AttachmentKind, title: &str) -> rfd::AsyncFileDialog {
+    let dialog = rfd::AsyncFileDialog::new().set_title(title);
+    match kind {
+        AttachmentKind::Text => dialog
+            .add_filter("Text files", TEXT_EXTENSIONS)
+            .add_filter("All files", &["*"]),
+        AttachmentKind::Image => dialog.add_filter("Image files", &crabot::tools::IMAGE_EXTENSIONS),
+    }
+}
+
 pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
     match event {
         PromptEvent::ToggleEnabled(name, enabled) => match name {
@@ -116,7 +134,7 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
             }
             .to_string();
             return AppTask::perform_window(move |window| {
-                let dialog = kind.file_dialog(&title).set_parent(window);
+                let dialog = attachment_dialog(kind, &title).set_parent(window);
                 async move {
                     let paths = dialog.pick_files().await.map(|files| {
                         files

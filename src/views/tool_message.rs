@@ -18,7 +18,9 @@ use super::center_pane::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH};
 use super::icons;
 use super::search_highlight::{SearchRef, highlighted_text};
 use super::tool_view::{self, ArgRow, EditRow, TodoState};
-use crate::app::session_state::{ASK_EXTEND_SECS, AskAction, AskRequest};
+use crabot::event::AskRequest;
+
+use crate::app::session_state::{ASK_EXTEND_SECS, AskAction};
 use crate::app::{AttachmentPreview, ConversationEvent, Message, PreviewContent, SessionTab};
 use crate::app_view::{AppView, Bindings, FieldKey};
 use crate::widgets::on_message;

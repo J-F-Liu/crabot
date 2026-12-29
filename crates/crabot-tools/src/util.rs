@@ -153,14 +153,17 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 static APP_TITLE: OnceLock<&'static str> = OnceLock::new();
 
 /// Set the app title used as the HTTP User-Agent; the host app calls this
-/// once at startup. Falls back to a bare "Crabot" when unset (e.g. in tests).
+/// once at startup. Falls back to a versioned title when unset (e.g. in tests).
 pub fn set_app_title(title: &'static str) {
     let _ = APP_TITLE.set(title);
 }
 
-/// The configured app title, or "Crabot" before the host sets one.
-pub(crate) fn app_title() -> &'static str {
-    APP_TITLE.get().copied().unwrap_or("Crabot")
+/// The configured app title, or a versioned fallback before the host sets one.
+pub fn app_title() -> &'static str {
+    APP_TITLE
+        .get()
+        .copied()
+        .unwrap_or(concat!("Crabot v", env!("CARGO_PKG_VERSION")))
 }
 
 // ── Error envelope ───────────────────────────────────────────────────

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use crate::i18n::Lang;
 
-/// A work mode parsed from `assets/workmode.md` at runtime.
+/// A work mode parsed from the bundled `assets/workmode.md` at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkMode {
     pub name: ArrayString<16>,
@@ -17,10 +17,7 @@ impl WorkMode {
     /// All work modes extracted from the embedded `workmode.md`.
     pub fn all() -> &'static [WorkMode] {
         static MODES: LazyLock<Vec<WorkMode>> = LazyLock::new(|| {
-            let content = crate::setup::ASSETS
-                .get_file("workmode.md")
-                .and_then(|f| f.contents_utf8())
-                .unwrap_or("");
+            let content = include_str!("../assets/workmode.md");
             // Match: ## {Name} Mode (`work-mode: {tag}`)
             let re = Regex::new(r"## (\w+) Mode \(`work-mode: \w+`\)").unwrap();
             re.captures_iter(content)
@@ -111,27 +108,7 @@ impl AttachmentKind {
             Self::Image => "🖼️",
         }
     }
-
-    /// Native async file picker filtered to this attachment kind.
-    ///
-    /// Callers attach the parent window before `.pick_files()`.
-    pub fn file_dialog(self, title: &str) -> rfd::AsyncFileDialog {
-        let dialog = rfd::AsyncFileDialog::new().set_title(title);
-        match self {
-            Self::Text => dialog
-                .add_filter("Text files", TEXT_EXTENSIONS)
-                .add_filter("All files", &["*"]),
-            Self::Image => dialog.add_filter("Image files", &crate::tools::IMAGE_EXTENSIONS),
-        }
-    }
 }
-
-/// File types offered by the attachment picker's text filter.
-const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js",
-    "jsx", "ts", "tsx", "py", "go", "java", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh",
-    "bash", "zsh", "ps1", "bat", "cmd", "sql", "csv", "log", "ini", "cfg", "conf", "lock", "env",
-];
 
 /// A file attached by the user to the next prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]

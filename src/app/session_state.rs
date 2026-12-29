@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,9 +22,9 @@ use crate::model::{Cost, ModelConfig, TaskTier, TokenAmount};
 use crate::tools::TASK_MODES;
 use crabot::HashSetExt;
 use crabot::chat::{
-    TextContent, ToolCall, ToolResult, Turn, TurnBody, attachment_marker_items, image_marker_paths,
-    replace_emoji,
+    TextContent, Turn, TurnBody, attachment_marker_items, image_marker_paths, replace_emoji,
 };
+use crabot::event::{ASK_TIMEOUT_SECS, AgentEvent, AskRequest, RetryInfo, RetrySignal};
 use crabot::i18n::Lang;
 use crabot::lock;
 use crabot::session::{RENEW_HINT_PROMPT, Session, first_line_label};
@@ -34,8 +33,6 @@ use genai::chat::{ChatMessage, ChatRole};
 
 /// Minimum context-window size (tokens) for which the auto-injected renew hint is eligible.
 const MIN_CW_FOR_RENEW_HINT: u32 = 1_000_000;
-/// Seconds the builtin ask tool waits for user input before timing out.
-pub(crate) const ASK_TIMEOUT_SECS: u64 = 180;
 /// Seconds added to the ask deadline each time the user clicks "Extend".
 pub(crate) const ASK_EXTEND_SECS: u64 = 300;
 /// Tool result for a task dropped because its parent stopped waiting.
@@ -264,66 +261,6 @@ impl SessionState {
     }
 }
 
-/// Auto-retry countdown shown in the status bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetryInfo {
-    /// Attempt that runs after the countdown.
-    pub(crate) attempt: u32,
-    /// Total attempts (initial request + retries).
-    pub(crate) max_attempts: u32,
-    /// Seconds remaining until the next attempt.
-    pub(crate) seconds_left: u32,
-    /// Short label for the failure that triggered this retry, e.g. `response timeout`.
-    pub(crate) status: Cow<'static, str>,
-}
-
-impl RetryInfo {
-    /// Localized failure summary with remaining countdown.
-    fn label(&self, lang: Lang) -> String {
-        let countdown = lang
-            .tr("Retry in {seconds} second{s} ({attempt}/{max})")
-            .replace("{seconds}", &self.seconds_left.to_string())
-            .replace("{s}", if self.seconds_left == 1 { "" } else { "s" })
-            .replace("{attempt}", &self.attempt.to_string())
-            .replace("{max}", &self.max_attempts.to_string());
-        format!("❌ {} · {countdown}", lang.tr(&self.status))
-    }
-}
-
-/// UI → stream trigger that skips the auto-retry countdown.
-#[derive(Debug, Default)]
-pub(crate) struct RetrySignal {
-    triggered: AtomicBool,
-    notify: tokio::sync::Notify,
-}
-
-impl RetrySignal {
-    /// Skip the remaining countdown and retry immediately.
-    pub(crate) fn trigger(&self) {
-        self.triggered.store(true, Ordering::Release);
-        self.notify.notify_one();
-    }
-
-    /// Consume a pending trigger.
-    pub(crate) fn take(&self) -> bool {
-        self.triggered.swap(false, Ordering::AcqRel)
-    }
-
-    /// Wait until a trigger is pending.
-    pub(crate) async fn wait(&self) {
-        while !self.take() {
-            self.notify.notified().await;
-        }
-    }
-}
-
-/// Request displayed by the builtin ask tool.
-#[derive(Debug, Clone)]
-pub(crate) struct AskRequest {
-    pub question: String,
-    pub options: Vec<String>,
-}
-
 /// Action taken from the builtin ask tool UI controls.
 #[derive(Debug, Clone)]
 pub(crate) enum AskAction {
@@ -369,71 +306,19 @@ impl QueuedTask {
     }
 }
 
-/// Events emitted from the streaming runtime channel.
+/// Session events handled by the app: agent-engine output plus UI-only signals.
+// Boxed wrapper would allocate on every streamed chunk; events are short-lived.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub(crate) enum SessionEvent {
-    ToolCalls(Vec<ToolCall>),
-    /// Paths snapshotted before tool execution — populate the right-pane Revert list.
-    SnapshotsCaptured(Vec<String>),
-    AskRequest(AskRequest),
-    /// Seconds remaining on the active ask-tool deadline (ticked every second).
-    AskCountdown(u64),
-    /// Prompt string for creating a new session to continue the task.
-    RenewRequest(String),
-    /// Spawn a sub-agent session; its final report answers the tool call.
-    TaskRequest(TaskRequest),
-    Content(String),
-    Reasoning(String),
-    ToolResult(ToolResult),
-    /// Incremental output chunk from a running tool; `call_id` matches the
-    /// pending call in the `Temp` turn.
-    ToolOutput {
-        call_id: Option<String>,
-        chunk: String,
-    },
-    /// A user prompt injected during streaming (consumed by `send_stream`).
-    UserPrompt(String),
-    /// A complete genai message — recorded in history and persisted immediately.
-    MessageReady(ChatMessage),
+    /// Event emitted by the streaming agent loop.
+    Agent(AgentEvent),
     /// Trailing live Markdown refresh after a throttled chunk.
-    FlushMarkdown {
-        stream_gen: u64,
-        flush_id: u64,
-    },
-    /// Tool declarations sent with the request — audit-only, written when they change.
-    Tools(Vec<genai::chat::Tool>),
-    TokenUsage(Option<genai::chat::Usage>),
-    /// Auto-retry countdown after a transient failure; enters `DialogPhase::Retrying`.
-    RetryCountdown {
-        /// Stream generation that produced this countdown; stale ticks are dropped.
-        stream_gen: u64,
-        /// Countdown detail for the upcoming attempt.
-        info: RetryInfo,
-    },
+    FlushMarkdown { stream_gen: u64, flush_id: u64 },
     /// Skip the remaining auto-retry countdown and retry immediately.
     RetryNow,
-    /// Non-fatal warning appended to the conversation (not persisted to history).
-    Notice(String),
-    Done,
-    /// A terminal failure; the run stopped without finishing.
-    Error {
-        message: String,
-        /// Short status-bar label for the failure.
-        status: Cow<'static, str>,
-    },
-    Cancelled,
-    PhaseChange(DialogPhase),
+    /// UI stop request; sub-agent confirmations are intercepted in `session_event`.
     Stop,
-}
-
-impl SessionEvent {
-    /// A terminal failure.
-    pub(crate) fn error(message: impl Into<String>, status: impl Into<Cow<'static, str>>) -> Self {
-        Self::Error {
-            message: message.into(),
-            status: status.into(),
-        }
-    }
 }
 
 /// Handle a streaming event for a specific tab.
@@ -460,11 +345,7 @@ pub(crate) fn update(
     } = tab;
     let state: &mut SessionState = session_state;
 
-    match event {
-        SessionEvent::RetryCountdown { stream_gen, info } => {
-            state.accept_retry_countdown(stream_gen, info);
-            return AppTask::none();
-        }
+    let event = match event {
         SessionEvent::RetryNow => {
             // Leave Retrying immediately; remember the attempt so late ticks drop.
             if !state.stop_requested()
@@ -475,46 +356,6 @@ pub(crate) fn update(
                 state.retry_signal.trigger();
             }
             return AppTask::none();
-        }
-        SessionEvent::ToolCalls(tcs) => {
-            *modified_files_error = None;
-            // Live `ask` turns stay in this dialog; reload splits them (`rebuild_dialogs`).
-            session.push_turn(Turn::from_tool_results(vec![]));
-            session.push_turn(Turn::from_tool_calls(tcs));
-            return AppTask::none();
-        }
-        SessionEvent::SnapshotsCaptured(files) => {
-            snapshot_files.extend(files);
-        }
-        SessionEvent::AskRequest(request) => {
-            state.ask_request = Some(request);
-            state.ask_input.clear();
-            state.ask_custom_input = false;
-            state.ask_seconds_left = ASK_TIMEOUT_SECS;
-            if viewing {
-                return AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::RevealAsk)).chain(
-                    AppTask::ui(UiCommand::focus(
-                        crate::app::InputFocus::AskAnswer,
-                        Some(tab_number),
-                    )),
-                );
-            }
-        }
-        SessionEvent::AskCountdown(seconds_left) => {
-            state.ask_seconds_left = seconds_left;
-            return AppTask::none();
-        }
-        SessionEvent::Content(chunk) => {
-            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
-                tc.content.push_str(&chunk);
-            });
-        }
-        SessionEvent::Reasoning(chunk) => {
-            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
-                tc.reasoning
-                    .get_or_insert_with(String::new)
-                    .push_str(&chunk);
-            });
         }
         SessionEvent::FlushMarkdown {
             stream_gen,
@@ -530,7 +371,60 @@ pub(crate) fn update(
             state.live_md.last_refresh = Some(Instant::now());
             return AppTask::none();
         }
-        SessionEvent::ToolResult(tr) => {
+        SessionEvent::Stop => {
+            // Sub-agent confirmations are intercepted in `session_event`.
+            state.stop();
+            return AppTask::none();
+        }
+        SessionEvent::Agent(event) => event,
+    };
+
+    match event {
+        AgentEvent::RetryCountdown { stream_gen, info } => {
+            state.accept_retry_countdown(stream_gen, info);
+            return AppTask::none();
+        }
+        AgentEvent::ToolCalls(tcs) => {
+            *modified_files_error = None;
+            // Live `ask` turns stay in this dialog; reload splits them (`rebuild_dialogs`).
+            session.push_turn(Turn::from_tool_results(vec![]));
+            session.push_turn(Turn::from_tool_calls(tcs));
+            return AppTask::none();
+        }
+        AgentEvent::SnapshotsCaptured(files) => {
+            snapshot_files.extend(files);
+        }
+        AgentEvent::AskRequest(request) => {
+            state.ask_request = Some(request);
+            state.ask_input.clear();
+            state.ask_custom_input = false;
+            state.ask_seconds_left = ASK_TIMEOUT_SECS;
+            if viewing {
+                return AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::RevealAsk)).chain(
+                    AppTask::ui(UiCommand::focus(
+                        crate::app::InputFocus::AskAnswer,
+                        Some(tab_number),
+                    )),
+                );
+            }
+        }
+        AgentEvent::AskCountdown(seconds_left) => {
+            state.ask_seconds_left = seconds_left;
+            return AppTask::none();
+        }
+        AgentEvent::Content(chunk) => {
+            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
+                tc.content.push_str(&chunk);
+            });
+        }
+        AgentEvent::Reasoning(chunk) => {
+            return append_live_chunk(state, session, markdown_source_turns, tab_number, |tc| {
+                tc.reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(&chunk);
+            });
+        }
+        AgentEvent::ToolResult(tr) => {
             // Clear the ask UI when the ask tool completes (covers both
             // user-response and timeout paths).
             if tr.name == "ask" {
@@ -542,7 +436,7 @@ pub(crate) fn update(
             }
             return AppTask::none();
         }
-        SessionEvent::ToolOutput { call_id, chunk } => {
+        AgentEvent::ToolOutput { call_id, chunk } => {
             let Some(dialog) = session.dialogs.last_mut() else {
                 return AppTask::none();
             };
@@ -557,7 +451,7 @@ pub(crate) fn update(
             }
             return AppTask::none();
         }
-        SessionEvent::UserPrompt(content) => {
+        AgentEvent::UserPrompt(content) => {
             // Take the mode from the pending prompt before clearing it.
             let mode = state.pending_prompt.as_ref().and_then(|p| p.mode);
             // A user message always creates a new dialog.
@@ -569,14 +463,14 @@ pub(crate) fn update(
             state.pending_prompt = None;
             return AppTask::none();
         }
-        SessionEvent::Tools(tools) => {
+        AgentEvent::Tools(tools) => {
             // Audit-only, deduped by the session.
             if session.record_tools(&tools) {
                 let _ = session.save();
             }
             return AppTask::none();
         }
-        SessionEvent::MessageReady(msg) => {
+        AgentEvent::MessageReady(msg) => {
             if msg.role == ChatRole::System {
                 // Audit only: never a UI turn; deduped on record.
                 if let Some(text) = msg.content.joined_texts() {
@@ -603,7 +497,7 @@ pub(crate) fn update(
             prune_stale_markdown_sources(session, markdown_source_turns);
             let _ = session.save();
         }
-        SessionEvent::TokenUsage(usage) => {
+        AgentEvent::TokenUsage(usage) => {
             // Final refresh once all chunks are collected (live refreshes are throttled).
             refresh_last_turn_markdown(session, markdown_source_turns);
             state.live_md.reset();
@@ -617,16 +511,16 @@ pub(crate) fn update(
             }
             session.accumulate_tokens(&tokens, model_cost);
         }
-        SessionEvent::Notice(text) => {
+        AgentEvent::Notice(text) => {
             session.push_notice(text);
             return AppTask::none();
         }
-        SessionEvent::Done => {
+        AgentEvent::Done => {
             session.stamp_response();
             end_stream(state, session, end_status, SessionEndStatus::Done);
             return AppTask::none();
         }
-        SessionEvent::Error { message, status } => {
+        AgentEvent::Error { message, status } => {
             state.last_error = Some(status);
             // Flush unrendered tail chunks before error/notice turns take last_turn.
             refresh_last_turn_markdown(session, markdown_source_turns);
@@ -638,13 +532,13 @@ pub(crate) fn update(
             end_stream(state, session, end_status, SessionEndStatus::Error);
             return AppTask::none();
         }
-        SessionEvent::Cancelled => {
+        AgentEvent::Cancelled => {
             // Flush before clear_pending_with_notice can push a notice turn.
             refresh_last_turn_markdown(session, markdown_source_turns);
             clear_pending_with_notice(state, session);
             end_stream(state, session, end_status, SessionEndStatus::Cancelled);
         }
-        SessionEvent::PhaseChange(phase) => {
+        AgentEvent::PhaseChange(phase) => {
             if phase == DialogPhase::LlmThinking {
                 // A retry re-emits LlmThinking — replace the failed attempt's placeholder.
                 replace_stale_placeholder(
@@ -681,12 +575,7 @@ pub(crate) fn update(
             state.dismissed_retry_attempt = None;
             state.set_phase(phase);
         }
-        SessionEvent::Stop => {
-            // Sub-agent confirmations are intercepted in `session_event`.
-            state.stop();
-        }
-        // RenewRequest / TaskRequest are intercepted earlier in session_event.
-        SessionEvent::RenewRequest(_) | SessionEvent::TaskRequest(_) => {
+        AgentEvent::RenewRequest(_) | AgentEvent::TaskRequest(_) => {
             unreachable!("intercepted in session_event")
         }
     }
@@ -1267,9 +1156,11 @@ pub(super) fn process_pending_ask_queue(app: &mut App) -> AppTask {
 /// Taskbar attention an event asks for (sub-agent outcomes go to the parent).
 fn attention_for(event: &SessionEvent, sub_agent: bool) -> Option<Attention> {
     match event {
-        SessionEvent::AskRequest(_) => Some(Attention::UntilFocused),
-        SessionEvent::Done => (!sub_agent).then_some(Attention::Flash),
-        SessionEvent::Error { .. } => (!sub_agent).then_some(Attention::UntilFocused),
+        SessionEvent::Agent(AgentEvent::AskRequest(_)) => Some(Attention::UntilFocused),
+        SessionEvent::Agent(AgentEvent::Done) => (!sub_agent).then_some(Attention::Flash),
+        SessionEvent::Agent(AgentEvent::Error { .. }) => {
+            (!sub_agent).then_some(Attention::UntilFocused)
+        }
         _ => None,
     }
 }
@@ -1278,11 +1169,13 @@ fn attention_for(event: &SessionEvent, sub_agent: bool) -> Option<Attention> {
 pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -> AppTask {
     // Renew/task requests are intercepted here — they spawn successor sessions.
     match &event {
-        SessionEvent::RenewRequest(prompt) => return handle_renew(app, number, prompt.clone()),
-        SessionEvent::TaskRequest(request) => {
+        SessionEvent::Agent(AgentEvent::RenewRequest(prompt)) => {
+            return handle_renew(app, number, prompt.clone());
+        }
+        SessionEvent::Agent(AgentEvent::TaskRequest(request)) => {
             return handle_task_request(app, number, request.clone());
         }
-        SessionEvent::SnapshotsCaptured(_) => {
+        SessionEvent::Agent(AgentEvent::SnapshotsCaptured(_)) => {
             if let Some(pos) = app.conversation.tab_pos(number) {
                 let workspace = app.conversation.session_tabs[pos].session.workspace.clone();
                 super::snapshot::retain_workspace_lock(app, &workspace);
@@ -1316,25 +1209,26 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         }
     }
 
-    let switch_task =
-        if pos != app.conversation.viewing && matches!(event, SessionEvent::AskRequest(_)) {
-            if app
-                .conversation
-                .viewing()
-                .session_state
-                .ask_request
-                .is_some()
-            {
-                // Queue it — the user answers the current ask first.
-                app.conversation.pending_ask_queue.push_back(number);
-                AppTask::none()
-            } else {
-                // Auto-switch to a background tab that issues an ask.
-                switch_tab(app, number)
-            }
-        } else {
+    let switch_task = if pos != app.conversation.viewing
+        && matches!(event, SessionEvent::Agent(AgentEvent::AskRequest(_)))
+    {
+        if app
+            .conversation
+            .viewing()
+            .session_state
+            .ask_request
+            .is_some()
+        {
+            // Queue it — the user answers the current ask first.
+            app.conversation.pending_ask_queue.push_back(number);
             AppTask::none()
-        };
+        } else {
+            // Auto-switch to a background tab that issues an ask.
+            switch_tab(app, number)
+        }
+    } else {
+        AppTask::none()
+    };
     // `switch_tab` only changes `viewing`, never reorders tabs, so `pos` stays valid.
     let viewing = pos == app.conversation.viewing;
 
@@ -1346,10 +1240,10 @@ pub(super) fn session_event(app: &mut App, number: usize, event: SessionEvent) -
         .map(|m| m.cost.clone());
     let context_window = model_config.as_ref().map(|cfg| cfg.context_window);
 
-    let finished = matches!(event, SessionEvent::Done);
-    let is_cancelled = matches!(event, SessionEvent::Cancelled);
+    let finished = matches!(event, SessionEvent::Agent(AgentEvent::Done));
+    let is_cancelled = matches!(event, SessionEvent::Agent(AgentEvent::Cancelled));
     let task_error = match &event {
-        SessionEvent::Error { message, .. } => Some(message.clone()),
+        SessionEvent::Agent(AgentEvent::Error { message, .. }) => Some(message.clone()),
         _ => None,
     };
     let terminated = finished || is_cancelled || task_error.is_some();

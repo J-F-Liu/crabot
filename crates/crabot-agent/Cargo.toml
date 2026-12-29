@@ -1,0 +1,53 @@
+[package]
+name = "crabot-agent"
+version.workspace = true
+edition.workspace = true
+description = "Crabot's GUI-free agent core: conversation model, sessions, prompts, snapshots, and the LLM loop."
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# TeX → SVG rendering (RaTeX); only needed by the math viewer and HTML export.
+math = [
+    "dep:ratex-layout",
+    "dep:ratex-parser",
+    "dep:ratex-svg",
+    "dep:ratex-types",
+]
+# Static HTML session export; pulls in heading/math rendering helpers.
+export = [
+    "math",
+    "dep:pulldown-cmark-escape",
+]
+
+[dependencies]
+crabot-config = { path = "../crabot-config" }
+# Keep the default `bashkit` feature out of agent-only builds; the host app forwards it.
+crabot-tools = { path = "../crabot-tools", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+genai.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ignore.workspace = true
+pulldown-cmark.workspace = true
+regex = "1.12.4"
+reqwest.workspace = true
+tracing.workspace = true
+gh-emoji = "1.0.8"
+linkify = "0.12.0"
+arrayvec = { version = "0.7.8", features = ["serde"] }
+base64 = "0.23.1"
+pulldown-cmark-escape = { version = "0.11", optional = true }
+ratex-parser = { version = "0.1.16", optional = true }
+ratex-layout = { version = "0.1.16", optional = true }
+ratex-types = { version = "0.1.16", optional = true }
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+dunce.workspace = true

@@ -1,176 +1,20 @@
-//! System prompt assembly, section identifiers, and prompt file options.
+//! App-side prompt glue: workspace scans, date refresh, and prompt file picker options.
+//!
+//! Prompt assembly and section names live in `crabot-agent::prompt`; the pure
+//! functions are re-exported here for legacy `crate::system::*` paths.
 
 use std::path::{Path, PathBuf};
 
-use crabot::tools::ToolRegistry;
+use crabot::prompt::PromptSettings;
 
 use crate::app::task::AppTask;
 use crate::app::{App, ConversationEvent, Message, PromptOptions, PromptWorkspaceState};
 
-/// Minimal prompt used when no section contributes any text.
-const DEFAULT_PROMPT: &str = "You are a helpful software engineer assistant.";
+pub(crate) use crabot::prompt::{
+    AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE, WORKSPACE_TREE, current_date,
+};
 
-pub(crate) const PREAMBLE: &str = "Preamble";
-pub(crate) const SKILLS: &str = "Skills";
-pub(crate) const WORKSPACE: &str = "Workspace";
-pub(crate) const AGENTS_MD: &str = "AGENTS.md";
-pub(crate) const WORKSPACE_TREE: &str = "Workspace tree";
-pub(crate) const DATE: &str = "Date";
-
-/// A picker entry for a workspace or a markdown file section (preamble / skill).
-#[derive(Debug, Clone)]
-pub(crate) struct FilepathEntry {
-    pub display: String,
-    pub path: PathBuf,
-}
-
-impl std::fmt::Display for FilepathEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.display)
-    }
-}
-
-impl PartialEq for FilepathEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
-    }
-}
-
-/// Build the prompt for `options`, reading the selected preamble and skills.
-pub(crate) fn build(
-    state: &PromptWorkspaceState,
-    options: &PromptOptions,
-    registry: &ToolRegistry,
-) -> String {
-    let preamble = options
-        .preamble_enabled
-        .then(|| load_prompt_file(&state.preamble_options, &options.selected_preamble));
-    compose(state, options, preamble.as_deref(), registry)
-}
-
-/// Like [`build`], but with a caller-provided preamble (`None` omits it).
-///
-/// Every section can be disabled or empty, so the result always carries at
-/// least [`DEFAULT_PROMPT`].
-pub(crate) fn compose(
-    state: &PromptWorkspaceState,
-    options: &PromptOptions,
-    preamble: Option<&str>,
-    registry: &ToolRegistry,
-) -> String {
-    let mut prompt = String::new();
-    if let Some(content) = preamble {
-        push_section(&mut prompt, content);
-    }
-    if options.workmode_enabled
-        && let Some(contents) = crabot::setup::ASSETS
-            .get_file("workmode.md")
-            .and_then(|file| file.contents_utf8())
-    {
-        push_section(&mut prompt, contents);
-    }
-    if options.skills_enabled {
-        push_section(
-            &mut prompt,
-            &load_prompt_files(&state.skills_options, &options.selected_skills),
-        );
-    }
-    // Enabled MCP servers inject their usage guidance into the prompt.
-    for server in &registry.mcp_servers {
-        if options.enabled_mcp_servers.contains(&server.name) {
-            push_section(&mut prompt, &server.prompt);
-        }
-    }
-    if options.workspace_enabled && options.workspace.is_dir() {
-        let path = crabot::tools::convert_path_to_unix_style(&options.workspace);
-        push_section(&mut prompt, &format!("Current Workspace: {path}"));
-    }
-    if options.agents_md_enabled {
-        push_section(&mut prompt, &options.agents_md);
-    }
-    if options.date_enabled && !state.date.1.is_empty() {
-        push_section(&mut prompt, &format!("Current Date: {}", state.date.1));
-    }
-    with_default(prompt)
-}
-
-/// Replace a blank composition with [`DEFAULT_PROMPT`], so no request carries
-/// an empty system prompt.
-fn with_default(prompt: String) -> String {
-    if prompt.trim().is_empty() {
-        DEFAULT_PROMPT.to_string()
-    } else {
-        prompt
-    }
-}
-
-/// Append `content` plus a newline unless it is empty.
-fn push_section(prompt: &mut String, content: &str) {
-    if !content.is_empty() {
-        prompt.push_str(content);
-        prompt.push('\n');
-    }
-}
-
-/// Today's local date in the format shown in the Date field.
-pub(crate) fn current_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// Refresh the Date field after a date rollover.
-pub(crate) fn refresh_date(app: &mut App) {
-    let today = current_date();
-    if app.prompt.date.1 != today {
-        app.prompt.date.1 = today;
-    }
-}
-
-/// Read `AGENTS.md` from the workspace root, returning (exists, content).
-pub(crate) fn load_agents_md(workspace: &Path) -> (bool, String) {
-    if !workspace.as_os_str().is_empty() {
-        let path = workspace.join("AGENTS.md");
-        if path.is_file() {
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            return (true, content);
-        }
-    }
-    (false, String::new())
-}
-
-/// Result of an off-thread workspace scan: AGENTS.md presence and content.
-#[derive(Debug, Clone)]
-pub(crate) struct WorkspaceScan {
-    pub(crate) workspace: PathBuf,
-    pub(crate) agents_md_exists: bool,
-    pub(crate) agents_md_content: String,
-    /// When set (workspace switch), AGENTS.md is enabled only while the file
-    /// exists; `None` (tab restore) leaves the toggle to the caller.
-    pub(crate) agents_md_preferred: Option<bool>,
-}
-
-/// Scan AGENTS.md off the UI thread; the result is applied to the prompt
-/// state via `WorkspaceContentReady` when it lands.
-pub(crate) fn scan_workspace_content(
-    workspace: PathBuf,
-    agents_md_preferred: Option<bool>,
-) -> AppTask {
-    AppTask::perform(
-        async move {
-            let path = workspace.clone();
-            let (agents_md_exists, agents_md_content) =
-                tokio::task::spawn_blocking(move || load_agents_md(&path))
-                    .await
-                    .unwrap_or_default();
-            WorkspaceScan {
-                workspace,
-                agents_md_exists,
-                agents_md_content,
-                agents_md_preferred,
-            }
-        },
-        |scan| Message::Conversation(ConversationEvent::WorkspaceContentReady(Box::new(scan))),
-    )
-}
+use crabot::tools::ToolRegistry;
 
 /// Build picker options for a prompt file directory (preamble / skills).
 /// Each entry's display name is the file stem (extension omitted).
@@ -233,43 +77,98 @@ pub(crate) fn build_workspace_options(recent: &[(PathBuf, bool)]) -> Vec<Filepat
     entries
 }
 
-/// Read a prompt file from disk by looking up the display name in the options.
-/// Missing files or empty selections yield an empty string.
-pub(crate) fn load_prompt_file(options: &[FilepathEntry], selected: &str) -> String {
-    options
-        .iter()
-        .find(|e| e.display == selected)
-        .and_then(|e| {
-            std::fs::read_to_string(&e.path)
-                .inspect_err(|err| {
-                    tracing::warn!("Failed to read prompt file {}: {err}", e.path.display());
-                })
-                .ok()
-        })
-        .unwrap_or_default()
-}
-
-/// Read each selected file in order, separating non-empty contents by a blank line.
-pub(crate) fn load_prompt_files(options: &[FilepathEntry], selected: &[String]) -> String {
-    let mut joined = String::new();
-    for name in selected {
-        let content = load_prompt_file(options, name);
-        if content.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() {
-            if joined.ends_with('\n') {
-                joined.push('\n');
-            } else {
-                joined.push_str("\n\n");
-            }
-        }
-        joined.push_str(&content);
-    }
-    joined
-}
-
 /// Drop skill names with no matching file in `options`.
 pub(crate) fn retain_available_skills(options: &[FilepathEntry], selected: &mut Vec<String>) {
     selected.retain(|name| options.iter().any(|entry| &entry.display == name));
+}
+
+/// Prompt fields consumed by `crabot-agent`'s prompt assembly.
+fn settings(options: &PromptOptions) -> PromptSettings<'_> {
+    PromptSettings {
+        selected_preamble: &options.selected_preamble,
+        preamble_enabled: options.preamble_enabled,
+        skills_enabled: options.skills_enabled,
+        selected_skills: &options.selected_skills,
+        workspace_enabled: options.workspace_enabled,
+        workspace: &options.workspace,
+        agents_md: &options.agents_md,
+        agents_md_enabled: options.agents_md_enabled,
+        date_enabled: options.date_enabled,
+        workmode_enabled: options.workmode_enabled,
+        enabled_mcp_servers: &options.enabled_mcp_servers,
+    }
+}
+
+/// Build the prompt for `options`, reading the selected preamble and skills.
+pub(crate) fn build(
+    state: &PromptWorkspaceState,
+    options: &PromptOptions,
+    registry: &ToolRegistry,
+) -> String {
+    crabot::prompt::build(
+        &settings(options),
+        &state.preamble_options,
+        &state.skills_options,
+        &state.date.1,
+        registry,
+    )
+}
+
+/// Like [`build`], but with a caller-provided preamble (`None` omits it).
+pub(crate) fn compose(
+    state: &PromptWorkspaceState,
+    options: &PromptOptions,
+    preamble: Option<&str>,
+    registry: &ToolRegistry,
+) -> String {
+    crabot::prompt::compose(
+        &settings(options),
+        preamble,
+        &state.skills_options,
+        &state.date.1,
+        registry,
+    )
+}
+
+/// Refresh the Date field after a date rollover.
+pub(crate) fn refresh_date(app: &mut App) {
+    let today = current_date();
+    if app.prompt.date.1 != today {
+        app.prompt.date.1 = today;
+    }
+}
+
+/// Result of an off-thread workspace scan: AGENTS.md presence and content.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceScan {
+    pub(crate) workspace: PathBuf,
+    pub(crate) agents_md_exists: bool,
+    pub(crate) agents_md_content: String,
+    /// When set (workspace switch), AGENTS.md is enabled only while the file
+    /// exists; `None` (tab restore) leaves the toggle to the caller.
+    pub(crate) agents_md_preferred: Option<bool>,
+}
+
+/// Scan AGENTS.md off the UI thread; the result is applied to the prompt
+/// state via `WorkspaceContentReady` when it lands.
+pub(crate) fn scan_workspace_content(
+    workspace: PathBuf,
+    agents_md_preferred: Option<bool>,
+) -> AppTask {
+    AppTask::perform(
+        async move {
+            let path = workspace.clone();
+            let (agents_md_exists, agents_md_content) =
+                tokio::task::spawn_blocking(move || crabot::prompt::load_agents_md(&path))
+                    .await
+                    .unwrap_or_default();
+            WorkspaceScan {
+                workspace,
+                agents_md_exists,
+                agents_md_content,
+                agents_md_preferred,
+            }
+        },
+        |scan| Message::Conversation(ConversationEvent::WorkspaceContentReady(Box::new(scan))),
+    )
 }

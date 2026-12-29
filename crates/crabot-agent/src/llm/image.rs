@@ -14,8 +14,8 @@ use std::time::SystemTime;
 use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
 
-use crabot::chat::{image_marker_paths, image_marker_text};
-use crabot::tools::{EncodedImage, ImageBudget, encode_for_request, resolve_path};
+use crate::chat::{image_marker_paths, image_marker_text};
+use crate::tools::{EncodedImage, ImageBudget, encode_for_request, resolve_path};
 
 /// Base64 bytes one request may spend on pictures. Well under every provider's
 /// per-request image ceiling, and small enough that a long session of large
@@ -67,7 +67,7 @@ struct WireImage {
 /// round. genai's `Binary` holds its base64 behind an `Arc`, so a cached part
 /// clones cheaply and only changed files pay for encoding.
 #[derive(Default)]
-pub(crate) struct ImageCache {
+pub struct ImageCache {
     entries: HashMap<PathBuf, CachedImage>,
 }
 

@@ -1839,8 +1839,8 @@ fn bashkit_host_command_reads_piped_stdin() {
 /// Output larger than the OS pipe buffer must keep draining, piped or redirected.
 #[test]
 fn bashkit_host_command_large_output() {
-    const PIPE: &str = "git cat-file blob HEAD:assets/models.json | wc -c";
-    const FILE: &str = "git cat-file blob HEAD:assets/models.json > /tmp/crabot_host_large.txt; \
+    const PIPE: &str = "git cat-file blob HEAD:Cargo.lock | wc -c";
+    const FILE: &str = "git cat-file blob HEAD:Cargo.lock > /tmp/crabot_host_large.txt; \
                         wc -c < /tmp/crabot_host_large.txt";
     for script in [PIPE, FILE] {
         let result = run_bash(script, &crabot_workspace(), Some(20_000)).unwrap();

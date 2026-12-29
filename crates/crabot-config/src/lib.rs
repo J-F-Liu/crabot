@@ -8,6 +8,8 @@
 pub mod config;
 pub mod i18n;
 pub mod model;
+pub mod model_database;
+pub mod palette;
 pub mod settings;
 
 pub use crabot_tools::setup::config_dir;

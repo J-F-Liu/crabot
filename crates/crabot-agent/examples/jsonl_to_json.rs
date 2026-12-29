@@ -1,8 +1,8 @@
 //! Convert a session `.jsonl` file into a whole-document JSON file.
 //!
 //! Usage:
-//!   cargo run --release --example jsonl_to_json -- <session.jsonl> [output.json]
-//!   cargo run --release --example jsonl_to_json -- <workspace_dir>
+//!   cargo run --release -p crabot-agent --example jsonl_to_json -- <session.jsonl> [output.json]
+//!   cargo run --release -p crabot-agent --example jsonl_to_json -- <workspace_dir>
 //!
 //! A single `.jsonl` file is written to a `.json` file next to the source
 //! unless an output path is given.
@@ -16,7 +16,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use crabot::session::{self, Session};
+use crabot_agent::session::{self, Session};
 
 /// Load a session file and serialize it as a pretty-printed JSON document.
 fn convert_file(path: &Path) -> Result<String, String> {

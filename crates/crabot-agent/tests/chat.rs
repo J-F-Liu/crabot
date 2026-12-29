@@ -1,10 +1,10 @@
-//! Integration tests for the markdown, URL and emoji helpers in `crabot::chat`.
+//! Integration tests for the markdown, URL and emoji helpers in `crabot_agent::chat`.
 
-use crabot::chat::{
+use crabot_agent::chat::{
     attachment_marker_items, attachment_marker_message, is_plain_text, markdown_options,
     markdown_source, markdown_to_plain, replace_emoji,
 };
-use crabot::user::{AttachmentKind, UserAttachment};
+use crabot_agent::user::{AttachmentKind, UserAttachment};
 use pulldown_cmark::{Event, Parser};
 
 #[test]
@@ -423,7 +423,7 @@ fn malformed_math_is_still_extracted_for_fallback() {
 /// Markers carry one path per line and round-trip through the parser.
 #[test]
 fn image_markers_round_trip() {
-    use crabot::chat::{image_marker_message, image_marker_paths};
+    use crabot_agent::chat::{image_marker_message, image_marker_paths};
     use genai::chat::ChatMessage;
 
     let msg = image_marker_message(&["a.png".to_string(), "sub/b.jpg".to_string()]);
@@ -447,7 +447,7 @@ fn image_markers_round_trip() {
 /// and a message whose pictures were all dropped stops looking like a marker.
 #[test]
 fn image_markers_skip_omission_notices() {
-    use crabot::chat::{image_marker_message, image_marker_paths, image_marker_text};
+    use crabot_agent::chat::{image_marker_message, image_marker_paths, image_marker_text};
     use genai::chat::ChatMessage;
 
     let kept = image_marker_text(

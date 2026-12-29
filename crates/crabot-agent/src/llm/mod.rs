@@ -1,7 +1,6 @@
 //! LLM interaction engine: [`send_stream`] drives the agent loop — streaming
 //! with retry, tool-call execution, and per-message persistence.
 
-use futures::future::BoxFuture;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,13 +12,12 @@ use genai::chat::{
     ToolCall, ToolResponse,
 };
 
-use crate::app::session_state::{RetrySignal, SessionEvent};
-use crate::tools::{self, ToolRef};
-use crabot::chat::{ToolCall as ChatToolCall, attachment_marker_message, image_marker_message};
-use crabot::lock;
-use crabot::model::ModelInfo;
-use crabot::tools::{ImageAttachment, ImageBudget, RouteImages, set_route_images};
-use crabot::user::UserPrompt;
+use crate::chat::{ToolCall as ChatToolCall, attachment_marker_message, image_marker_message};
+use crate::event::{AgentEvent, EventCallback, RetrySignal};
+use crate::lock;
+use crate::model::ModelInfo;
+use crate::tools::{self, ImageAttachment, ImageBudget, RouteImages, ToolRef, set_route_images};
+use crate::user::UserPrompt;
 
 mod attachment;
 mod client;
@@ -28,7 +26,7 @@ mod stream;
 mod tool_call;
 
 use client::build_client;
-pub(crate) use image::ImageCache;
+pub use image::ImageCache;
 pub use stream::DialogPhase;
 use stream::{
     AttemptOutcome, DEFAULT_RETRY_DELAY, MAX_ATTEMPTS, RetryHint, StreamCtx, failure_message,
@@ -36,36 +34,45 @@ use stream::{
 };
 use tool_call::{ExecutionCtx, is_serial_tool, run_parallel_batch, run_serial_tool};
 
-/// Configuration for a send request to the LLM.
-pub struct SendConfig {
+/// Immutable data for one send request to the LLM.
+pub struct AgentRequest {
     pub model: ModelInfo,
     pub workspace: std::path::PathBuf,
     /// Session id keying this stream's state: file snapshots and logs.
     pub session_id: String,
-    /// Session tab number keying this stream's process-ownership tags.
-    pub tab_number: usize,
     pub system_prompt: String,
     pub user_prompt: Option<UserPrompt>,
     pub tools: Vec<ToolRef>,
+    pub user_agent: String,
+    /// Max agent-loop iterations (tool-calling rounds) before giving up.
+    pub max_iterations: usize,
+    /// Seconds of stream silence before giving up (0 = off).
+    pub stream_stall_timeout_secs: u64,
+}
+
+/// Channels shared between the builtin `ask` tool and the driver.
+pub struct AskChannel {
+    /// Receiver for the builtin ask tool's user response.
+    pub receiver: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
+    /// Shared ask-tool deadline — the UI extends it to give more time.
+    pub deadline: Arc<Mutex<Instant>>,
+}
+
+/// Live resources and control handles of one streaming run.
+pub struct RunControl {
+    /// Session tab number keying this stream's process-ownership tags.
+    pub tab_number: usize,
     /// Shared slot for a user prompt injected during streaming (tool execution / thinking).
     pub injected_prompt: Arc<Mutex<Option<UserPrompt>>>,
-    /// Receiver for the builtin ask tool's user response.
-    pub ask_receiver: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
-    /// Shared ask-tool deadline — the UI extends it to give more time.
-    pub ask_deadline: Arc<Mutex<Instant>>,
+    pub ask: AskChannel,
     /// Receiver for task-tool reports, tagged with the originating call_id.
     pub task_receiver: tokio::sync::mpsc::UnboundedReceiver<(String, Result<String, String>)>,
-    pub user_agent: String,
     /// In-progress tool execution stops when this token is cancelled.
     pub cancel_token: CancellationToken,
     /// Stream generation id stamped on retry ticks to drop stale ones.
     pub stream_gen: u64,
     /// UI → stream signal to skip the remaining auto-retry countdown.
     pub retry_signal: Arc<RetrySignal>,
-    /// Max agent-loop iterations (tool-calling rounds) before giving up.
-    pub max_iterations: usize,
-    /// Seconds of stream silence before giving up (0 = off).
-    pub stream_stall_timeout_secs: u64,
     /// Session-scoped encoded-image cache, reused across streams of the tab.
     pub image_cache: Arc<tokio::sync::Mutex<ImageCache>>,
 }
@@ -77,14 +84,11 @@ const TRUNCATED_NOTICE: &str = concat!(
 );
 
 /// Emit an audit event; a refusal cancels the stream so the tab returns to Idle.
-async fn record_event(
-    event: SessionEvent,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
-) -> bool {
+async fn record_event(event: AgentEvent, on_event: &mut EventCallback<'_>) -> bool {
     if on_event(event).await {
         return true;
     }
-    on_event(SessionEvent::Cancelled).await;
+    on_event(AgentEvent::Cancelled).await;
     false
 }
 
@@ -92,10 +96,10 @@ async fn record_event(
 async fn record_msg(
     chat_req: &mut ChatRequest,
     user_msg: ChatMessage,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) -> bool {
     chat_req.messages.push(user_msg.clone());
-    record_event(SessionEvent::MessageReady(user_msg), on_event).await
+    record_event(AgentEvent::MessageReady(user_msg), on_event).await
 }
 
 /// Inject a user prompt stashed during streaming.
@@ -104,14 +108,14 @@ async fn record_msg(
 async fn inject_user_prompt(
     pending: &Mutex<Option<UserPrompt>>,
     chat_req: &mut ChatRequest,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) -> Option<bool> {
     let prompt = lock(pending).take()?;
     let user_msg = ChatMessage::user(MessageContent::from_parts(prompt.to_content_parts()));
     if !record_msg(chat_req, user_msg, on_event).await {
         return Some(false);
     }
-    if !record_event(SessionEvent::UserPrompt(prompt.content.clone()), on_event).await {
+    if !record_event(AgentEvent::UserPrompt(prompt.content.clone()), on_event).await {
         return Some(false);
     }
     Some(record_attachments(chat_req, &prompt.attachments, on_event).await)
@@ -120,8 +124,8 @@ async fn inject_user_prompt(
 /// Record the attachment marker for a prompt's files, if it has any.
 async fn record_attachments(
     chat_req: &mut ChatRequest,
-    attachments: &[crabot::user::UserAttachment],
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    attachments: &[crate::user::UserAttachment],
+    on_event: &mut EventCallback<'_>,
 ) -> bool {
     match attachment_marker_message(attachments) {
         Some(marker) => record_msg(chat_req, marker, on_event).await,
@@ -134,30 +138,37 @@ async fn record_attachments(
 /// Text/reasoning chunks and tool results are emitted via `on_event`; the loop
 /// repeats until the LLM responds without tool calls. A `false` return stops early.
 pub async fn send_stream(
-    config: SendConfig,
+    request: AgentRequest,
+    control: RunControl,
     history: Vec<ChatMessage>,
-    on_event: &mut (dyn FnMut(SessionEvent) -> BoxFuture<'static, bool> + Send),
+    on_event: &mut EventCallback<'_>,
 ) {
-    let SendConfig {
+    let AgentRequest {
         model,
         workspace,
         session_id,
-        tab_number,
         system_prompt,
         user_prompt,
         tools,
-        injected_prompt,
-        mut ask_receiver,
-        ask_deadline,
-        mut task_receiver,
         user_agent,
+        max_iterations,
+        stream_stall_timeout_secs,
+    } = request;
+    let RunControl {
+        tab_number,
+        injected_prompt,
+        ask,
+        mut task_receiver,
         cancel_token,
         stream_gen,
         retry_signal,
-        max_iterations,
-        stream_stall_timeout_secs,
         image_cache,
-    } = config;
+    } = control;
+    let AskChannel {
+        receiver,
+        deadline: ask_deadline,
+    } = ask;
+    let mut ask_receiver = receiver;
 
     let client = match build_client(&model) {
         Ok(client) => client,
@@ -168,7 +179,7 @@ pub async fn send_stream(
                 error = %error,
                 "failed to build LLM client"
             );
-            on_event(SessionEvent::error(
+            on_event(AgentEvent::error(
                 format!("Failed to set up the LLM client: {error}"),
                 "client setup failed",
             ))
@@ -182,7 +193,7 @@ pub async fn send_stream(
     let sys_msg = ChatMessage::system(system_prompt).with_options(CacheControl::Ephemeral1h);
     let tool_decls = tools::build_tools(&tools, model.strict);
     // Audit-only: record the declarations before the first request.
-    if !record_event(SessionEvent::Tools(tool_decls.clone()), on_event).await {
+    if !record_event(AgentEvent::Tools(tool_decls.clone()), on_event).await {
         return;
     }
     let mut chat_req = ChatRequest::default().with_tools(tool_decls);
@@ -260,7 +271,7 @@ pub async fn send_stream(
 
     for _ in 0..max_iterations {
         // Signal that we're connecting to the LLM.
-        on_event(SessionEvent::PhaseChange(DialogPhase::LlmLoading)).await;
+        on_event(AgentEvent::PhaseChange(DialogPhase::LlmLoading)).await;
 
         // Deliver text files and images attached by the user before the tail
         // cache breakpoint is set. Text markers become text parts; image
@@ -311,7 +322,7 @@ pub async fn send_stream(
                         session = %session_id,
                         "LLM request cancelled"
                     );
-                    on_event(SessionEvent::Cancelled).await;
+                    on_event(AgentEvent::Cancelled).await;
                     return;
                 }
                 AttemptOutcome::Failed { stage, error } => match retry_hint(&error) {
@@ -327,7 +338,7 @@ pub async fn send_stream(
                             delay_secs = delay.as_secs(),
                             "provider requested a retry delay beyond the automatic limit"
                         );
-                        on_event(SessionEvent::error(
+                        on_event(AgentEvent::error(
                             format!(
                                 "The provider asked to retry after {}s, longer than the automatic retry limit. {error}",
                                 delay.as_secs()
@@ -344,7 +355,7 @@ pub async fn send_stream(
                             error = %error,
                             "LLM request failed"
                         );
-                        on_event(SessionEvent::error(
+                        on_event(AgentEvent::error(
                             failure_message(stage, &error, attempt),
                             failure_status(&error),
                         ))
@@ -378,7 +389,7 @@ pub async fn send_stream(
                             session = %session_id,
                             "giving up: {reason}"
                         );
-                        on_event(SessionEvent::error(error, status)).await;
+                        on_event(AgentEvent::error(error, status)).await;
                         return;
                     }
                     (reason, status, DEFAULT_RETRY_DELAY)
@@ -388,7 +399,7 @@ pub async fn send_stream(
             if !pause_before_retry(attempt, retry_delay, &reason, status, on_event, &stream_ctx)
                 .await
             {
-                on_event(SessionEvent::Cancelled).await;
+                on_event(AgentEvent::Cancelled).await;
                 return;
             }
         };
@@ -432,7 +443,7 @@ pub async fn send_stream(
         );
 
         // Signal tool execution before starting, so the status bar updates even for sync tools.
-        on_event(SessionEvent::PhaseChange(DialogPhase::ToolExecuting)).await;
+        on_event(AgentEvent::PhaseChange(DialogPhase::ToolExecuting)).await;
 
         // Yield so the UI can observe the phase change before tool execution.
         tokio::task::yield_now().await;
@@ -446,20 +457,17 @@ pub async fn send_stream(
                 args: tc.fn_arguments.clone(),
             })
             .collect();
-        if !record_event(SessionEvent::ToolCalls(calls.clone()), on_event).await {
+        if !record_event(AgentEvent::ToolCalls(calls.clone()), on_event).await {
             return;
         }
 
         // Snapshot `write`/`edit` targets before tools run — blocking thread,
         // awaited so the pre-image read beats the tool's own write.
-        let snapshotted = crate::app::snapshot::capture_tool_targets(
-            workspace.clone(),
-            session_id.clone(),
-            &calls,
-        )
-        .await;
+        let snapshotted =
+            crate::snapshot::capture_tool_targets(workspace.clone(), session_id.clone(), &calls)
+                .await;
         if !snapshotted.is_empty()
-            && !record_event(SessionEvent::SnapshotsCaptured(snapshotted), on_event).await
+            && !record_event(AgentEvent::SnapshotsCaptured(snapshotted), on_event).await
         {
             return;
         }
@@ -514,7 +522,7 @@ pub async fn send_stream(
         let tool_msg = ChatMessage::from(tool_responses);
         chat_req = chat_req.append_message(tool_msg.clone());
         // `MessageReady` already persisted the results, so history keeps them either way.
-        if !record_event(SessionEvent::MessageReady(tool_msg), on_event).await {
+        if !record_event(AgentEvent::MessageReady(tool_msg), on_event).await {
             return;
         }
 
@@ -530,7 +538,7 @@ pub async fn send_stream(
         if !images.is_empty() {
             let marker = image_marker_message(&images);
             chat_req = chat_req.append_message(marker.clone());
-            if !record_event(SessionEvent::MessageReady(marker), on_event).await {
+            if !record_event(AgentEvent::MessageReady(marker), on_event).await {
                 return;
             }
         }
@@ -538,14 +546,14 @@ pub async fn send_stream(
         // When renew was called, stop the current session — no more requests.
         if renew_executed {
             tracing::info!(model = %model.model_id, session = %session_id, "renew called, ending session for successor");
-            on_event(SessionEvent::Done).await;
+            on_event(AgentEvent::Done).await;
             return;
         }
 
         // Check cancellation after tool calls so to keep tool results match in history.
         if cancel_token.is_cancelled() {
             tracing::info!(model = %model.model_id, session = %session_id, "cancelled after tool execution");
-            on_event(SessionEvent::Cancelled).await;
+            on_event(AgentEvent::Cancelled).await;
             return;
         }
 
@@ -556,18 +564,18 @@ pub async fn send_stream(
     }
 
     if finished {
-        if truncated && !on_event(SessionEvent::Notice(TRUNCATED_NOTICE.into())).await {
+        if truncated && !on_event(AgentEvent::Notice(TRUNCATED_NOTICE.into())).await {
             return;
         }
         tracing::info!(model = %model.model_id, session = %session_id, "LLM interaction complete");
-        on_event(SessionEvent::Done).await;
+        on_event(AgentEvent::Done).await;
     } else {
         tracing::error!(
             model = %model.model_id,
             max_iterations,
             "exceeded maximum tool-calling iterations"
         );
-        on_event(SessionEvent::error(
+        on_event(AgentEvent::error(
             format!("Exceeded maximum tool-calling iterations ({max_iterations})"),
             "max iterations reached",
         ))

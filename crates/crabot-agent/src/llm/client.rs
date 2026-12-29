@@ -6,7 +6,7 @@ use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
 
-use crabot::model::{ModelInfo, resolve_api_key};
+use crate::model::{ModelInfo, resolve_api_key};
 
 /// Adapter kind for a configured `api_type`; unknown values fall back to OpenAI.
 pub(super) fn adapter_kind(api_type: &str) -> AdapterKind {
