@@ -584,11 +584,12 @@ pub async fn send_stream(
 }
 
 /// Build per-request options from the model config.
+/// `stream_timeout_secs` bounds the response-header wait and each body read (0 = off).
 fn build_chat_options(
     model: &ModelInfo,
     adapter: AdapterKind,
     user_agent: String,
-    header_timeout_secs: u64,
+    stream_timeout_secs: u64,
     session_id: &str,
 ) -> ChatOptions {
     // Lowercase the names so a provider header replaces the built-in user agent
@@ -611,8 +612,13 @@ fn build_chat_options(
     if model.max_tokens > 0 {
         options = options.with_max_tokens(model.max_tokens);
     }
-    if header_timeout_secs > 0 {
-        options = options.with_stream_header_timeout(Duration::from_secs(header_timeout_secs));
+    if stream_timeout_secs > 0 {
+        // The read timeout bounds silent body waits after headers arrive, before the
+        // stall watchdog starts.
+        let timeout = Duration::from_secs(stream_timeout_secs);
+        options = options
+            .with_stream_header_timeout(timeout)
+            .with_stream_read_timeout(timeout);
     }
     if let Some(body) = extra_body(model) {
         options = options.with_extra_body(body);
