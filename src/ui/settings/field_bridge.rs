@@ -796,7 +796,7 @@ pub(crate) fn playground_tool_groups(
             "Custom" => lang.tr("Custom").to_string(),
             other => other.to_string(),
         };
-        let item = SelectOption::new(index.to_string(), tool.name.clone());
+        let item = SelectOption::new(index.to_string(), tool.name.clone()).indented();
         if let Some(last) = groups.last_mut()
             && last.0 == group_title
         {

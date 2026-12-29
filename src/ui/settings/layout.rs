@@ -19,6 +19,7 @@ use crate::ui::theme::{active_colors, input_background};
 use crate::ui::widgets::{
     PlainFramedSelect, PlainSelect, framed_select, on_message, text_button_variant,
 };
+use crabot::i18n::Lang;
 
 /// Click callback posting a settings or sub-page event after the callback returns.
 pub(crate) fn settings_click(
@@ -363,9 +364,10 @@ pub(crate) fn collapse_toggle(
         .child(div().text_color(foreground).child(content))
 }
 
-/// Label + "+ Add" action with indented sub-cards beneath.
+/// Label + localized "+ Add" action with indented sub-cards beneath.
 pub(crate) fn add_section(
     label: &str,
+    lang: Lang,
     add_id: impl Into<gpui_kit::ElementId>,
     root: &WeakEntity<AppView>,
     event: impl Into<SettingsEvent>,
@@ -386,7 +388,7 @@ pub(crate) fn add_section(
                 .text_size(px(12.0))
                 .border_1()
                 .border_color(active_colors(cx).border)
-                .label("+ Add")
+                .label(lang.tr("+ Add"))
                 .on_click(settings_click(root, event)),
         );
     let mut section = v_flex().w_full().gap(px(6.0)).child(header);

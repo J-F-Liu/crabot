@@ -57,6 +57,29 @@ impl<K: Eq + Hash> RowUidMap<K> {
         }
     }
 
+    /// Move one row and its uid together, matching `remove(from)` + `insert(to, item)`.
+    /// A length mismatch clears the uids for the next `sync` to re-mint.
+    pub(crate) fn move_item<T>(&mut self, key: &K, items: &mut Vec<T>, from: usize, to: usize) {
+        if from == to || from >= items.len() || to >= items.len() {
+            return;
+        }
+        let item = items.remove(from);
+        items.insert(to, item);
+        match self.map.get_mut(key) {
+            Some(ids) if ids.len() == items.len() => {
+                let id = ids.remove(from);
+                ids.insert(to, id);
+            }
+            Some(ids) => ids.clear(),
+            None => {}
+        }
+    }
+
+    /// Drop keys whose uid list is empty (every row under it was filtered out).
+    pub(crate) fn prune_empty(&mut self) {
+        self.map.retain(|_, ids| !ids.is_empty());
+    }
+
     /// Retain items and their parallel uids with the same predicate.
     pub(crate) fn retain<T>(&mut self, key: &K, items: &mut Vec<T>, keep: impl Fn(&T) -> bool) {
         match self.map.get_mut(key) {

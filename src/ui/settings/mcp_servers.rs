@@ -277,6 +277,7 @@ fn map_section(
         .collect();
     add_section(
         label,
+        lang,
         gpui_kit::ElementId::named_usize("add-mcp-map", server_index),
         root,
         McpEvent::AddMcpMapEntry(server_index),

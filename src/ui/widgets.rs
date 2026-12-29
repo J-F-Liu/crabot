@@ -2,20 +2,23 @@
 
 use std::rc::Rc;
 
+use gpui_kit::base::h_flex;
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode, ScrollbarStyles};
 use gpui_kit::component::searchable_list::{
-    SearchableListDelegate, SearchableListItem, SearchableVec,
+    SearchableGroup, SearchableListDelegate, SearchableListItem, SearchableVec,
 };
 use gpui_kit::component::select::{Select, SelectState};
-use gpui_kit::component::{ActiveTheme as _, Selectable};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App as GpuiApp, Context, DismissEvent, ElementId, Entity, Focusable as _, Hsla,
-    IntoElement, ParentElement as _, RenderOnce, ScrollHandle, SharedString, Styled as _,
-    ViewElement, WeakEntity, Window, div, px,
+    Anchor, AnyElement, App as GpuiApp, Context, DismissEvent, ElementId, Entity, Focusable as _,
+    FontWeight, Hsla, IntoElement, ParentElement as _, RenderOnce, ScrollHandle, SharedString,
+    Styled as _, Task, ViewElement, WeakEntity, Window, div, px,
 };
 
 use crate::app::Message;
@@ -28,6 +31,7 @@ pub(crate) struct SelectOption {
     pub(crate) value: String,
     pub(crate) title: String,
     pub(crate) disabled: bool,
+    indented: bool,
 }
 
 impl SelectOption {
@@ -36,7 +40,13 @@ impl SelectOption {
             value: value.into(),
             title: title.into(),
             disabled: false,
+            indented: false,
         }
+    }
+
+    pub(crate) fn indented(mut self) -> Self {
+        self.indented = true;
+        self
     }
 }
 
@@ -56,9 +66,144 @@ impl SearchableListItem for SelectOption {
     }
 }
 
-pub(crate) type PlainSelectState = SelectState<SearchableVec<SelectOption>>;
-pub(crate) type PlainSelect = Select<SearchableVec<SelectOption>>;
-pub(crate) type PlainFramedSelect = FramedSelect<SearchableVec<SelectOption>>;
+/// Trailing gap keeping the row's check clear of the popup's overlay scrollbar.
+const CHECK_CLEARANCE: f32 = 8.0;
+
+/// Left inset matching gpui-kit 1.2.0's `list_size(Small)` row padding, which the only
+/// grouped select (the Small playground tool picker) uses.
+const GROUP_HEADER_INSET: f32 = 5.0;
+
+/// `Select` delegate drawing its own rows and group titles. `render_item` replaces the
+/// adapter's row, so matches highlight during search and `Select::check_icon` is ignored.
+pub(crate) struct SelectDelegate<D> {
+    inner: D,
+    /// Last search query, used to highlight matches in the rows.
+    query: String,
+}
+
+impl<D> SelectDelegate<D> {
+    fn from_inner(inner: D) -> Self {
+        Self {
+            inner,
+            query: String::new(),
+        }
+    }
+
+    /// Row content with its own check slot; gpui-kit 1.2.0 also reserves an invisible check
+    /// slot after `render_item` rows, so the check ends up further inside than this gap.
+    fn option_row(
+        &self,
+        option: &SelectOption,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) -> AnyElement {
+        let label = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when(option.indented, |this| this.pl(px(16.0)))
+            .child(option.render_highlighted(&self.query, window, cx));
+        let check = Icon::new(IconName::Check)
+            .xsmall()
+            .flex_shrink_0()
+            .when(!checked, |this| this.invisible());
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_x_1()
+            .pr(px(CHECK_CLEARANCE))
+            .child(label)
+            .child(check)
+            .into_any_element()
+    }
+}
+
+impl SelectDelegate<SearchableVec<SelectOption>> {
+    pub(crate) fn new(options: Vec<SelectOption>) -> Self {
+        Self::from_inner(SearchableVec::new(options))
+    }
+}
+
+impl SelectDelegate<SearchableVec<SearchableGroup<SelectOption>>> {
+    pub(crate) fn new(groups: Vec<SearchableGroup<SelectOption>>) -> Self {
+        Self::from_inner(SearchableVec::new(groups))
+    }
+}
+
+impl<D> SearchableListDelegate for SelectDelegate<D>
+where
+    D: SearchableListDelegate<Item = SelectOption>,
+{
+    type Item = SelectOption;
+
+    fn sections_count(&self, cx: &GpuiApp) -> usize {
+        self.inner.sections_count(cx)
+    }
+
+    fn render_section_header(
+        &self,
+        section: usize,
+        _window: &mut Window,
+        cx: &mut GpuiApp,
+    ) -> Option<AnyElement> {
+        // gpui-kit 1.2.0 exposes filtered group titles only through the deprecated `section()`.
+        #[allow(deprecated)]
+        let title = self.inner.section(section)?;
+        Some(
+            div()
+                .py_0p5()
+                .px(px(GROUP_HEADER_INSET))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .font_weight(FontWeight::BOLD)
+                .child(title)
+                .into_any_element(),
+        )
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.inner.items_count(section)
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.inner.item(ix)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        self.inner.position(value)
+    }
+
+    fn render_item(
+        &self,
+        _ix: IndexPath,
+        item: &Self::Item,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) -> Option<AnyElement> {
+        Some(self.option_row(item, checked, window, cx))
+    }
+
+    fn perform_search(&mut self, query: &str, window: &mut Window, cx: &mut GpuiApp) -> Task<()> {
+        // The adapter trims before highlighting; keep the same text for the rows.
+        self.query = query.trim().to_string();
+        self.inner.perform_search(query, window, cx)
+    }
+}
+
+pub(crate) type PlainSelectDelegate = SelectDelegate<SearchableVec<SelectOption>>;
+pub(crate) type GroupSelectDelegate = SelectDelegate<SearchableVec<SearchableGroup<SelectOption>>>;
+
+pub(crate) type PlainSelectState = SelectState<PlainSelectDelegate>;
+pub(crate) type PlainSelect = Select<PlainSelectDelegate>;
+pub(crate) type PlainFramedSelect = FramedSelect<PlainSelectDelegate>;
 
 /// Fixed-height frame around a [`Select`] whose inner trigger is 5px shorter,
 /// placing gpui-component's 6px popup gap 1px below the frame.

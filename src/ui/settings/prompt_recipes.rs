@@ -4,9 +4,11 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App as GpuiApp, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    Styled as _, WeakEntity, Window, div, px, relative,
+    AnyElement, App as GpuiApp, AppContext as _, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    div, px, relative,
 };
 
 use super::layout::{
@@ -18,7 +20,7 @@ use crate::app::settings::state::{SettingsState, count_label};
 use crate::app::settings::types::{SettingsEvent, SettingsTab, settings_event_message};
 use crate::ui::app_view::{AppView, Bindings, FieldKey};
 use crate::ui::theme::active_colors;
-use crate::ui::widgets::on_message;
+use crate::ui::widgets::{dispatch_deferred, on_message};
 use crabot::i18n::Lang;
 use crabot::user::WorkMode;
 
@@ -67,6 +69,30 @@ pub(super) fn prompt_recipes_page(
             root,
         ))
         .into_any_element()
+}
+
+struct RecipeDragPayload {
+    from_uid: u64,
+    mode_key: String,
+    label: String,
+}
+
+struct RecipeDragPreview(String);
+
+impl Render for RecipeDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = active_colors(cx);
+        div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.card)
+            .text_color(c.text)
+            .text_size(px(12.0))
+            .child(self.0.clone())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,34 +147,71 @@ fn mode_card(
                 lang.tr("No recipes for this mode. Click + Add Recipe to create one."),
             ));
         }
-        for (idx, _) in recipes.iter().enumerate() {
-            let input = state
-                .recipe_row_uids
-                .get(&mode_key, idx)
-                .map(FieldKey::Recipe)
-                .and_then(|key| settings_input(&key, bindings, lang.tr("Recipe"), cx));
+        for idx in 0..recipes.len() {
+            let uid = state.recipe_row_uids.get(&mode_key, idx);
+            let input = uid.and_then(|id| {
+                settings_input(&FieldKey::Recipe(id), bindings, lang.tr("Recipe"), cx)
+            });
+            let row_key = uid.map_or_else(|| format!("idx-{idx}"), |uid| uid.to_string());
+            let row_label = format!("{} {}", lang.tr("Recipe"), idx + 1);
+
+            let drag_handle = div()
+                .id(format!("recipe-drag-{mode_key}-{row_key}"))
+                .w(px(70.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .cursor_grab()
+                .when_some(uid, |handle, uid| {
+                    handle.on_drag(
+                        RecipeDragPayload {
+                            from_uid: uid,
+                            mode_key: mode_key.clone(),
+                            label: row_label.clone(),
+                        },
+                        |payload: &RecipeDragPayload, _, _, cx: &mut GpuiApp| {
+                            cx.new(|_| RecipeDragPreview(payload.label.clone()))
+                        },
+                    )
+                })
+                .child(
+                    Label::new(row_label)
+                        .id(format!("recipe-row-label-{mode_key}-{row_key}"))
+                        .text_size(px(12.0))
+                        .line_height(relative(1.375))
+                        .text_color(active_colors(cx).text_muted),
+                );
+
             let row = h_flex()
-                .id(format!("recipe-row-{index}-{idx}"))
+                .id(format!("recipe-row-{mode_key}-{row_key}"))
                 .w_full()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(70.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            Label::new(format!("{} {}", lang.tr("Recipe"), idx + 1))
-                                .id(format!("recipe-row-label-{index}-{idx}"))
-                                .text_size(px(12.0))
-                                .line_height(relative(1.375))
-                                .text_color(active_colors(cx).text_muted),
-                        ),
-                )
+                .when_some(uid, |row, uid| {
+                    let drop_root = root.clone();
+                    let target_mode = mode_key.clone();
+                    row.can_drop(move |dragged, _, _| {
+                        dragged
+                            .downcast_ref::<RecipeDragPayload>()
+                            .is_some_and(|d| d.from_uid != uid && d.mode_key == target_mode)
+                    })
+                    .drag_over::<RecipeDragPayload>(|style, _, _, cx| {
+                        style.bg(active_colors(cx).hover)
+                    })
+                    .on_drop::<RecipeDragPayload>(
+                        move |dragged, window, cx| {
+                            let msg = settings_event_message(RecipesEvent::MoveRecipe(
+                                dragged.from_uid,
+                                uid,
+                            ));
+                            dispatch_deferred(&drop_root, window, cx, vec![msg]);
+                        },
+                    )
+                })
+                .child(drag_handle)
                 .child(div().flex_1().min_w_0().children(input))
                 .child(delete_button(
-                    ("recipe-delete", (index * 1024) + idx),
+                    format!("recipe-delete-{mode_key}-{row_key}"),
                     lang.tr("Delete"),
                     root,
                     RecipesEvent::DeleteRecipe(mode_key.clone(), idx),

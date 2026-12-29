@@ -18,8 +18,8 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
-    Anchor, AnyElement, App as GpuiApp, ClipboardEntry, ElementId, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Anchor, AnyElement, App as GpuiApp, ClipboardEntry, Div, ElementId, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TextAlign, WeakEntity, Window, div, px,
 };
 
@@ -32,15 +32,6 @@ use crate::ui::widgets::{
     menu_popover, on_bool_message, on_message,
 };
 
-/// Section heading shared by the System Prompt and User Prompt panels.
-#[track_caller]
-fn heading(label: String) -> Label {
-    Label::new(label)
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(14.0))
-        .line_height(gpui_kit::relative(1.375))
-}
-
 /// System-prompt panel: heading plus its toggleable section fields.
 pub(crate) fn system_prompt_section(
     prompt: &PromptWorkspaceState,
@@ -49,10 +40,9 @@ pub(crate) fn system_prompt_section(
     bindings: &Bindings,
     cx: &GpuiApp,
 ) -> AnyElement {
-    let mut section = v_flex()
+    let mut fields = v_flex()
         .w_full()
         .gap_2()
-        .child(heading(lang.tr("System Prompt").to_string()))
         .child(preamble_picker_view(
             prompt.preamble_enabled,
             lang,
@@ -75,11 +65,34 @@ pub(crate) fn system_prompt_section(
             bindings,
         ));
     if prompt.agents_md_exists {
-        section = section.child(agents_md_field_view(&prompt.agents_md, root));
+        fields = fields.child(agents_md_field_view(&prompt.agents_md, root));
     }
-    section
-        .child(date_field_view(&prompt.date, lang, root, bindings, cx))
-        .into_any_element()
+    fields = fields.child(date_field_view(&prompt.date, lang, root, bindings, cx));
+
+    // Extra top offset below the model card.
+    heading_section(
+        "prompt-heading-system",
+        lang.tr("System Prompt"),
+        fields.into_any_element(),
+    )
+    .pt(px(4.0))
+    .into_any_element()
+}
+
+/// Section heading above its content, shared by the System Prompt and User Prompt panels.
+/// `id` keeps the heading's a11y node distinct: `Label` defaults its id to the call site.
+fn heading_section(id: &'static str, label: impl Into<SharedString>, content: AnyElement) -> Div {
+    v_flex()
+        .w_full()
+        .gap(px(4.0))
+        .child(
+            Label::new(label)
+                .id(id)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(14.0))
+                .line_height(gpui_kit::relative(1.375)),
+        )
+        .child(content)
 }
 
 /// User-prompt panel: heading plus composer, menus, and files tree.
@@ -90,12 +103,12 @@ pub(crate) fn user_prompt_section(
     window: &mut Window,
     cx: &mut GpuiApp,
 ) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap_2()
-        .child(heading(app.settings.language.tr("User Prompt").to_string()))
-        .child(user_prompt_view(app, root, bindings, window, cx))
-        .into_any_element()
+    heading_section(
+        "prompt-heading-user",
+        app.settings.language.tr("User Prompt"),
+        user_prompt_view(app, root, bindings, window, cx),
+    )
+    .into_any_element()
 }
 
 pub(crate) fn expandable_header(

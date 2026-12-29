@@ -4,9 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::component::input::{InputEvent, InputState, RopeExt as _, TextareaState};
-use gpui_kit::component::searchable_list::{
-    SearchableGroup, SearchableListDelegate, SearchableListItem, SearchableVec,
-};
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
@@ -17,12 +15,12 @@ use gpui_kit::{
 use crate::app::settings::types::{SettingsEvent, settings_event_message};
 use crate::app::{App, Message, PromptEvent};
 use crate::ui::app_view::{AppView, FieldKey, FieldKind, GroupSelectKey, SelectKey, SliderKey};
-use crate::ui::widgets::{PlainSelectState, SelectOption};
+use crate::ui::widgets::{GroupSelectDelegate, PlainSelectDelegate, PlainSelectState};
 use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP};
 
 use super::{fields, selects};
 
-pub(crate) type GroupSelectStateType = SelectState<SearchableVec<SearchableGroup<SelectOption>>>;
+pub(crate) type GroupSelectStateType = SelectState<GroupSelectDelegate>;
 
 /// Entity handles used by view builders; cheap to clone (`Entity` handles only).
 #[derive(Clone, Default)]
@@ -443,7 +441,7 @@ impl AppView {
             let entity = if let Some(existing) = self.bindings.selects.get(&key) {
                 existing.clone()
             } else {
-                let delegate = SearchableVec::new(options.clone());
+                let delegate = PlainSelectDelegate::new(options.clone());
                 let entity = cx.new(|cx| SelectState::new(delegate, None, window, cx));
                 let weak = self.weak_self.clone();
                 let window_handle = self.window_handle;
@@ -452,7 +450,7 @@ impl AppView {
                     &entity,
                     move |_this: &mut AppView,
                           _state,
-                          event: &SelectEvent<SearchableVec<SelectOption>>,
+                          event: &SelectEvent<PlainSelectDelegate>,
                           cx| {
                         if let SelectEvent::Confirm(Some(value)) = event {
                             let value = value.clone();
@@ -471,7 +469,7 @@ impl AppView {
             };
 
             if self.select_items_cache.get(&key) != Some(&options) {
-                let delegate = SearchableVec::new(options.clone());
+                let delegate = PlainSelectDelegate::new(options.clone());
                 entity.update(cx, |s, cx| s.set_items(delegate, window, cx));
                 self.select_items_cache.insert(key.clone(), options);
             }
@@ -499,7 +497,7 @@ impl AppView {
             let entity = if let Some(existing) = self.bindings.group_selects.get(&key) {
                 existing.clone()
             } else {
-                let delegate = SearchableVec::new(groups.clone());
+                let delegate = GroupSelectDelegate::new(groups.clone());
                 let entity = cx.new(|cx| SelectState::new(delegate, None, window, cx));
                 let weak = self.weak_self.clone();
                 let window_handle = self.window_handle;
@@ -507,7 +505,7 @@ impl AppView {
                     &entity,
                     move |_this: &mut AppView,
                           _state,
-                          event: &SelectEvent<SearchableVec<SearchableGroup<SelectOption>>>,
+                          event: &SelectEvent<GroupSelectDelegate>,
                           cx| {
                         if let SelectEvent::Confirm(Some(value)) = event {
                             let msg = selects::group_select_message(key, value);
@@ -525,7 +523,7 @@ impl AppView {
                 .is_none_or(|cached| !selects::group_lists_equal(cached, &groups));
             if items_changed {
                 entity.update(cx, |s, cx| {
-                    s.set_items(SearchableVec::new(groups.clone()), window, cx)
+                    s.set_items(GroupSelectDelegate::new(groups.clone()), window, cx)
                 });
                 self.group_items_cache.insert(key, groups);
             }

@@ -311,6 +311,7 @@ fn headers_section(
         .collect();
     add_section(
         lang.tr("Headers"),
+        lang,
         ("add-header", tool_index),
         root,
         CustomToolsEvent::AddToolHeader(tool_index),
@@ -381,6 +382,7 @@ fn params_section(
         .collect();
     add_section(
         lang.tr("Parameters"),
+        lang,
         ("add-param", tool_index),
         root,
         CustomToolsEvent::AddToolParam(tool_index),
