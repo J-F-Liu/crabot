@@ -27,7 +27,7 @@ use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, AppContext as _, ClickEvent, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement as _, ListState, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement as _, ListState, ParentElement as _, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, div, px,
 };
 
@@ -588,12 +588,24 @@ pub(crate) fn turn_row(
     font_scale: f32,
     list_state: &ListState,
     slots: &SharedMarkdownSlots,
+    content_reveal: &SharedContentReveal,
     root: &WeakEntity<AppView>,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     match &turn.body {
         TurnBody::Text(tc) => text_turn_element(
-            flat_turn, row_ix, row_key, tc, turn, tab, lang, font_scale, list_state, slots, root,
+            flat_turn,
+            row_ix,
+            row_key,
+            tc,
+            turn,
+            tab,
+            lang,
+            font_scale,
+            list_state,
+            slots,
+            content_reveal,
+            root,
             cx,
         ),
         TurnBody::Tool(_) | TurnBody::Temp(_) => {
@@ -677,6 +689,95 @@ pub(crate) fn turn_row(
 }
 
 pub(crate) type SharedMarkdownSlots = Rc<RefCell<MarkdownSlotCache>>;
+
+const REVEAL_TOLERANCE_PX: f32 = 0.5;
+
+#[derive(Clone, Copy)]
+struct PendingReveal {
+    row_key: u64,
+    /// Offset already applied; re-scroll only if the fresh measurement differs.
+    applied_offset: Option<Pixels>,
+    generation: u64,
+}
+
+/// Per-tab measurement for revealing a response content block on completion or activation.
+#[derive(Default)]
+pub(crate) struct ContentRevealState {
+    /// Window-space content top from the current prepaint pass, awaiting row conversion.
+    pending_measure: Option<(u64, Pixels)>,
+    /// Row-relative content offsets keyed by row key, kept across frames for offscreen targets.
+    measured: HashMap<u64, Pixels>,
+    pending: Option<PendingReveal>,
+    generation: u64,
+}
+
+impl ContentRevealState {
+    /// Drop measurements and cancel queued reveals (session replacement).
+    pub(crate) fn invalidate(&mut self) {
+        self.cancel_pending();
+        self.pending_measure = None;
+        self.measured.clear();
+    }
+
+    /// Cancel queued/deferred reveals without discarding usable row offsets.
+    pub(crate) fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+    }
+
+    /// Keep only offsets for rows still present in the list plan.
+    pub(crate) fn prune_measured(&mut self, mut is_live: impl FnMut(u64) -> bool) {
+        self.measured.retain(|key, _| is_live(*key));
+    }
+
+    pub(crate) fn record_content_top(&mut self, row_key: u64, top: Pixels) {
+        self.pending_measure = Some((row_key, top));
+    }
+
+    /// Convert the content top to a row offset; returns the deferred scroll
+    /// when a pending reveal still needs applying.
+    pub(crate) fn record_row(&mut self, row_key: u64, row_top: Pixels) -> Option<(Pixels, u64)> {
+        let (measured_row, top) = self.pending_measure.take()?;
+        if measured_row != row_key {
+            return None;
+        }
+        let offset = (top - row_top).max(px(0.0));
+        self.measured.insert(row_key, offset);
+        let pending = self.pending?;
+        if pending.row_key != row_key {
+            return None;
+        }
+        self.pending = None;
+        if pending
+            .applied_offset
+            .is_some_and(|applied| (offset - applied).abs() <= px(REVEAL_TOLERANCE_PX))
+        {
+            return None;
+        }
+        Some((offset, pending.generation))
+    }
+
+    pub(crate) fn measured_offset(&self, row_key: u64) -> Option<Pixels> {
+        self.measured.get(&row_key).copied()
+    }
+
+    /// Queue a reveal confirmation for `row_key`; returns its cached offset, if any.
+    pub(crate) fn request_reveal(&mut self, row_key: u64) -> Option<Pixels> {
+        let measured = self.measured_offset(row_key);
+        self.pending = Some(PendingReveal {
+            row_key,
+            applied_offset: measured,
+            generation: self.generation,
+        });
+        measured
+    }
+
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+}
+
+pub(crate) type SharedContentReveal = Rc<RefCell<ContentRevealState>>;
 
 /// Per-tab cache of Markdown view states; lives outside render so scrolling off-screen
 /// does not drop parsed documents or re-parse rows every time they re-enter the list.
@@ -988,6 +1089,7 @@ fn text_turn_element(
     font_scale: f32,
     list_state: &ListState,
     slots: &SharedMarkdownSlots,
+    content_reveal: &SharedContentReveal,
     root: &WeakEntity<AppView>,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
@@ -1100,11 +1202,23 @@ fn text_turn_element(
             flat_turn, row_key, tc, tab, lang, font_scale, query, search, row_ix, list_state,
             slots, root, cx,
         );
-        col = col.child(if has_reasoning {
+        let block = if has_reasoning {
             section_box(body, None, cx.theme().primary)
         } else {
             body
-        });
+        };
+        let reveal = content_reveal.clone();
+        col = col.child(
+            div()
+                .w_full()
+                .on_children_prepainted(move |bounds, _, _| {
+                    let Some(block) = bounds.first() else {
+                        return;
+                    };
+                    reveal.borrow_mut().record_content_top(row_key, block.top());
+                })
+                .child(block),
+        );
     }
 
     let bubble_bg: gpui_kit::Hsla = if is_user {

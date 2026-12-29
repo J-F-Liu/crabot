@@ -42,6 +42,8 @@ pub(crate) enum ScrollTarget {
     RevealDialog(usize),
     /// Reveal the visible list row for a flat turn index (`SearchHit::flat_idx`).
     RevealTurn(usize),
+    /// Reveal a turn's content block by flat turn index (skipping reasoning).
+    RevealTurnContent(usize),
     RevealAsk,
 }
 

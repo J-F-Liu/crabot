@@ -131,6 +131,10 @@ pub(crate) struct SessionState {
     retry: Option<RetryInfo>,
     /// Live Markdown refresh throttle for the streaming turn.
     live_md: LiveMarkdown,
+    /// Flat indices of notice turns appended during the current run.
+    notice_turns: Vec<usize>,
+    /// One-shot scroll target for revealing response content, consumed when its tab is viewed.
+    pending_content_reveal: Option<ScrollTarget>,
     /// UI → stream trigger that skips the auto-retry countdown.
     pub(crate) retry_signal: Arc<RetrySignal>,
     /// Failure label shown until the next request starts.
@@ -162,6 +166,8 @@ impl SessionState {
             renew_hint_cooldown: Cell::new(0),
             retry: None,
             live_md: LiveMarkdown::default(),
+            notice_turns: Vec::new(),
+            pending_content_reveal: None,
             retry_signal: Arc::new(RetrySignal::default()),
             last_error: None,
             image_cache: Arc::new(tokio::sync::Mutex::new(crate::llm::ImageCache::default())),
@@ -176,8 +182,16 @@ impl SessionState {
         self.last_error = None;
         self.retry_signal.take();
         self.live_md.reset();
+        self.notice_turns.clear();
+        self.pending_content_reveal = None;
         self.cancel_token = CancellationToken::new();
         (self.cancel_token.clone(), self.stream_gen)
+    }
+
+    /// Take a queued content reveal once its tab is viewed; an active ask suppresses it.
+    pub(crate) fn take_content_reveal(&mut self) -> Option<ScrollTarget> {
+        let target = self.pending_content_reveal.take()?;
+        self.ask_request.is_none().then_some(target)
     }
 
     /// Current LLM interaction phase.
@@ -514,11 +528,14 @@ pub(crate) fn update(
         }
         AgentEvent::Notice(text) => {
             session.push_notice(text);
+            state.notice_turns.push(session.total_turns() - 1);
             return AppTask::none();
         }
         AgentEvent::Done => {
+            let target = answer_content_target(session, &state.notice_turns);
             session.stamp_response();
             end_stream(state, session, end_status, SessionEndStatus::Done);
+            state.pending_content_reveal = Some(target);
             return AppTask::none();
         }
         AgentEvent::Error { message, status } => {
@@ -526,18 +543,24 @@ pub(crate) fn update(
             // Flush unrendered tail chunks before error/notice turns take last_turn.
             refresh_last_turn_markdown(session, markdown_source_turns);
             record_error_turn(session, &message);
+            // Capture before clear_pending_with_notice appends its warning turn.
+            let target = answer_content_target(session, &state.notice_turns);
             // Stamp after the error turn so the Tally's updated_at covers it.
             clear_pending_with_notice(state, session);
             prune_stale_markdown_sources(session, markdown_source_turns);
             session.stamp_response();
             end_stream(state, session, end_status, SessionEndStatus::Error);
+            state.pending_content_reveal = Some(target);
             return AppTask::none();
         }
         AgentEvent::Cancelled => {
             // Flush before clear_pending_with_notice can push a notice turn.
             refresh_last_turn_markdown(session, markdown_source_turns);
+            let target = answer_content_target(session, &state.notice_turns);
             clear_pending_with_notice(state, session);
             end_stream(state, session, end_status, SessionEndStatus::Cancelled);
+            state.pending_content_reveal = Some(target);
+            return AppTask::none();
         }
         AgentEvent::PhaseChange(phase) => {
             if phase == DialogPhase::LlmThinking {
@@ -584,7 +607,28 @@ pub(crate) fn update(
     AppTask::none()
 }
 
+/// Whether `turn` is an assistant text turn with non-whitespace content.
+pub(crate) fn is_assistant_content_turn(turn: &Turn) -> bool {
+    turn.role == ChatRole::Assistant
+        && matches!(&turn.body, TurnBody::Text(tc) if !tc.content.trim().is_empty())
+}
+
 // ── private helpers ───────────────────────────────────────────────
+
+/// Reveal target for the last non-notice turn when it is assistant content, else `End`.
+fn answer_content_target(session: &Session, notice_turns: &[usize]) -> ScrollTarget {
+    session
+        .dialogs
+        .iter()
+        .flat_map(|dialog| dialog.turns.iter())
+        .enumerate()
+        .filter(|(flat_turn, _)| !notice_turns.contains(flat_turn))
+        .last()
+        .and_then(|(flat_turn, turn)| {
+            is_assistant_content_turn(turn).then_some(ScrollTarget::RevealTurnContent(flat_turn))
+        })
+        .unwrap_or(ScrollTarget::End)
+}
 
 /// Wrap up a stream: clear the ask, set end status, persist.
 fn end_stream(

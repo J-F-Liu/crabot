@@ -345,6 +345,7 @@ impl AppView {
         if font_scale_changed {
             self.remeasure_all_lists(cx);
         }
+        self.reconcile_content_reveal(cx);
         let lang = self.app.settings.language;
         self.notice_controller.update(cx, |nc, _| nc.set_lang(lang));
         if self.app.settings_dialog.open && (settings_dirty || font_scale_changed || theme_changed)

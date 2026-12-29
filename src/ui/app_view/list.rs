@@ -12,10 +12,11 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, Context, FollowMode, InteractiveElement as _, IntoElement as _, ListAlignment,
-    ListOffset, ListState, ParentElement as _, Styled as _, div, list, px,
+    ListOffset, ListState, ParentElement as _, Pixels, Styled as _, div, list, px,
 };
 
 use crate::app::conversation::dialog_index_for_flat_turn;
+use crate::app::session_state::is_assistant_content_turn;
 use crate::app::task::ScrollTarget;
 use crate::app::{App, SessionTab};
 use crate::ui::panes::center_pane;
@@ -101,6 +102,7 @@ pub(crate) struct TabListUi {
     pub list_state: ListState,
     pub rows: Rc<RefCell<TabListRows>>,
     pub markdown_slots: center_pane::SharedMarkdownSlots,
+    pub content_reveal: center_pane::SharedContentReveal,
 }
 
 fn hash_of(parts: impl Hash) -> u64 {
@@ -432,6 +434,7 @@ impl TabListUi {
             // tail-follow so a fresh tab starts at the top instead of the bottom.
             rows: Rc::new(RefCell::new(TabListRows::empty(0))),
             markdown_slots: Default::default(),
+            content_reveal: Rc::new(RefCell::new(center_pane::ContentRevealState::default())),
         }
     }
 
@@ -453,6 +456,7 @@ impl TabListUi {
             let count = new_rows.len();
             self.list_state.reset_with_uniform_height(count, px(80.0));
             self.list_state.pause_following_tail();
+            self.content_reveal.borrow_mut().invalidate();
             state.session_epoch = tab.session_epoch;
             state.rows = new_rows;
             state.row_for_flat_turn = row_for_flat_turn;
@@ -545,15 +549,24 @@ impl TabListUi {
         state.row_for_flat_turn = row_for_flat_turn;
         state.dialog_header_rows = dialog_header_rows;
         self.prune_markdown_slots(&state.rows);
-        count_changed || !remeasure_positions.is_empty()
+        let changed = count_changed || !remeasure_positions.is_empty();
+        {
+            let mut reveal = self.content_reveal.borrow_mut();
+            if count_changed {
+                let rows = &state.rows;
+                reveal.prune_measured(|key| rows.iter().any(|row| row.key == key));
+            }
+            if changed {
+                reveal.cancel_pending();
+            }
+        }
+        changed
     }
 
     pub(crate) fn scroll(&mut self, target: &ScrollTarget, tab: &SessionTab) {
+        self.content_reveal.borrow_mut().cancel_pending();
         match target {
-            ScrollTarget::End | ScrollTarget::RevealAsk => {
-                self.list_state.set_follow_mode(FollowMode::Tail);
-                self.list_state.scroll_to_end();
-            }
+            ScrollTarget::End | ScrollTarget::RevealAsk => self.scroll_to_end(),
             ScrollTarget::Start => {
                 self.list_state.pause_following_tail();
                 self.list_state.scroll_to(ListOffset {
@@ -628,7 +641,48 @@ impl TabListUi {
                     });
                 }
             }
+            ScrollTarget::RevealTurnContent(flat_turn) => {
+                if let Some((row_ix, row_key)) = self.target_content_row(*flat_turn, tab) {
+                    self.reveal_turn_content(row_ix, row_key);
+                } else {
+                    self.scroll_to_end();
+                }
+            }
         }
+    }
+
+    fn scroll_to_end(&self) {
+        self.list_state.set_follow_mode(FollowMode::Tail);
+        self.list_state.scroll_to_end();
+    }
+
+    /// Force the target turn's content block to the viewport top, skipping reasoning.
+    fn reveal_turn_content(&mut self, row_ix: usize, row_key: u64) {
+        match self.content_reveal.borrow_mut().request_reveal(row_key) {
+            Some(offset) => self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix,
+                offset_in_item: offset,
+            }),
+            None => {
+                // Bring an unmeasured target into prepaint before computing its offset.
+                self.list_state.pause_following_tail();
+                self.list_state.scroll_to_reveal_item(row_ix);
+            }
+        }
+    }
+
+    /// Resolve a visible row only when it still holds the given assistant text content turn.
+    fn target_content_row(&self, flat_turn: usize, tab: &SessionTab) -> Option<(usize, u64)> {
+        let rows = self.rows.borrow();
+        let row_ix = rows.row_for_flat_turn.get(flat_turn).copied().flatten()?;
+        let row = rows.rows.get(row_ix)?;
+        let turn = tab
+            .session
+            .dialogs
+            .get(row.dialog_index)?
+            .turns
+            .get(row.turn_in_dialog)?;
+        is_assistant_content_turn(turn).then_some((row_ix, row.key))
     }
 }
 
@@ -682,6 +736,58 @@ impl AppView {
         }
     }
 
+    /// Consume the viewing tab's pending one-time content reveal after list rows are synced.
+    pub(crate) fn reconcile_content_reveal(&mut self, cx: &mut Context<Self>) {
+        let pos = self.app.conversation.viewing;
+        let tab_number = self.app.conversation.session_tabs[pos].number;
+        for (&number, ui) in &self.lists {
+            if number != tab_number {
+                ui.content_reveal.borrow_mut().cancel_pending();
+            }
+        }
+
+        let tab = &mut self.app.conversation.session_tabs[pos];
+        let Some(target) = tab.session_state.take_content_reveal() else {
+            return;
+        };
+        if let Some(ui) = self.lists.get_mut(&tab_number) {
+            ui.scroll(&target, tab);
+            cx.notify();
+        }
+    }
+
+    /// Apply a deferred content reveal once the target row's content offset was measured.
+    pub(crate) fn finish_content_reveal(
+        &mut self,
+        tab_number: usize,
+        row_key: u64,
+        offset: Pixels,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_number != self.app.conversation.viewing_tab_number() {
+            return;
+        }
+        let Some(ui) = self.lists.get_mut(&tab_number) else {
+            return;
+        };
+        if !ui.content_reveal.borrow().is_current(generation) {
+            return;
+        }
+        let row_ix = {
+            let rows = ui.rows.borrow();
+            rows.rows.iter().position(|row| row.key == row_key)
+        };
+        let Some(row_ix) = row_ix else {
+            return;
+        };
+        ui.list_state.scroll_to(ListOffset {
+            item_ix: row_ix,
+            offset_in_item: offset,
+        });
+        cx.notify();
+    }
+
     pub(crate) fn scroll_tab_list(
         &mut self,
         tab_number: usize,
@@ -711,11 +817,14 @@ impl AppView {
         let list_state = ui.list_state.clone();
         let rows_rc = ui.rows.clone();
         let markdown_slots = ui.markdown_slots.clone();
+        let content_reveal = ui.content_reveal.clone();
         let tab_number = tab.number;
         let weak = self.weak_self.clone();
         let lang = self.app.settings.language;
         let font_scale = self.app.settings.font_scale;
 
+        let wheel_reveal = content_reveal.clone();
+        let press_reveal = content_reveal.clone();
         let list_el = list(list_state.clone(), move |ix, _window, cx| -> AnyElement {
             let row = rows_rc.borrow().rows.get(ix).cloned();
             let Some(row) = row else {
@@ -768,6 +877,7 @@ impl AppView {
                                 font_scale,
                                 &list_state,
                                 &markdown_slots,
+                                &content_reveal,
                                 &weak,
                                 vcx,
                             )
@@ -791,11 +901,38 @@ impl AppView {
                 }
                 .child(row_el)
                 .into_any_element();
+                let listener_reveal = content_reveal.clone();
+                let listener_weak = weak.clone();
+                let listener_key = row.key;
                 // Scope default caller-derived element ids to this virtual row.
                 div()
-                    .id(("conv-row", row.key))
                     .w_full()
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        let Some(styled) = bounds.first() else {
+                            return;
+                        };
+                        let deferred = {
+                            let mut state = listener_reveal.borrow_mut();
+                            state.record_row(listener_key, styled.top())
+                        };
+                        let Some((offset, generation)) = deferred else {
+                            return;
+                        };
+                        let weak = listener_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |view, vcx| {
+                                view.finish_content_reveal(
+                                    tab_number,
+                                    listener_key,
+                                    offset,
+                                    generation,
+                                    vcx,
+                                );
+                            });
+                        });
+                    })
                     .child(styled)
+                    .id(("conv-row", row.key))
                     .into_any_element()
             })
         })
@@ -806,13 +943,24 @@ impl AppView {
         let show_jump = !ui.list_state.is_following_tail()
             && !at_top
             && ui.list_state.is_scrolled_to_end() != Some(true);
-        let mut container = div().relative().size_full().min_h_0().child(list_el).child(
-            div().absolute().inset_0().child(
-                Scrollbar::vertical(&ui.list_state)
-                    .id(("conv-scrollbar", tab_number))
-                    .viewport_from_layout(),
-            ),
-        );
+        let mut container = div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .on_scroll(move |_, _, _| {
+                wheel_reveal.borrow_mut().cancel_pending();
+            })
+            .capture_any_mouse_down(move |_, _, _| {
+                press_reveal.borrow_mut().cancel_pending();
+            })
+            .child(list_el)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&ui.list_state)
+                        .id(("conv-scrollbar", tab_number))
+                        .viewport_from_layout(),
+                ),
+            );
 
         if show_jump {
             let jump = Button::new("jump-to-bottom")
