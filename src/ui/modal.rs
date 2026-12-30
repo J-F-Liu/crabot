@@ -90,14 +90,12 @@ pub(crate) fn delete_dialog_spec(confirm: &DeleteDialogConfirm, lang: Lang) -> M
 
 pub(crate) fn delete_session_spec(confirm: &DeleteSessionConfirm, lang: Lang) -> ModalSpec {
     let title = first_line_label(&confirm.title, DELETE_TITLE_CHARS);
+    let question = lang.tr("Delete this session?");
+    let warning = lang.tr("The session file will be deleted. This cannot be undone.");
     ModalSpec {
         kind: ModalKind::DeleteSession,
         title: lang.tr("Delete session").to_string(),
-        body: lang
-            .tr(
-                "Delete session \"{}\" and its saved history? The current tab will show a new empty session. This cannot be undone.",
-            )
-            .replace("{}", &title),
+        body: format!("{question}\n\n{title}\n\n{warning}"),
         ok_label: lang.tr("Delete").to_string(),
         cancel_label: lang.tr("Cancel").to_string(),
         ok_danger: true,
