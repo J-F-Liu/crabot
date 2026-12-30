@@ -11,15 +11,19 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::{
     AnyWindowHandle, App as GpuiApp, AppContext as _, AsyncWindowContext, Context, Entity,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement as _, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
-    WindowId, div, px, relative,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, WeakEntity, Window,
+    WindowBounds, WindowId, div, px, relative,
 };
 
 use crate::app::attention::{self, Attention};
+use crate::app::layout::SCROLL_STEP;
 use crate::app::search::SearchEvent;
+use crate::app::session_list::picker_session_row;
 use crate::app::settings::types::SettingsEvent;
 use crate::app::task::{self, AppTask, TaskEnv, UiCommand};
-use crate::app::{App, ConversationEvent, LayoutEvent, Message, ModelSettingsEvent, PromptEvent};
+use crate::app::{
+    App, ConversationEvent, LayoutEvent, Message, ModelSettingsEvent, PromptEvent, SessionNav,
+};
 use crate::ui::notice::NoticeController;
 use crate::ui::panes::center_pane::session_tabs;
 use crate::ui::panes::{center_pane, left_pane, right_pane};
@@ -83,6 +87,10 @@ pub(crate) struct AppView {
     weak_self: WeakEntity<AppView>,
     window_handle: AnyWindowHandle,
     pub(crate) focus_handle: FocusHandle,
+    /// Focus handle on the session picker trigger/popover subtree.
+    pub(crate) session_picker_focus: FocusHandle,
+    /// Scroll position of the session picker popover list.
+    pub(crate) session_list_scroll: ScrollHandle,
     resizable_state: Entity<ResizableState>,
     overlays: overlay::OverlayCoordinator,
     pending: VecDeque<Message>,
@@ -132,6 +140,7 @@ impl AppView {
         let notice_controller = cx.new(|cx| NoticeController::new(window_handle, lang, cx));
         let resizable_state = cx.new(|_| ResizableState::default());
         let focus_handle = cx.focus_handle();
+        let session_picker_focus = cx.focus_handle();
 
         let mut app_view = Self {
             app,
@@ -146,6 +155,8 @@ impl AppView {
             weak_self: weak_self.clone(),
             window_handle,
             focus_handle,
+            session_picker_focus,
+            session_list_scroll: ScrollHandle::default(),
             resizable_state,
             overlays: overlay::OverlayCoordinator::default(),
             pending: VecDeque::new(),
@@ -204,7 +215,30 @@ impl AppView {
                 window.defer(cx, |window, _| window.refresh());
             }
         });
-        app_view._window_subs = vec![bounds_sub, activation_sub, appearance_sub, focus_lost_sub];
+        // Close the picker when focus leaves its subtree so no other component takes Up/Down.
+        let session_picker_focus_out = cx.on_focus_out(
+            &app_view.session_picker_focus,
+            window,
+            |this, _, window, cx| {
+                if this.app.conversation.session_menu_open {
+                    dispatch_deferred(
+                        &this.weak_self,
+                        window,
+                        cx,
+                        vec![Message::Conversation(
+                            ConversationEvent::SessionMenuOpenChanged(false),
+                        )],
+                    );
+                }
+            },
+        );
+        app_view._window_subs = vec![
+            bounds_sub,
+            activation_sub,
+            appearance_sub,
+            focus_lost_sub,
+            session_picker_focus_out,
+        ];
 
         app_view._global_subs = register_global_hooks(cx, main_window_id, &weak_self);
         // Composer and initial binding/list reconciliation.
@@ -352,6 +386,59 @@ impl AppView {
         {
             self.settings_view.update(cx, |_, vcx| vcx.notify());
         }
+    }
+
+    /// Keep the keyboard-selected session row visible inside the open picker.
+    fn reveal_selected_session_in_picker(&self) {
+        if !self.app.conversation.session_menu_open {
+            return;
+        }
+        let current_id = &self.app.conversation.viewing().session.id;
+        if let Some(row) = picker_session_row(
+            &self.app.conversation.session_list,
+            self.app.conversation.session_list_loading,
+            current_id,
+        ) {
+            self.session_list_scroll.scroll_to_item(row);
+        }
+    }
+
+    /// Number of session picker rows visible in its viewport.
+    fn picker_page_rows(&self) -> usize {
+        let scroll = &self.session_list_scroll;
+        scroll
+            .bottom_item()
+            .saturating_sub(scroll.top_item())
+            .max(1)
+    }
+
+    /// Route a session navigation key to the open picker or the conversation scroll.
+    fn handle_session_key(
+        &mut self,
+        picker_nav: SessionNav,
+        scroll: LayoutEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dialog_blocks(window, cx) {
+            return;
+        }
+        if window.focused_input(cx).is_some() {
+            cx.propagate();
+            return;
+        }
+        if !self.app.conversation.session_menu_open {
+            self.dispatch_batch(vec![Message::Layout(scroll)], window, cx);
+            return;
+        }
+        self.dispatch_batch(
+            vec![Message::Conversation(ConversationEvent::NavigateSession(
+                picker_nav,
+            ))],
+            window,
+            cx,
+        );
+        self.reveal_selected_session_in_picker();
     }
 
     /// Pause tail-follow before a dialog expansion adds rows, keeping the viewport anchored.
@@ -686,41 +773,43 @@ impl AppView {
         let el = digit_handler!(el, Digit8, 8);
         let el = digit_handler!(el, Digit9, 9);
 
-        macro_rules! scroll_handler {
-            ($el:ident, $action:ty, $msg:expr) => {
+        macro_rules! session_key_handler {
+            ($el:ident, $action:ty, $scroll:expr, $picker_nav:expr) => {
                 $el.on_action(cx.listener(|this, _: &$action, window, cx| {
-                    if dialog_blocks(window, cx) {
-                        return;
-                    }
-                    if window.focused_input(cx).is_some() {
-                        cx.propagate();
-                        return;
-                    }
-                    this.dispatch_batch(vec![$msg], window, cx);
+                    let nav = ($picker_nav)(&*this);
+                    this.handle_session_key(nav, $scroll, window, cx);
                 }))
             };
         }
-        let el = scroll_handler!(
+        let el = session_key_handler!(
             el,
             SessionUp,
-            Message::Conversation(ConversationEvent::NavigateSession(true))
+            LayoutEvent::ScrollBy(-SCROLL_STEP),
+            |_: &AppView| SessionNav::Up
         );
-        let el = scroll_handler!(
+        let el = session_key_handler!(
             el,
             SessionDown,
-            Message::Conversation(ConversationEvent::NavigateSession(false))
+            LayoutEvent::ScrollBy(SCROLL_STEP),
+            |_: &AppView| SessionNav::Down
         );
-        let el = scroll_handler!(el, SessionHome, Message::Layout(LayoutEvent::ScrollToHome));
-        let el = scroll_handler!(el, SessionEnd, Message::Layout(LayoutEvent::ScrollToEnd));
-        let el = scroll_handler!(
+        let el = session_key_handler!(el, SessionHome, LayoutEvent::ScrollToHome, |_: &AppView| {
+            SessionNav::First
+        });
+        let el = session_key_handler!(el, SessionEnd, LayoutEvent::ScrollToEnd, |_: &AppView| {
+            SessionNav::Last
+        });
+        let el = session_key_handler!(
             el,
             SessionPageUp,
-            Message::Layout(LayoutEvent::ScrollPageUp)
+            LayoutEvent::ScrollPageUp,
+            |this: &AppView| SessionNav::PageUp(this.picker_page_rows())
         );
-        let el = scroll_handler!(
+        let el = session_key_handler!(
             el,
             SessionPageDown,
-            Message::Layout(LayoutEvent::ScrollPageDown)
+            LayoutEvent::ScrollPageDown,
+            |this: &AppView| SessionNav::PageDown(this.picker_page_rows())
         );
 
         el.on_action(cx.listener(|this, _: &EscapeWorkspace, window, cx| {
@@ -789,6 +878,8 @@ impl Render for AppView {
                         let left_content = div().size_full().child(left_pane::left_pane_view(
                             &self.app,
                             &self.bindings,
+                            &self.session_list_scroll,
+                            &self.session_picker_focus,
                             &self.weak_self,
                             window,
                             cx,

@@ -3,7 +3,7 @@ use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{App, LayoutEvent, MIN_PANE_WIDTH};
 use crate::app::{attention, conversation};
 
-/// Keyboard scroll step for page-up/page-down (px).
+/// Keyboard arrow scroll step (px).
 pub(crate) const SCROLL_STEP: f32 = 40.0;
 
 /// Identifies a collapsible right-pane section.
@@ -99,6 +99,10 @@ pub(crate) fn update(app: &mut App, event: LayoutEvent) -> AppTask {
         LayoutEvent::ScrollToEnd => {
             let tab_number = app.conversation.viewing_tab_number();
             return AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::End));
+        }
+        LayoutEvent::ScrollBy(delta) => {
+            let tab_number = app.conversation.viewing_tab_number();
+            return AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::By(delta)));
         }
         LayoutEvent::EscapePressed => {
             app.prompt.clear_drop_hover();

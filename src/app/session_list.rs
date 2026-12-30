@@ -50,6 +50,17 @@ impl SessionEntry {
         matches!(self.kind, SessionEntryKind::LoadingEarlier { .. })
     }
 
+    /// The row this entry renders as in the picker list.
+    fn picker_row(&self) -> PickerRow<'_> {
+        if self.is_header() {
+            PickerRow::Header(self)
+        } else if self.is_session() {
+            PickerRow::Session(self)
+        } else {
+            PickerRow::Action(self)
+        }
+    }
+
     /// Whether the row is the trailing load-earlier action (pending or not).
     fn is_action(&self) -> bool {
         self.action_before().is_some()
@@ -337,6 +348,94 @@ pub(crate) fn remove_listed_entry(list: &mut Vec<SessionEntry>, id: &str) {
     while let Some(entry) = entries.next() {
         if !entry.is_header() || entries.peek().is_some_and(|next| next.is_session()) {
             list.push(entry);
+        }
+    }
+}
+
+/// One direct row of the session picker list, in display order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PickerRow<'a> {
+    Loading,
+    Header(&'a SessionEntry),
+    Session(&'a SessionEntry),
+    Action(&'a SessionEntry),
+}
+
+/// Rows the picker list renders, in order: the optional loading row, then one row per entry.
+pub(crate) fn picker_rows(entries: &[SessionEntry], loading: bool) -> Vec<PickerRow<'_>> {
+    let mut rows = Vec::with_capacity(entries.len() + usize::from(loading));
+    if loading {
+        rows.push(PickerRow::Loading);
+    }
+    rows.extend(entries.iter().map(SessionEntry::picker_row));
+    rows
+}
+
+/// Scroll-list row index of the listed session with `session_id`.
+pub(crate) fn picker_session_row(
+    entries: &[SessionEntry],
+    loading: bool,
+    session_id: &str,
+) -> Option<usize> {
+    picker_rows(entries, loading)
+        .into_iter()
+        .position(|row| matches!(row, PickerRow::Session(entry) if entry.id == session_id))
+}
+
+/// First loadable session entry in the picker list.
+pub(crate) fn first_session_entry(entries: &[SessionEntry]) -> Option<SessionEntry> {
+    entries.iter().find(|entry| entry.is_session()).cloned()
+}
+
+/// Last loadable session entry in the picker list.
+pub(crate) fn last_session_entry(entries: &[SessionEntry]) -> Option<SessionEntry> {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.is_session())
+        .cloned()
+}
+
+/// Selection `steps` picker rows above or below `current_id`, wrapping and skipping
+/// headers, actions, and the current session.
+pub(crate) fn step_session_entry(
+    entries: &[SessionEntry],
+    loading: bool,
+    current_id: &str,
+    up: bool,
+    steps: usize,
+) -> Option<SessionEntry> {
+    let rows = picker_rows(entries, loading);
+    let len = rows.len();
+    if len == 0 {
+        return None;
+    }
+    let current = rows
+        .iter()
+        .position(|row| matches!(row, PickerRow::Session(entry) if entry.id == current_id));
+    let step = |index: usize| {
+        if up {
+            index.checked_sub(1).unwrap_or(len - 1)
+        } else {
+            (index + 1) % len
+        }
+    };
+    let mut index = current.map_or(if up { len - 1 } else { 0 }, |mut index| {
+        for _ in 0..steps.max(1) {
+            index = step(index);
+        }
+        index
+    });
+    let start = index;
+    loop {
+        if let PickerRow::Session(entry) = rows[index]
+            && current != Some(index)
+        {
+            return Some(entry.clone());
+        }
+        index = step(index);
+        if index == start {
+            return None;
         }
     }
 }

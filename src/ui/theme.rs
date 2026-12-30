@@ -304,6 +304,7 @@ fn theme_config_for(preset: ThemePreset) -> ThemeConfig {
     colors.list_even = Some(hex(c.card));
     colors.list_head = Some(hex(c.header));
     colors.list_hover = Some(hex(c.hover));
+    colors.list_active = Some(hex(c.accent));
     colors.list_active_border = Some(hex(c.accent));
     colors.list_highlight_foreground = Some(hex(c.accent));
     colors.sidebar = Some(hex(c.panel));

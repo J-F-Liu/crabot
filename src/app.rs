@@ -503,6 +503,8 @@ pub(crate) enum LayoutEvent {
     ScrollPageUp,
     ScrollToHome,
     ScrollToEnd,
+    /// Scroll the viewing conversation vertically by this many pixels.
+    ScrollBy(f32),
     EscapePressed,
     Zoom(f32),
     /// Preview dark (`true`) or light (`false`) mode of the live color family.
@@ -561,6 +563,19 @@ pub(crate) enum ToolEvent {
     McpToolsDiscovered((String, u64, crabot::tools::mcp::DiscoverResult)),
 }
 
+/// Directional selection movement in the open session picker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionNav {
+    Up,
+    Down,
+    First,
+    Last,
+    /// Move `rows` picker rows up.
+    PageUp(usize),
+    /// Move `rows` picker rows down.
+    PageDown(usize),
+}
+
 /// Events from the conversation, session management, and streaming.
 #[derive(Clone)]
 pub(crate) enum ConversationEvent {
@@ -594,7 +609,8 @@ pub(crate) enum ConversationEvent {
     ToggleAllDialogsExpand,
     /// Open the delete confirmation for a dialog.
     RequestDeleteDialog(usize),
-    NavigateSession(bool),
+    /// Move the open session picker's selection.
+    NavigateSession(SessionNav),
     ResendSessionHistory,
     /// Clone the viewing session into a new tab.
     CloneSession,

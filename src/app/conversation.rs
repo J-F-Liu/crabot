@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::app::layout::SCROLL_STEP;
 use crate::app::search::{self, SearchEvent};
 use crate::app::session_list::{
-    SessionEntry, append_older_entries, fetch_older_entries, insert_listed_entry, list_entries,
-    mark_loading, relabel_actions, remove_listed_entry, restore_load_earlier,
+    SessionEntry, append_older_entries, fetch_older_entries, first_session_entry,
+    insert_listed_entry, last_session_entry, list_entries, mark_loading, relabel_actions,
+    remove_listed_entry, restore_load_earlier, step_session_entry,
 };
 use crate::app::session_state::{
     self, AskAction, SessionEvent, SpawnKind, SuccessorSpawn, TASK_DROPPED, fail_task_spawn,
@@ -24,7 +24,7 @@ use crate::app::snapshot;
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
     App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, DeleteSessionConfirm, Message,
-    PreviewContent, PromptOptions,
+    PreviewContent, PromptOptions, SessionNav,
 };
 use crabot::export;
 
@@ -115,8 +115,8 @@ pub(crate) fn set_markdown_source(
 
 pub(crate) fn update(app: &mut App, event: ConversationEvent) -> AppTask {
     match event {
-        ConversationEvent::NavigateSession(up) => {
-            return navigate_session(app, up);
+        ConversationEvent::NavigateSession(nav) => {
+            return navigate_session(app, nav);
         }
         ConversationEvent::SessionEvent(number, event) => {
             return session_state::session_event(app, number, event);
@@ -513,13 +513,22 @@ fn open_session_tab(app: &mut App, session: Session) -> AppTask {
     ])
 }
 
-/// Switch the viewing tab to the one with the given number.
-pub(super) fn switch_tab(app: &mut App, number: usize) -> AppTask {
-    switch_tab_inner(app, number, true)
+/// How a tab switch treats the session picker and pending ask focus.
+#[derive(Clone, Copy)]
+enum TabSwitch {
+    /// Close the picker and reveal a pending ask on the target tab.
+    Standard,
+    /// Keyboard picker navigation: keep the open picker focused.
+    Picker,
 }
 
-fn switch_tab_inner(app: &mut App, number: usize, close_menu: bool) -> AppTask {
-    if close_menu {
+/// Switch the viewing tab to the one with the given number.
+pub(super) fn switch_tab(app: &mut App, number: usize) -> AppTask {
+    switch_tab_inner(app, number, TabSwitch::Standard)
+}
+
+fn switch_tab_inner(app: &mut App, number: usize, switch: TabSwitch) -> AppTask {
+    if matches!(switch, TabSwitch::Standard) {
         app.conversation.session_menu_open = false;
     }
     let Some(pos) = app.conversation.tab_pos(number) else {
@@ -533,8 +542,10 @@ fn switch_tab_inner(app: &mut App, number: usize, close_menu: bool) -> AppTask {
     app.conversation.pending_ask_queue.retain(|&n| n != number);
 
     let options_task = app.set_viewing(pos);
-
-    options_task.chain(reveal_pending_ask(app, pos))
+    match switch {
+        TabSwitch::Standard => options_task.chain(reveal_pending_ask(app, pos)),
+        TabSwitch::Picker => options_task,
+    }
 }
 
 /// Whether the tab at `pos` has a pending ask request awaiting an answer.
@@ -634,10 +645,11 @@ fn collapse_tool_turns(tab: &mut SessionTab, dialog_index: Option<usize>) {
 
 fn load_session(app: &mut App, entry: SessionEntry) -> AppTask {
     app.conversation.session_menu_open = false;
-    load_session_entry(app, entry)
+    load_session_entry(app, entry, TabSwitch::Standard)
 }
 
-fn load_session_entry(app: &mut App, entry: SessionEntry) -> AppTask {
+/// Load or switch to `entry`; picker keyboard navigation keeps the open picker focused.
+fn load_session_entry(app: &mut App, entry: SessionEntry, switch: TabSwitch) -> AppTask {
     if let Some(before) = entry.load_before() {
         return load_earlier_sessions(app, before.to_owned());
     }
@@ -654,7 +666,8 @@ fn load_session_entry(app: &mut App, entry: SessionEntry) -> AppTask {
         let tab = &mut app.conversation.session_tabs[existing];
         tab.expanded_dialogs.clear();
         if existing != app.conversation.viewing {
-            return switch_tab_inner(app, app.conversation.session_tabs[existing].number, false);
+            let number = app.conversation.session_tabs[existing].number;
+            return switch_tab_inner(app, number, switch);
         }
         return AppTask::none();
     }
@@ -726,48 +739,27 @@ pub(crate) fn ensure_current_listed(app: &mut App) {
     surface_session_in_list(app, app.conversation.viewing);
 }
 
-fn navigate_session(app: &mut App, up: bool) -> AppTask {
-    // Picking opens a new tab while running, so arrows must not navigate then.
-    let can_navigate = app.conversation.session_menu_open
-        && !app.conversation.viewing_is_streaming()
-        && !app.conversation.session_list.is_empty();
-    if can_navigate {
-        return adjacent_session_entry(app, up)
-            .map_or_else(AppTask::none, |entry| load_session_entry(app, entry));
+fn navigate_session(app: &mut App, nav: SessionNav) -> AppTask {
+    // Picking opens a new tab while running, so keys must not navigate then.
+    if app.conversation.viewing_is_streaming() {
+        return AppTask::none();
     }
-    let tab_number = app.conversation.viewing_tab_number();
-    let delta = if up { -SCROLL_STEP } else { SCROLL_STEP };
-    AppTask::ui(UiCommand::scroll(tab_number, ScrollTarget::By(delta)))
-}
-
-/// Neighboring loadable session entry in the picker list, wrapping around.
-fn adjacent_session_entry(app: &App, up: bool) -> Option<SessionEntry> {
-    let list = &app.conversation.session_list;
-    let len = list.len();
-    if len == 0 {
-        return None;
-    }
-    let current = list
-        .iter()
-        .position(|entry| entry.is_session() && entry.id == app.conversation.viewing().session.id);
-    let step = |index: usize| {
-        if up {
-            index.checked_sub(1).unwrap_or(len - 1)
-        } else {
-            (index + 1) % len
-        }
+    let entries = &app.conversation.session_list;
+    let loading = app.conversation.session_list_loading;
+    let current_id = &app.conversation.viewing().session.id;
+    let entry = match nav {
+        SessionNav::Up => step_session_entry(entries, loading, current_id, true, 1),
+        SessionNav::Down => step_session_entry(entries, loading, current_id, false, 1),
+        SessionNav::PageUp(rows) => step_session_entry(entries, loading, current_id, true, rows),
+        SessionNav::PageDown(rows) => step_session_entry(entries, loading, current_id, false, rows),
+        SessionNav::First => first_session_entry(entries),
+        SessionNav::Last => last_session_entry(entries),
     };
-    let start = current.map(step).unwrap_or(if up { len - 1 } else { 0 });
-    let mut index = start;
-    loop {
-        if list[index].is_session() {
-            return Some(list[index].clone());
-        }
-        index = step(index);
-        if index == start {
-            return None;
-        }
-    }
+    entry
+        .filter(|entry| &entry.id != current_id)
+        .map_or_else(AppTask::none, |entry| {
+            load_session_entry(app, entry, TabSwitch::Picker)
+        })
 }
 
 // ── ask tool ───────────────────────────────────────────────────────
