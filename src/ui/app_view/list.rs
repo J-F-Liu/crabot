@@ -550,15 +550,12 @@ impl TabListUi {
         state.dialog_header_rows = dialog_header_rows;
         self.prune_markdown_slots(&state.rows);
         let changed = count_changed || !remeasure_positions.is_empty();
-        {
-            let mut reveal = self.content_reveal.borrow_mut();
-            if count_changed {
-                let rows = &state.rows;
-                reveal.prune_measured(|key| rows.iter().any(|row| row.key == key));
-            }
-            if changed {
-                reveal.cancel_pending();
-            }
+        let mut reveal = self.content_reveal.borrow_mut();
+        if count_changed {
+            reveal.prune_measured(|key| state.rows.iter().any(|row| row.key == key));
+        }
+        if changed {
+            reveal.cancel_pending();
         }
         changed
     }
@@ -569,10 +566,7 @@ impl TabListUi {
             ScrollTarget::End | ScrollTarget::RevealAsk => self.scroll_to_end(),
             ScrollTarget::Start => {
                 self.list_state.pause_following_tail();
-                self.list_state.scroll_to(ListOffset {
-                    item_ix: 0,
-                    offset_in_item: px(0.0),
-                });
+                self.scroll_to_row(0, px(0.0));
             }
             ScrollTarget::By(delta) => {
                 if *delta < 0.0 {
@@ -606,10 +600,7 @@ impl TabListUi {
                 self.list_state.pause_following_tail();
                 if let Some(ix) = row_ix {
                     // Index anchor avoids pixel estimates from unmeasured rows after splice.
-                    self.list_state.scroll_to(ListOffset {
-                        item_ix: ix,
-                        offset_in_item: px(0.0),
-                    });
+                    self.scroll_to_row(ix, px(0.0));
                 }
             }
             ScrollTarget::RevealTurn(flat_turn) => {
@@ -635,10 +626,7 @@ impl TabListUi {
                 drop(rows);
                 self.list_state.pause_following_tail();
                 if let Some(ix) = row_ix {
-                    self.list_state.scroll_to(ListOffset {
-                        item_ix: ix,
-                        offset_in_item: px(0.0),
-                    });
+                    self.scroll_to_row(ix, px(0.0));
                 }
             }
             ScrollTarget::RevealTurnContent(flat_turn) => {
@@ -656,19 +644,22 @@ impl TabListUi {
         self.list_state.scroll_to_end();
     }
 
+    fn scroll_to_row(&self, row_ix: usize, offset_in_item: Pixels) {
+        self.list_state.scroll_to(ListOffset {
+            item_ix: row_ix,
+            offset_in_item,
+        });
+    }
+
     /// Force the target turn's content block to the viewport top, skipping reasoning.
     fn reveal_turn_content(&mut self, row_ix: usize, row_key: u64) {
-        match self.content_reveal.borrow_mut().request_reveal(row_key) {
-            Some(offset) => self.list_state.scroll_to(ListOffset {
-                item_ix: row_ix,
-                offset_in_item: offset,
-            }),
-            None => {
-                // Bring an unmeasured target into prepaint before computing its offset.
-                self.list_state.pause_following_tail();
-                self.list_state.scroll_to_reveal_item(row_ix);
-            }
-        }
+        // Unmeasured targets anchor at row top by index, avoiding row-height estimates.
+        let offset = self
+            .content_reveal
+            .borrow_mut()
+            .request_reveal(row_key)
+            .unwrap_or(px(0.0));
+        self.scroll_to_row(row_ix, offset);
     }
 
     /// Resolve a visible row only when it still holds the given assistant text content turn.
@@ -738,22 +729,22 @@ impl AppView {
 
     /// Consume the viewing tab's pending one-time content reveal after list rows are synced.
     pub(crate) fn reconcile_content_reveal(&mut self, cx: &mut Context<Self>) {
-        let pos = self.app.conversation.viewing;
-        let tab_number = self.app.conversation.session_tabs[pos].number;
+        let tab_number = self.app.conversation.viewing_tab_number();
         for (&number, ui) in &self.lists {
             if number != tab_number {
                 ui.content_reveal.borrow_mut().cancel_pending();
             }
         }
 
-        let tab = &mut self.app.conversation.session_tabs[pos];
+        let Some(ui) = self.lists.get_mut(&tab_number) else {
+            return;
+        };
+        let tab = self.app.conversation.viewing_mut();
         let Some(target) = tab.session_state.take_content_reveal() else {
             return;
         };
-        if let Some(ui) = self.lists.get_mut(&tab_number) {
-            ui.scroll(&target, tab);
-            cx.notify();
-        }
+        ui.scroll(&target, tab);
+        cx.notify();
     }
 
     /// Apply a deferred content reveal once the target row's content offset was measured.
@@ -771,20 +762,23 @@ impl AppView {
         let Some(ui) = self.lists.get_mut(&tab_number) else {
             return;
         };
-        if !ui.content_reveal.borrow().is_current(generation) {
+        let Some(row_ix) = ui
+            .rows
+            .borrow()
+            .rows
+            .iter()
+            .position(|row| row.key == row_key)
+        else {
+            return;
+        };
+        if !ui
+            .content_reveal
+            .borrow_mut()
+            .mark_applied(row_key, generation, offset)
+        {
             return;
         }
-        let row_ix = {
-            let rows = ui.rows.borrow();
-            rows.rows.iter().position(|row| row.key == row_key)
-        };
-        let Some(row_ix) = row_ix else {
-            return;
-        };
-        ui.list_state.scroll_to(ListOffset {
-            item_ix: row_ix,
-            offset_in_item: offset,
-        });
+        ui.scroll_to_row(row_ix, offset);
         cx.notify();
     }
 
@@ -903,7 +897,7 @@ impl AppView {
                 .into_any_element();
                 let listener_reveal = content_reveal.clone();
                 let listener_weak = weak.clone();
-                let listener_key = row.key;
+                let row_key = row.key;
                 // Scope default caller-derived element ids to this virtual row.
                 div()
                     .w_full()
@@ -911,28 +905,23 @@ impl AppView {
                         let Some(styled) = bounds.first() else {
                             return;
                         };
-                        let deferred = {
-                            let mut state = listener_reveal.borrow_mut();
-                            state.record_row(listener_key, styled.top())
-                        };
-                        let Some((offset, generation)) = deferred else {
+                        let Some((offset, generation)) = listener_reveal
+                            .borrow_mut()
+                            .record_row(row_key, styled.top())
+                        else {
                             return;
                         };
                         let weak = listener_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = weak.update(cx, |view, vcx| {
                                 view.finish_content_reveal(
-                                    tab_number,
-                                    listener_key,
-                                    offset,
-                                    generation,
-                                    vcx,
+                                    tab_number, row_key, offset, generation, vcx,
                                 );
                             });
                         });
                     })
                     .child(styled)
-                    .id(("conv-row", row.key))
+                    .id(("conv-row", row_key))
                     .into_any_element()
             })
         })

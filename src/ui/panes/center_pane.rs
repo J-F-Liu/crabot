@@ -706,7 +706,6 @@ struct PendingReveal {
     row_key: u64,
     /// Offset already applied; re-scroll only if the fresh measurement differs.
     applied_offset: Option<Pixels>,
-    generation: u64,
 }
 
 /// Per-tab measurement for revealing a response content block on completion or activation.
@@ -716,6 +715,7 @@ pub(crate) struct ContentRevealState {
     pending_measure: Option<(u64, Pixels)>,
     /// Row-relative content offsets keyed by row key, kept across frames for offscreen targets.
     measured: HashMap<u64, Pixels>,
+    /// Active reveal kept aligned until cancelled by input, row changes, or another scroll.
     pending: Option<PendingReveal>,
     generation: u64,
 }
@@ -735,7 +735,7 @@ impl ContentRevealState {
     }
 
     /// Keep only offsets for rows still present in the list plan.
-    pub(crate) fn prune_measured(&mut self, mut is_live: impl FnMut(u64) -> bool) {
+    pub(crate) fn prune_measured(&mut self, is_live: impl Fn(u64) -> bool) {
         self.measured.retain(|key, _| is_live(*key));
     }
 
@@ -743,8 +743,8 @@ impl ContentRevealState {
         self.pending_measure = Some((row_key, top));
     }
 
-    /// Convert the content top to a row offset; returns the deferred scroll
-    /// when a pending reveal still needs applying.
+    /// Convert the content top to a row offset; returns `(offset, generation)`
+    /// when the active reveal must move to the fresh offset.
     pub(crate) fn record_row(&mut self, row_key: u64, row_top: Pixels) -> Option<(Pixels, u64)> {
         let (measured_row, top) = self.pending_measure.take()?;
         if measured_row != row_key {
@@ -752,37 +752,36 @@ impl ContentRevealState {
         }
         let offset = (top - row_top).max(px(0.0));
         self.measured.insert(row_key, offset);
-        let pending = self.pending?;
-        if pending.row_key != row_key {
-            return None;
-        }
-        self.pending = None;
+        let pending = self.pending.filter(|pending| pending.row_key == row_key)?;
         if pending
             .applied_offset
             .is_some_and(|applied| (offset - applied).abs() <= px(REVEAL_TOLERANCE_PX))
         {
             return None;
         }
-        Some((offset, pending.generation))
-    }
-
-    pub(crate) fn measured_offset(&self, row_key: u64) -> Option<Pixels> {
-        self.measured.get(&row_key).copied()
+        Some((offset, self.generation))
     }
 
     /// Queue a reveal confirmation for `row_key`; returns its cached offset, if any.
     pub(crate) fn request_reveal(&mut self, row_key: u64) -> Option<Pixels> {
-        let measured = self.measured_offset(row_key);
+        let measured = self.measured.get(&row_key).copied();
         self.pending = Some(PendingReveal {
             row_key,
             applied_offset: measured,
-            generation: self.generation,
         });
         measured
     }
 
-    pub(crate) fn is_current(&self, generation: u64) -> bool {
-        self.generation == generation
+    /// Commit `offset` if still active for `row_key` at `generation`; returns whether committed.
+    pub(crate) fn mark_applied(&mut self, row_key: u64, generation: u64, offset: Pixels) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(pending) = self.pending.as_mut().filter(|p| p.row_key == row_key) else {
+            return false;
+        };
+        pending.applied_offset = Some(offset);
+        true
     }
 }
 
