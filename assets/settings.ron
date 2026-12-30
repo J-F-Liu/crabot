@@ -82,14 +82,12 @@
         easy: (
             provider_id: "deepseek",
             model_id: "deepseek-flash",
-            thinking: true,
             thinking_level: "high",
             context_window: 1000000,
         ),
         hard: (
             provider_id: "",
             model_id: "",
-            thinking: false,
             thinking_level: "",
             context_window: 0,
         ),

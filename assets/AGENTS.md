@@ -46,7 +46,7 @@ This file guides an agent that edits Crabot's configuration directly: read the f
   - `api_key` is an environment variable name when that variable exists, else a literal key; `auth` is `apiKey` or `none`; `api_type` is a genai adapter name such as `openai`, `anthropic`, `gemini`, or `ollama`.
   - `headers` adds HTTP headers to every request; `extra_body` is a JSON object kept as an `r#"..."#` string and merged into every request body.
   - A provider model: `(id: "...", name: "...", thinking: false, thinking_levels: ["low", "high"], input: ["text", "image"], context_window: 256000, max_tokens: 128000, cost: (input: 1.0, output: 2.0, cache_read: 0.1, cache_write: 0.2, currency: "USD"))`. Prices are per million tokens.
-- `models`: display label → `(provider_id: "...", model_id: "...", thinking: false, thinking_level: "", context_window: 256000)`. This label is what `selected_model` uses; the per-label values select the request settings, and `thinking_level` must be empty or one of the provider model's `thinking_levels`.
+- `models`: display label → `(provider_id: "...", model_id: "...", thinking_level: "", context_window: 256000, strict_mode: false)`. This label is what `selected_model` uses; the per-label values select the request settings. `thinking_level` is `"none"` to turn thinking off, empty for the model default level, or one of the provider model's `thinking_levels`. `strict_mode` overrides the provider default for this label; changing the provider resets it to the provider's `strict_mode`.
 
 ## Custom tools (tools.ron)
 

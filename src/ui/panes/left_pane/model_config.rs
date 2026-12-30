@@ -1,13 +1,13 @@
 //! Left-pane model config tabs and multi-model selector.
 
 use crabot::i18n::Lang;
-use crabot::model::ModelList;
+use crabot::model::{ModelConfig, ModelList};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App as GpuiApp, ElementId, IntoElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, div, px, relative,
@@ -115,7 +115,7 @@ pub(crate) fn model_config_view(
     let body = if multi_active {
         multi_model_body(provided_models, multi, lang, root, cx)
     } else {
-        single_model_body(lang, bindings)
+        single_model_body(provided_models.models.get(selected), lang, root, bindings)
     };
 
     v_flex()
@@ -133,7 +133,12 @@ pub(crate) fn model_config_view(
         .into_any_element()
 }
 
-fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
+fn single_model_body(
+    config: Option<&ModelConfig>,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+) -> AnyElement {
     let provider = bindings.select(&SelectKey::ModelProvider);
     let model = bindings.select(&SelectKey::ModelId);
     let thinking = bindings.select(&SelectKey::ThinkingLevel);
@@ -146,6 +151,20 @@ fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
             32.0,
         )));
     }
+
+    let strict_checkbox = Checkbox::new("model-config-strict")
+        .label(lang.tr("Strict Mode").to_string())
+        .text_size(px(14.0))
+        .center_label()
+        .checked(config.is_some_and(|cfg| cfg.strict_mode))
+        .disabled(config.is_none())
+        .tooltip(
+            lang.tr("Strict tool parameter schemas; disable if a provider rejects tools.")
+                .to_string(),
+        )
+        .on_change(on_bool_message(root, |enabled| {
+            model_cfg_message(Event::ToggleStrictMode(enabled))
+        }));
 
     let mut thinking_row = h_flex().w_full().items_center().gap_2().child(
         Label::new(lang.tr("Thinking Level").to_string())
@@ -163,6 +182,7 @@ fn single_model_body(lang: Lang, bindings: &Bindings) -> AnyElement {
             )),
         );
     }
+    thinking_row = thinking_row.child(div().flex_shrink_0().child(strict_checkbox));
 
     v_flex()
         .w_full()
@@ -216,11 +236,14 @@ fn multi_model_body(
 
     let mut rows = v_flex().w_full().gap(px(2.0));
     for (source_label, cfg) in sources {
-        let row_label = format!(
+        let mut row_label = format!(
             "{} {}",
             cfg.model_id,
             thinking_level_label(Some(cfg), provided_models.get_model(cfg))
         );
+        if cfg.strict_mode {
+            row_label.push_str(" strict");
+        }
         let provider_name = provided_models
             .providers
             .get(&cfg.provider_id)

@@ -12,7 +12,7 @@ use crabot_tools::custom::ToolList;
 use crabot_tools::mcp::{McpList, McpServer, McpTransport};
 use crabot_tools::{BUILTIN_NAMES, ensure_http_url};
 
-use crate::model::{ModelConfig, ModelList, TaskTier};
+use crate::model::{ModelConfig, ModelList, THINKING_NONE, TaskTier};
 use crate::settings::Settings;
 
 const SETTINGS_FILE: &str = "settings.ron";
@@ -117,8 +117,19 @@ fn read_ron<T: DeserializeOwned>(path: &Path, report: &mut Report) -> Option<T> 
 /// Record the fields serde ignored; a typo here is almost always a mistake.
 fn report_ignored(path: &Path, ignored: Vec<String>, report: &mut Report) {
     for field in ignored {
+        if is_legacy_model_thinking(&field) {
+            continue;
+        }
         report.error(path, format!("unknown field '{field}' (Crabot ignores it)"));
     }
+}
+
+/// Legacy `ModelConfig.thinking` bool, superseded by `thinking_level`.
+fn is_legacy_model_thinking(field: &str) -> bool {
+    if field == "task_models.easy.thinking" || field == "task_models.hard.thinking" {
+        return true;
+    }
+    field.starts_with("models.") && field.ends_with(".thinking")
 }
 
 /// Deserialize RON text with the same default options as
@@ -309,12 +320,9 @@ fn check_model_config(
         return;
     };
     let level = config.thinking_level.as_str();
-    if config.thinking
-        && !level.is_empty()
-        && !thinking_level_supported(level, &model.thinking_levels)
-    {
+    if !level.is_empty() && !thinking_level_supported(level, &model.thinking_levels) {
         let supported = if model.thinking_levels.is_empty() {
-            "none".to_string()
+            THINKING_NONE.to_string()
         } else {
             model.thinking_levels.join(", ")
         };
@@ -331,7 +339,7 @@ fn check_model_config(
 /// Whether `level` is `none` (the picker's "thinking off" value) or one of
 /// `supported`, matched case-insensitively like the runtime.
 fn thinking_level_supported(level: &str, supported: &[String]) -> bool {
-    level.eq_ignore_ascii_case("none")
+    level.eq_ignore_ascii_case(THINKING_NONE)
         || supported
             .iter()
             .any(|supported| supported.eq_ignore_ascii_case(level))

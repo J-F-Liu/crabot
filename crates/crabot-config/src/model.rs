@@ -79,10 +79,10 @@ impl ModelList {
             auth: provider.auth.clone(),
             headers: provider.headers.clone(),
             extra_body: provider.extra_body.clone(),
-            strict: provider.strict_mode,
+            strict: config.strict_mode,
             model_id: model.id.clone(),
             max_tokens: model.max_tokens,
-            thinking: config.thinking,
+            thinking: model.thinking && config.thinking_level != THINKING_NONE,
             thinking_level: config.thinking_level.clone(),
             vision: model.supports_vision(),
         })
@@ -161,14 +161,18 @@ impl PartialEq for Model {
 
 // ── ModelConfig / TaskModels ────────────────────────────────────────
 
+/// Thinking picker value that disables thinking.
+pub const THINKING_NONE: &str = "none";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub provider_id: String,
     pub model_id: String,
-    pub thinking: bool,
     pub thinking_level: String,
     #[serde(default)]
     pub context_window: u32,
+    #[serde(default)]
+    pub strict_mode: bool,
 }
 
 impl ModelConfig {
@@ -178,10 +182,9 @@ impl ModelConfig {
         self.provider_id.is_empty() || self.model_id.is_empty()
     }
 
-    /// Overlay `model`'s defaults (id, thinking, level, context window).
+    /// Overlay `model`'s defaults (id, thinking level, context window).
     pub fn apply_model(&mut self, model: &Model) {
         self.model_id = model.id.clone();
-        self.thinking = model.thinking;
         self.thinking_level = model.thinking_levels.first().cloned().unwrap_or_default();
         self.context_window = model.context_window;
     }

@@ -2,10 +2,7 @@
 
 use std::collections::HashSet;
 
-use crabot::model::{Model, ModelConfig, ModelList};
-
-/// Pick-list value that turns thinking off, replacing the old toggle.
-pub(crate) const THINKING_NONE: &str = "none";
+use crabot::model::{Model, ModelConfig, ModelList, THINKING_NONE};
 
 /// Pick-list value keeping thinking on for a model that offers no levels.
 pub(crate) const THINKING_DEFAULT: &str = "default";
@@ -78,6 +75,7 @@ pub(crate) enum Event {
     SelectProvider(String),
     SelectModel(String),
     SelectThinkingLevel(String),
+    ToggleStrictMode(bool),
     OpenSettings,
 }
 
@@ -118,19 +116,19 @@ pub(crate) fn update(
             }
         }
         Event::SelectProvider(id) => {
-            // Provider change: defaults come from its first model.
-            let Some(model) = provided_models
-                .providers
-                .get(&id)
-                .and_then(|p| p.models.first())
-                .cloned()
-            else {
+            // Provider change: defaults come from its first model and strict mode.
+            let Some(provider) = provided_models.providers.get(&id) else {
                 return false;
             };
+            let Some(model) = provider.models.first().cloned() else {
+                return false;
+            };
+            let strict_mode = provider.strict_mode;
             let Some(cfg) = provided_models.get_config_mut(selected_model) else {
                 return false;
             };
             cfg.provider_id = id;
+            cfg.strict_mode = strict_mode;
             switch_model(cfg, &model);
             return true;
         }
@@ -152,17 +150,23 @@ pub(crate) fn update(
         Event::SelectThinkingLevel(level) => {
             if let Some(cfg) = provided_models.get_config_mut(selected_model) {
                 // `none` turns thinking off; `default` keeps it on without a level.
-                let thinking = level != THINKING_NONE;
                 let thinking_level = if level == THINKING_DEFAULT {
                     String::new()
                 } else {
                     level
                 };
-                if cfg.thinking != thinking || cfg.thinking_level != thinking_level {
-                    cfg.thinking = thinking;
+                if cfg.thinking_level != thinking_level {
                     cfg.thinking_level = thinking_level;
                     return true;
                 }
+            }
+        }
+        Event::ToggleStrictMode(enabled) => {
+            if let Some(cfg) = provided_models.get_config_mut(selected_model)
+                && cfg.strict_mode != enabled
+            {
+                cfg.strict_mode = enabled;
+                return true;
             }
         }
         Event::OpenSettings => {
@@ -172,11 +176,16 @@ pub(crate) fn update(
     false
 }
 
-/// Apply `model`'s defaults, keeping the previous thinking level if offered.
+/// Apply `model`'s defaults, keeping the previous thinking choice if offered.
 fn switch_model(cfg: &mut ModelConfig, model: &Model) {
     let previous = cfg.thinking_level.clone();
     cfg.apply_model(model);
-    if !previous.is_empty() && model.thinking_levels.contains(&previous) {
+    let keep = if previous.is_empty() {
+        model.thinking && model.thinking_levels.is_empty()
+    } else {
+        previous == THINKING_NONE || model.thinking_levels.contains(&previous)
+    };
+    if keep {
         cfg.thinking_level = previous;
     }
 }
@@ -187,12 +196,12 @@ pub(crate) fn thinking_picker<'a>(
     config: Option<&'a ModelConfig>,
     model: Option<&'a Model>,
 ) -> (Vec<&'a str>, &'a str) {
-    let supports = model.is_some_and(|m| m.thinking);
     let mut options = vec![THINKING_NONE];
-    if supports {
-        let levels: Vec<&str> = model
-            .into_iter()
-            .flat_map(|m| m.thinking_levels.iter().map(String::as_str))
+    if let Some(m) = model.filter(|m| m.thinking) {
+        let levels: Vec<&str> = m
+            .thinking_levels
+            .iter()
+            .map(String::as_str)
             .filter(|level| *level != THINKING_NONE)
             .collect();
         if levels.is_empty() {
@@ -210,10 +219,12 @@ pub(crate) fn thinking_level_label<'a>(
     config: Option<&'a ModelConfig>,
     model: Option<&Model>,
 ) -> &'a str {
-    let supports = model.is_some_and(|m| m.thinking);
-    match config.filter(|cfg| supports && cfg.thinking) {
-        Some(cfg) if cfg.thinking_level.is_empty() => THINKING_DEFAULT,
-        Some(cfg) => cfg.thinking_level.as_str(),
+    if !model.is_some_and(|m| m.thinking) {
+        return THINKING_NONE;
+    }
+    match config.map(|cfg| cfg.thinking_level.as_str()) {
+        Some("") => THINKING_DEFAULT,
+        Some(level) => level,
         None => THINKING_NONE,
     }
 }

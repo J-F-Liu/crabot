@@ -247,14 +247,12 @@ pub(super) fn update(state: &mut SettingsState, event: BuiltinToolsEvent) {
             *state.working_tool_limits.get_mut(field) = v;
         }
         BuiltinToolsEvent::TaskModelSelectProvider(tier, id) => {
-            if let Some(model) = state
-                .working_models
-                .providers
-                .get(&id)
-                .and_then(|p| p.models.first())
+            if let Some(provider) = state.working_models.providers.get(&id)
+                && let Some(model) = provider.models.first()
             {
                 let mut cfg = state.working_task_models.get_config(tier).clone();
                 cfg.provider_id = id;
+                cfg.strict_mode = provider.strict_mode;
                 cfg.apply_model(model);
                 state.working_task_models.set_config(tier, cfg);
             }
