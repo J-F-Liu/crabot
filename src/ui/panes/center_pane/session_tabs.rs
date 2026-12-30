@@ -5,13 +5,15 @@ use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App as GpuiApp, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, div, px,
+    AnyElement, App as GpuiApp, AppContext as _, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    div, px,
 };
 
-use crate::app::session_tab::SessionEndStatus;
+use crate::app::session_tab::{SessionEndStatus, SessionTab};
 use crate::app::{ConversationEvent, ConversationState, LayoutEvent, Message};
 use crate::ui::app_view::AppView;
 use crate::ui::modal::localize_tab_label;
@@ -44,6 +46,12 @@ pub(crate) fn session_tabs_bar(
         let running = tab.running();
         let label = localize_tab_label(&tab.tab_title(), lang);
         menu_entries.push((number, label.clone()));
+        let header_title = tab.header_title();
+        let tooltip_title = if header_title == SessionTab::NEW_SESSION_TITLE {
+            lang.tr(SessionTab::NEW_SESSION_TITLE).to_string()
+        } else {
+            header_title.to_string()
+        };
 
         let mut content = h_flex().items_center().gap(px(4.0));
         if running {
@@ -109,10 +117,17 @@ pub(crate) fn session_tabs_bar(
         if !active {
             tab_el = tab_el.hover(move |style| style.bg(panel));
         }
-        tabs = tabs.child(tab_el.on_click(on_message(
-            root,
-            Message::Conversation(ConversationEvent::SwitchTab(number)),
-        )));
+        tabs = tabs.child(
+            tab_el
+                .tooltip(move |_, cx| {
+                    cx.new(|_| Tooltip::new(tooltip_title.clone()).max_w(px(360.0)))
+                        .into()
+                })
+                .on_click(on_message(
+                    root,
+                    Message::Conversation(ConversationEvent::SwitchTab(number)),
+                )),
+        );
     }
 
     let scroll = div()

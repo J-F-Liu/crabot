@@ -22,6 +22,11 @@ use crate::ui::app_view::AppView;
 use crate::ui::icons;
 use crate::ui::widgets::{CheckboxExt as _, on_bool_message, on_message, text_button_variant};
 
+/// Label size for built-in and custom tool names.
+const TOOL_LABEL_SIZE: f32 = 16.0;
+/// Label size for MCP tool names, matching the section-header text scale.
+const MCP_TOOL_LABEL_SIZE: f32 = 14.0;
+
 /// Distribute items into `columns` columns (row-major: fill across, then down).
 fn distribute_into_columns<T: Copy>(items: &[T], columns: usize) -> Vec<Vec<T>> {
     let columns = columns.max(1);
@@ -143,6 +148,7 @@ fn tools_section_view(
                 selected,
                 true,
                 TOOL_GRID_COLS,
+                TOOL_LABEL_SIZE,
                 title,
                 root,
             ))
@@ -155,6 +161,7 @@ fn tool_grid(
     selected: &HashSet<String>,
     enabled: bool,
     columns: usize,
+    label_size: f32,
     key_prefix: &str,
     root: &WeakEntity<AppView>,
 ) -> AnyElement {
@@ -168,7 +175,7 @@ fn tool_grid(
             col = col.child(
                 Checkbox::new(ElementId::from(format!("{key_prefix}-{col_idx}-{name}")))
                     .label(label)
-                    .text_size(px(16.0))
+                    .text_size(px(label_size))
                     .center_label()
                     .whitespace_nowrap()
                     .checked(selected.contains(name))
@@ -331,6 +338,7 @@ fn mcp_server_group_view(
             selected,
             enabled,
             columns,
+            MCP_TOOL_LABEL_SIZE,
             &format!("mcp-tool-{server}"),
             root,
         ))
