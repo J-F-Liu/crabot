@@ -218,6 +218,8 @@ pub(crate) fn session_picker_view(
         )
         .child(
             div()
+                .id("session-picker")
+                .role(gpui_kit::Role::Group)
                 .flex_1()
                 .min_w_0()
                 .track_focus(picker_focus)

@@ -190,6 +190,96 @@ impl ModelConfig {
     }
 }
 
+/// Whether `level` is selectable for `model` (`none` is always valid).
+fn thinking_level_offered(level: &str, model: &Model) -> bool {
+    if level == THINKING_NONE {
+        return true;
+    }
+    if !model.thinking {
+        return false;
+    }
+    if level.is_empty() {
+        return model.thinking_levels.is_empty();
+    }
+    model.thinking_levels.iter().any(|offered| offered == level)
+}
+
+/// Keep `level` when `model` offers it, else fall back to its default level.
+pub fn clamp_thinking_level(level: &str, model: &Model) -> String {
+    if thinking_level_offered(level, model) {
+        return level.to_string();
+    }
+    if model.thinking {
+        model.thinking_levels.first().cloned().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// Model-config label plus per-session request overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// Model-config label in [`ModelList::models`].
+    pub label: String,
+    /// Thinking level; `none` disables thinking, empty uses the model default.
+    pub thinking_level: String,
+    /// Strict tool-parameter schemas.
+    pub strict_mode: bool,
+}
+
+impl ModelChoice {
+    /// Build a choice from explicit values, clamping the thinking level.
+    pub fn new(models: &ModelList, label: &str, thinking_level: String, strict_mode: bool) -> Self {
+        let mut choice = Self {
+            label: label.to_string(),
+            thinking_level,
+            strict_mode,
+        };
+        choice.sanitize(models);
+        choice
+    }
+
+    /// Build a choice from the label's persisted preset.
+    pub fn from_label(models: &ModelList, label: &str) -> Self {
+        let (thinking_level, strict_mode) = models
+            .get_config(label)
+            .map(|c| (c.thinking_level.clone(), c.strict_mode))
+            .unwrap_or_default();
+        Self::new(models, label, thinking_level, strict_mode)
+    }
+
+    /// Build a choice from an existing request config.
+    pub fn from_config(models: &ModelList, label: &str, cfg: &ModelConfig) -> Self {
+        let thinking_level = models
+            .get_model(cfg)
+            .map(|model| clamp_thinking_level(&cfg.thinking_level, model))
+            .unwrap_or_else(|| cfg.thinking_level.clone());
+        Self {
+            label: label.to_string(),
+            thinking_level,
+            strict_mode: cfg.strict_mode,
+        }
+    }
+
+    /// Resolve to the request config, overlaying the choice on the label preset.
+    pub fn resolve(&self, models: &ModelList) -> Option<ModelConfig> {
+        let mut cfg = models.get_config(&self.label)?.clone();
+        cfg.thinking_level.clone_from(&self.thinking_level);
+        cfg.strict_mode = self.strict_mode;
+        if let Some(model) = models.get_model(&cfg) {
+            cfg.thinking_level = clamp_thinking_level(&cfg.thinking_level, model);
+        }
+        Some(cfg)
+    }
+
+    /// Clamp the thinking level to one the selected model offers.
+    pub fn sanitize(&mut self, models: &ModelList) {
+        if let Some(cfg) = self.resolve(models) {
+            self.thinking_level = cfg.thinking_level;
+        }
+    }
+}
+
 /// Difficulty tiers for the `task` tool, each mapped to a [`TaskModels`] entry.
 /// Defined with the tool's schema; re-exported for the model configuration.
 pub use crabot_tools::TaskTier;

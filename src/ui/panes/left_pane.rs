@@ -38,7 +38,7 @@ pub(crate) fn left_pane_view(
         .pt(px(2.0))
         .child(model_config_view(
             &app.models,
-            &prompt.selected_model,
+            &prompt.model,
             &prompt.multi_model,
             lang,
             root,

@@ -14,7 +14,7 @@ use crate::chat::{
     Dialog, ToolResult, Turn, TurnBody, attachment_marker_items, image_marker_paths,
     is_enveloped_error, strip_error_envelope,
 };
-use crate::model::{Currency, ModelConfig, TokenAmount, currency_symbol};
+use crate::model::{Currency, ModelChoice, ModelConfig, ModelList, TokenAmount, currency_symbol};
 use crate::search;
 use crate::tools::ask::{ask_question, is_ask_failure};
 use crate::tools::todo::TodoItem;
@@ -70,11 +70,18 @@ pub struct HistoryEntry {
 }
 
 /// Left-pane prompt options recorded with a session's last request.
+/// Fields missing from older records read as their defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionOptions {
     /// Selected model-config label.
     pub model: String,
+    /// Thinking level; `none` disables thinking, empty uses the model default.
+    #[serde(default)]
+    pub thinking_level: String,
+    /// Strict tool-parameter schemas.
+    #[serde(default)]
+    pub strict_mode: bool,
     pub selected_preamble: String,
     pub preamble_enabled: bool,
     pub skills_enabled: bool,
@@ -87,6 +94,13 @@ pub struct SessionOptions {
     pub workmode: String,
     pub workmode_enabled: bool,
     pub enabled_tools: BTreeSet<String>,
+}
+
+impl SessionOptions {
+    /// Build the recorded model choice, using `label` when the recorded label is stale.
+    pub fn model_choice(&self, models: &ModelList, label: &str) -> ModelChoice {
+        ModelChoice::new(models, label, self.thinking_level.clone(), self.strict_mode)
+    }
 }
 
 /// One self-contained line in a `{id}.jsonl` session file.

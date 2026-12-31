@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crabot::model::{self, ModelConfig, ModelList};
+use crabot::model::{self, ModelChoice, ModelConfig, ModelList};
 use crabot::settings::{FONT_SCALE_MAX, FONT_SCALE_MIN, ThemePreset};
 use crabot::setup;
 use crabot::system::{self, FilepathEntry};
@@ -81,8 +81,8 @@ pub(crate) struct FileTreePane {
 
 /// System prompt, workspace, prompt-file options, and user-prompt editor.
 pub(crate) struct PromptWorkspaceState {
-    /// Model label picked in the model-config tab bar.
-    pub(crate) selected_model: String,
+    /// Model label picked in the model-config tab bar plus per-session request overrides.
+    pub(crate) model: ModelChoice,
     /// Preamble file picked next to the Preamble checkbox.
     pub(crate) selected_preamble: String,
     /// Model-config Multi tab state (`checked` set is global).
@@ -787,7 +787,7 @@ impl App {
         let workspace_options = system::build_workspace_options(&saved.recent_workspaces);
         let acp_server_enabled = saved.acp_server_enabled;
 
-        let initial_selected_model = saved.selected_model.clone();
+        let initial_model = ModelChoice::from_label(&models, &saved.selected_model);
         let initial_selected_preamble = if preamble_options.iter().any(|e| e.display == "crabot") {
             "crabot".to_string()
         } else {
@@ -795,7 +795,7 @@ impl App {
         };
 
         let prompt = PromptWorkspaceState {
-            selected_model: initial_selected_model.clone(),
+            model: initial_model,
             selected_preamble: initial_selected_preamble.clone(),
             multi_model: MultiModelState::default(),
             preamble_enabled: saved.preamble_enabled,
@@ -1041,7 +1041,7 @@ impl App {
     /// `settings` with live UI values written back.
     fn synced_settings(&self) -> crabot::settings::Settings {
         let mut settings = self.settings.clone();
-        settings.selected_model = self.prompt.selected_model.clone();
+        settings.selected_model = self.prompt.model.label.clone();
         settings.selected_preamble = self.prompt.selected_preamble.clone();
         settings.selected_skills = self.prompt.selected_skills.clone();
         settings.user_prompt = self.prompt.user_prompt.clone();
@@ -1105,22 +1105,19 @@ impl App {
         }
     }
 
-    fn get_current_model(&self) -> Option<&ModelConfig> {
+    /// The viewing tab's model: its last-sent config, else the live selection.
+    pub(crate) fn current_model(&self) -> Option<ModelConfig> {
         self.conversation
             .viewing()
             .session
             .model
-            .as_ref()
-            .or_else(|| self.models.get_config(&self.prompt.selected_model))
+            .clone()
+            .or_else(|| self.prompt.model.resolve(&self.models))
     }
 
-    /// Look up the currently selected model's config, cloned for ownership.
+    /// Look up the currently selected model's effective config.
     pub(crate) fn selected_model_config(&self) -> Option<ModelConfig> {
-        self.models.get_config(&self.prompt.selected_model).cloned()
-    }
-
-    pub(crate) fn current_model(&self) -> Option<&ModelConfig> {
-        self.get_current_model()
+        self.prompt.model.resolve(&self.models)
     }
 }
 

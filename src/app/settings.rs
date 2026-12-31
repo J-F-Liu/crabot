@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use crabot::model::ModelChoice;
+
 use crate::app::model_config;
 use crate::app::session_list::relabel_actions;
 use crate::app::settings::{
@@ -67,7 +69,7 @@ pub(crate) fn handle_model_config(app: &mut App, event: model_config::Event) -> 
     if model_config::update(
         event,
         &mut app.models,
-        &mut app.prompt.selected_model,
+        &mut app.prompt.model,
         &mut app.prompt.multi_model,
     ) {
         app.models.save();
@@ -106,7 +108,12 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> AppTask {
             app.models = app.settings_dialog.working_models.clone();
             app.models.save();
             // Validate the live selection; recorded labels fall back via session.model on restore.
-            app.prompt.selected_model = app.models.ensure_valid_label(&app.prompt.selected_model);
+            let label = app.models.ensure_valid_label(&app.prompt.model.label);
+            if label != app.prompt.model.label {
+                app.prompt.model = ModelChoice::from_label(&app.models, &label);
+            } else {
+                app.prompt.model.sanitize(&app.models);
+            }
             app.prompt.multi_model.prune(&app.models);
         }
         SettingsEvent::Recipes(RecipesEvent::SavePromptRecipes) => {

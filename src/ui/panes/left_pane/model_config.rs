@@ -1,7 +1,7 @@
 //! Left-pane model config tabs and multi-model selector.
 
 use crabot::i18n::Lang;
-use crabot::model::{ModelConfig, ModelList};
+use crabot::model::{ModelChoice, ModelList};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -59,7 +59,7 @@ fn model_tab_button(
 
 pub(crate) fn model_config_view(
     provided_models: &ModelList,
-    selected: &str,
+    choice: &ModelChoice,
     multi: &MultiModelState,
     lang: Lang,
     root: &WeakEntity<AppView>,
@@ -72,7 +72,7 @@ pub(crate) fn model_config_view(
         tabs_row = tabs_row.child(model_tab_button(
             ElementId::from(format!("model-tab-{name}")),
             name.clone(),
-            !multi_active && name.as_str() == selected,
+            !multi_active && name.as_str() == choice.label,
             Event::SelectModelConfig(name.clone()),
             root,
             cx,
@@ -115,7 +115,7 @@ pub(crate) fn model_config_view(
     let body = if multi_active {
         multi_model_body(provided_models, multi, lang, root, cx)
     } else {
-        single_model_body(provided_models.models.get(selected), lang, root, bindings)
+        single_model_body(provided_models, choice, lang, root, bindings)
     };
 
     v_flex()
@@ -134,11 +134,13 @@ pub(crate) fn model_config_view(
 }
 
 fn single_model_body(
-    config: Option<&ModelConfig>,
+    provided_models: &ModelList,
+    choice: &ModelChoice,
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
 ) -> AnyElement {
+    let has_config = provided_models.models.contains_key(&choice.label);
     let provider = bindings.select(&SelectKey::ModelProvider);
     let model = bindings.select(&SelectKey::ModelId);
     let thinking = bindings.select(&SelectKey::ThinkingLevel);
@@ -156,8 +158,8 @@ fn single_model_body(
         .label(lang.tr("Strict Mode").to_string())
         .text_size(px(14.0))
         .center_label()
-        .checked(config.is_some_and(|cfg| cfg.strict_mode))
-        .disabled(config.is_none())
+        .checked(choice.strict_mode)
+        .disabled(!has_config)
         .tooltip(
             lang.tr("Strict tool parameter schemas; disable if a provider rejects tools.")
                 .to_string(),

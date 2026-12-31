@@ -47,16 +47,14 @@ pub(crate) fn select_spec(key: &SelectKey, app: &App) -> (Vec<SelectOption>, Opt
                 .iter()
                 .map(|(id, p)| SelectOption::new(id, p.name.clone()))
                 .collect();
-            let selected = app
-                .models
-                .get_config(&app.prompt.selected_model)
-                .map(|c| c.provider_id.clone());
+            let selected = app.prompt.model.resolve(&app.models).map(|c| c.provider_id);
             (opts, selected)
         }
         SelectKey::ModelId => {
-            let cfg = app.models.get_config(&app.prompt.selected_model);
-            let selected = cfg.map(|c| c.model_id.clone());
+            let cfg = app.prompt.model.resolve(&app.models);
+            let selected = cfg.as_ref().map(|c| c.model_id.clone());
             let opts = cfg
+                .as_ref()
                 .and_then(|c| app.models.providers.get(&c.provider_id))
                 .map(|p| {
                     p.models
@@ -71,9 +69,9 @@ pub(crate) fn select_spec(key: &SelectKey, app: &App) -> (Vec<SelectOption>, Opt
             (opts, selected)
         }
         SelectKey::ThinkingLevel => {
-            let cfg = app.models.get_config(&app.prompt.selected_model);
-            let model = cfg.and_then(|c| app.models.get_model(c));
-            let (levels, selected) = thinking_picker(cfg, model);
+            let cfg = app.prompt.model.resolve(&app.models);
+            let model = cfg.as_ref().and_then(|c| app.models.get_model(c));
+            let (levels, selected) = thinking_picker(cfg.as_ref(), model);
             let opts = levels
                 .into_iter()
                 .map(|l| SelectOption::new(l, l))

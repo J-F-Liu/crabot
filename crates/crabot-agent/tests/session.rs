@@ -920,6 +920,8 @@ fn prompt_options_round_trip_in_meta() {
     session.workspace = ws;
     let options = SessionOptions {
         model: "Kimi".into(),
+        thinking_level: "high".into(),
+        strict_mode: true,
         selected_preamble: "crabot".into(),
         preamble_enabled: true,
         skills_enabled: true,
@@ -980,6 +982,21 @@ fn prompt_options_survive_fork_and_legacy_meta() {
     )
     .expect("legacy meta parses");
     assert!(matches!(legacy, SessionRecord::Meta { options: None, .. }));
+
+    // Options written before thinking/strict existed read as their defaults.
+    let old_meta: SessionRecord = serde_json::from_str(
+        r#"{"type":"meta","id":"old","parent":"","model":null,"title":"t","workspace":"/tmp","options":{"model":"Kimi"},"created_at":"2026-01-01 00:00:00"}"#,
+    )
+    .expect("old options parse");
+    let SessionRecord::Meta {
+        options: Some(options),
+        ..
+    } = old_meta
+    else {
+        panic!("expected meta with options");
+    };
+    assert_eq!(options.thinking_level, "");
+    assert!(!options.strict_mode);
 }
 
 #[test]

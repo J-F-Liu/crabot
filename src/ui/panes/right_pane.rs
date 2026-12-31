@@ -359,7 +359,7 @@ pub(crate) fn right_pane_view(
         .map(|items| items.clone())
         .unwrap_or_default();
     let model = app.current_model();
-    let context_window = model.map(|m| m.context_window);
+    let context_window = model.as_ref().map(|m| m.context_window);
     let cw = context_window.filter(|&cw| cw > 0);
 
     // Fixed top bar: ACP and dark-preview switches, matching the tab-bar height.

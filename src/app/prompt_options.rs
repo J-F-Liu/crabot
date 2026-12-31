@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crabot::HashSetExt;
-use crabot::model::ModelList;
+use crabot::model::{ModelChoice, ModelList};
 use crabot::prompt::PromptSettings;
 use crabot::session::{Session, SessionOptions};
 use crabot::user::WorkMode;
@@ -18,8 +18,8 @@ use crate::app::{App, PromptWorkspaceState, ToolState};
 /// Left-pane options for one session request.
 #[derive(Debug, Clone)]
 pub(crate) struct PromptOptions {
-    /// Model label picked in the model-config tab bar.
-    pub(crate) selected_model: String,
+    /// Model label picked in the model-config tab bar plus per-session request overrides.
+    pub(crate) model: ModelChoice,
     /// Preamble file picked next to the Preamble checkbox.
     pub(crate) selected_preamble: String,
     /// Whether the preamble section joins the system prompt.
@@ -79,7 +79,7 @@ impl PromptOptions {
     /// Snapshot the live left-pane state.
     pub(crate) fn from_live(prompt: &PromptWorkspaceState, tools: &ToolState) -> Self {
         Self {
-            selected_model: prompt.selected_model.clone(),
+            model: prompt.model.clone(),
             selected_preamble: prompt.selected_preamble.clone(),
             preamble_enabled: prompt.preamble_enabled,
             skills_enabled: prompt.skills_enabled,
@@ -105,12 +105,6 @@ impl PromptOptions {
         agents_md: &str,
     ) -> Self {
         let recorded = session.options.clone().unwrap_or_default();
-        let enabled_tools: HashSet<String> = if session.options.is_some() {
-            recorded.enabled_tools.into_iter().collect()
-        } else {
-            // Legacy sessions without recorded options fall back to their tools record.
-            session.tool_names().cloned().unwrap_or_default()
-        };
         let selected_model = if models.models.contains_key(&recorded.model) {
             recorded.model.clone()
         } else if let Some(label) = session
@@ -122,9 +116,16 @@ impl PromptOptions {
         } else {
             models.ensure_valid_label(&recorded.model)
         };
+        let model = recorded.model_choice(models, &selected_model);
+        let enabled_tools: HashSet<String> = if session.options.is_some() {
+            recorded.enabled_tools.into_iter().collect()
+        } else {
+            // Legacy sessions without recorded options fall back to their tools record.
+            session.tool_names().cloned().unwrap_or_default()
+        };
         let workspace = session.workspace.clone();
         let mut options = Self {
-            selected_model,
+            model,
             selected_preamble: recorded.selected_preamble,
             preamble_enabled: recorded.preamble_enabled,
             skills_enabled: recorded.skills_enabled,
@@ -151,7 +152,9 @@ impl PromptOptions {
     /// Serializable session record of these options.
     pub(crate) fn to_session_options(&self) -> SessionOptions {
         SessionOptions {
-            model: self.selected_model.clone(),
+            model: self.model.label.clone(),
+            thinking_level: self.model.thinking_level.clone(),
+            strict_mode: self.model.strict_mode,
             selected_preamble: self.selected_preamble.clone(),
             preamble_enabled: self.preamble_enabled,
             skills_enabled: self.skills_enabled,
@@ -198,7 +201,7 @@ impl App {
             .as_ref()
             .and_then(|model| self.models.find_label(model))
         {
-            options.selected_model = label;
+            options.model.label = label;
         }
         if let Some(names) = session.tool_names() {
             options.enabled_tools.clone_from(names);
@@ -292,7 +295,7 @@ impl App {
 impl PromptWorkspaceState {
     /// Load the per-session components and toggles from `options`.
     fn restore(&mut self, options: &PromptOptions) {
-        self.selected_model.clone_from(&options.selected_model);
+        self.model.clone_from(&options.model);
         self.selected_preamble
             .clone_from(&options.selected_preamble);
         self.preamble_enabled = options.preamble_enabled;

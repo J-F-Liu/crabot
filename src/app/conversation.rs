@@ -2,7 +2,7 @@ use crabot::HashSetExt;
 use crabot::chat::{Dialog, Turn, TurnBody, markdown_to_plain};
 use crabot::event::AgentEvent;
 use crabot::i18n::Lang;
-use crabot::model::ModelConfig;
+use crabot::model::{ModelChoice, ModelConfig};
 use crabot::session::{RENEW_HINT_PROMPT, Session, fix_history};
 use crabot::user::{ATTACHMENT_ONLY_PROMPT, AttachmentKind, UserAttachment, UserPrompt, WorkMode};
 use futures::future::FutureExt;
@@ -823,7 +823,7 @@ fn successor_options(
     let mut options =
         parent_pos.map_or_else(|| app.new_tab_options(), |pos| app.committed_options(pos));
     options.files_enabled = true;
-    options.selected_model = spawn.selected_model.clone();
+    options.model = ModelChoice::from_config(&app.models, &spawn.selected_model, &spawn.model);
     options.selected_preamble = spawn.selected_preamble.clone();
     options.workspace = spawn.workspace.clone();
     if options.agents_md_enabled {
@@ -875,7 +875,7 @@ fn continue_task_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
     options.drop_task_filtered_tools();
     // The tab already carries `spawn.selected_model`; prefer its resolved label.
     if let Some(label) = app.models.find_label(&spawn.model) {
-        options.selected_model = label;
+        options.model.label = label;
     }
     let parent = &app.conversation.session_tabs[parent_pos];
     let parent_path = parent.task_path.clone();
@@ -1267,7 +1267,7 @@ fn launch_multi_sessions(app: &mut App, pending: PendingMultiSend) -> AppTask {
         let reused =
             reusable_pos.filter(|&pos| can_reuse_empty_tab(&app.conversation.session_tabs[pos]));
         let options = PromptOptions {
-            selected_model: label.clone(),
+            model: ModelChoice::from_config(&app.models, label, model_cfg),
             files_enabled: false,
             ..pending.options.clone()
         };

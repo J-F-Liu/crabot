@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use crabot::model::{Model, ModelConfig, ModelList, THINKING_NONE};
+use crabot::model::{
+    Model, ModelChoice, ModelConfig, ModelList, THINKING_NONE, clamp_thinking_level,
+};
 
 /// Pick-list value keeping thinking on for a model that offers no levels.
 pub(crate) const THINKING_DEFAULT: &str = "default";
@@ -82,14 +84,14 @@ pub(crate) enum Event {
 pub(crate) fn update(
     event: Event,
     provided_models: &mut ModelList,
-    selected_model: &mut String,
+    choice: &mut ModelChoice,
     multi: &mut MultiModelState,
 ) -> bool {
     match event {
         Event::SelectModelConfig(name) => {
             multi.active = false;
-            if name != *selected_model {
-                *selected_model = name;
+            if name != choice.label {
+                *choice = ModelChoice::from_label(provided_models, &name);
             }
         }
         Event::SelectMultiModelTab => {
@@ -124,50 +126,44 @@ pub(crate) fn update(
                 return false;
             };
             let strict_mode = provider.strict_mode;
-            let Some(cfg) = provided_models.get_config_mut(selected_model) else {
+            let Some(cfg) = provided_models.get_config_mut(&choice.label) else {
                 return false;
             };
             cfg.provider_id = id;
             cfg.strict_mode = strict_mode;
-            switch_model(cfg, &model);
+            switch_model(cfg, &model, &choice.thinking_level);
+            choice.thinking_level.clone_from(&cfg.thinking_level);
+            choice.strict_mode = strict_mode;
             return true;
         }
         Event::SelectModel(id) => {
             // Model change: `apply_model` copies the model id; keep the provider.
             let Some(model) = provided_models
-                .get_provider(selected_model)
+                .get_provider(&choice.label)
                 .and_then(|p| p.models.iter().find(|m| m.id == *id))
                 .cloned()
             else {
                 return false;
             };
-            let Some(cfg) = provided_models.get_config_mut(selected_model) else {
+            let Some(cfg) = provided_models.get_config_mut(&choice.label) else {
                 return false;
             };
-            switch_model(cfg, &model);
+            switch_model(cfg, &model, &choice.thinking_level);
+            choice.thinking_level.clone_from(&cfg.thinking_level);
             return true;
         }
         Event::SelectThinkingLevel(level) => {
-            if let Some(cfg) = provided_models.get_config_mut(selected_model) {
-                // `none` turns thinking off; `default` keeps it on without a level.
-                let thinking_level = if level == THINKING_DEFAULT {
-                    String::new()
-                } else {
-                    level
-                };
-                if cfg.thinking_level != thinking_level {
-                    cfg.thinking_level = thinking_level;
-                    return true;
-                }
-            }
+            // `none` turns thinking off; `default` keeps it on without a level.
+            choice.thinking_level = if level == THINKING_DEFAULT {
+                String::new()
+            } else {
+                level
+            };
+            return sync_preset(provided_models, choice);
         }
         Event::ToggleStrictMode(enabled) => {
-            if let Some(cfg) = provided_models.get_config_mut(selected_model)
-                && cfg.strict_mode != enabled
-            {
-                cfg.strict_mode = enabled;
-                return true;
-            }
+            choice.strict_mode = enabled;
+            return sync_preset(provided_models, choice);
         }
         Event::OpenSettings => {
             // Handled by `App::update`; no models.ron save needed.
@@ -177,17 +173,22 @@ pub(crate) fn update(
 }
 
 /// Apply `model`'s defaults, keeping the previous thinking choice if offered.
-fn switch_model(cfg: &mut ModelConfig, model: &Model) {
-    let previous = cfg.thinking_level.clone();
+fn switch_model(cfg: &mut ModelConfig, model: &Model, previous: &str) {
     cfg.apply_model(model);
-    let keep = if previous.is_empty() {
-        model.thinking && model.thinking_levels.is_empty()
-    } else {
-        previous == THINKING_NONE || model.thinking_levels.contains(&previous)
+    cfg.thinking_level = clamp_thinking_level(previous, model);
+}
+
+/// Write the choice's thinking and strict settings back to its label preset.
+fn sync_preset(models: &mut ModelList, choice: &ModelChoice) -> bool {
+    let Some(cfg) = models.models.get_mut(&choice.label) else {
+        return false;
     };
-    if keep {
-        cfg.thinking_level = previous;
+    if cfg.thinking_level == choice.thinking_level && cfg.strict_mode == choice.strict_mode {
+        return false;
     }
+    cfg.thinking_level.clone_from(&choice.thinking_level);
+    cfg.strict_mode = choice.strict_mode;
+    true
 }
 
 /// Pick-list entries and current value for the thinking row: `none` is off, a

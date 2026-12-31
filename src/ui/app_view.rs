@@ -12,8 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App as GpuiApp, AppContext as _, AsyncWindowContext, Context, Entity,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement as _, KeyBinding,
-    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, WeakEntity, Window,
-    WindowBounds, WindowId, div, px, relative,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, WindowBounds, WindowId, div, px, relative,
 };
 
 use crate::app::attention::{self, Attention};
@@ -963,6 +963,7 @@ impl Render for AppView {
 
         let root_el = div()
             .id("app-root")
+            .role(gpui_kit::Role::Group)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
             .flex()
