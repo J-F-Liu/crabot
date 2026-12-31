@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bashkit::{
-    DirEntry, DirListing, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata, ReadCharge,
-    Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path, vfs_join,
+    DirEntry, DirListing, FileReader, FileSystem, FileSystemExt, FsLimits, FsUsage, Metadata,
+    ReadCharge, Result, SearchCapable, VfsSnapshot, WalkOptions, async_trait, normalize_path,
+    vfs_join,
 };
 
 use super::convert_path_to_unix_style;
@@ -387,6 +388,14 @@ impl FileSystem for ProtectedFs {
         let bytes = self.inner.read_file_bounded(path, charge).await?;
         self.observe(path, bytes.len() as u64);
         Ok(bytes)
+    }
+
+    async fn open_reader(&self, path: &Path) -> Result<Option<Box<dyn FileReader>>> {
+        let reader = self.inner.open_reader(path).await?;
+        if let Some(reader) = &reader {
+            self.observe(path, reader.size());
+        }
+        Ok(reader)
     }
 
     async fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {

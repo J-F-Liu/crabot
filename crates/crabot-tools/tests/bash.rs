@@ -1440,6 +1440,27 @@ fn bashkit_builtins_convert_host_path_args() {
     );
 }
 
+/// Windows: builtins wrapped by a wrapper builtin still convert host paths.
+#[cfg(windows)]
+#[test]
+fn bashkit_wrapped_builtins_convert_host_path_args() {
+    let ws = crabot_workspace();
+    let dir = TempDir::new("hostpath_wrapped").unwrap();
+    let file = dir.join("probe.txt");
+    fs::write(&file, "wrapped-host-path\n").unwrap();
+    let host_form = file.to_string_lossy().replace('\\', "/");
+    for command in [
+        format!("timeout 5 cat '{host_form}'"),
+        format!("env cat '{host_form}'"),
+        format!("stdbuf -oL cat '{host_form}'"),
+        format!("find . -maxdepth 0 -exec cat '{host_form}' \\;"),
+    ] {
+        let result = run_bash(&command, &ws, None).unwrap();
+        assert!(result.contains("wrapped-host-path"), "{command}: {result}");
+        assert!(!result.contains("No such file"), "{command}: {result}");
+    }
+}
+
 /// Windows: when one builtin operand is a string prefix of another
 /// (`.../probe` vs `.../probe.txt`), both still convert — the rewrite
 /// replaces longer paths first, so the shorter one's occurrence inside the
@@ -1780,6 +1801,39 @@ fn bashkit_runner_builtins_run_host_commands() {
         let result = run_bash(script, &crabot_workspace(), None).unwrap();
         assert!(result.contains("git version"), "{script}: {result}");
     }
+}
+
+/// `stdbuf` is an interpreter wrapper builtin; its command must still be bridged.
+#[test]
+fn bashkit_stdbuf_runs_wrapped_host_command() {
+    for script in [
+        "stdbuf -oL git --version",
+        "stdbuf -o L git --version",
+        "stdbuf --output=L git --version",
+    ] {
+        let result = run_bash(script, &crabot_workspace(), None).unwrap();
+        assert!(result.contains("git version"), "{script}: {result}");
+    }
+}
+
+/// Host files over the 10MB whole-read limit are streamed in parts.
+#[test]
+fn bashkit_large_host_file_is_read_in_parts() {
+    const SIZE: usize = 10_500_000;
+    let tmp = TempDir::new("bash_large_part_read").unwrap();
+    let mut data = vec![b'x'; SIZE];
+    data[..4].copy_from_slice(b"HEAD");
+    fs::write(tmp.join("big.txt"), data).unwrap();
+
+    let result = run_bash("head -c 4 big.txt", &tmp.path, None).unwrap();
+    assert_eq!(result.trim(), "HEAD", "unexpected: {result}");
+
+    let result = run_bash("wc -c < big.txt", &tmp.path, None).unwrap();
+    assert_eq!(
+        result.trim().parse::<usize>(),
+        Ok(SIZE),
+        "unexpected: {result}"
+    );
 }
 
 /// Where the host has the real `make`/`openssl`, its answer wins — the sandbox
@@ -2167,6 +2221,7 @@ fn bash_refuses_wrapped_grep_over_the_whole_cargo_registry() {
         format!("timeout 10 grep -r needle '{registry}'"),
         format!("env timeout 10 grep -r needle '{registry}'"),
         format!("xargs grep -r needle '{registry}'"),
+        format!("stdbuf -oL grep -r needle '{registry}'"),
     ];
 
     for command in commands {

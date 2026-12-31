@@ -8,7 +8,7 @@
 //! [`ScriptIssue::Fallback`], falling back to real `bash -c`.
 //!
 //! Wrapper builtins (`timeout`, `xargs`, `find -exec`, and the runners `env`,
-//! `nice`, `sudo`, `flock`, `busybox`) hide commands in their arguments;
+//! `nice`, `sudo`, `flock`, `busybox`, `stdbuf`) hide commands in their arguments;
 //! [`analyze_script`] extracts those names. `watch`/`parallel` stubs never run
 //! commands, so those scripts fall back too. The wrapper list mirrors the
 //! interpreter's: a wrapper it starts answering itself must be extracted here.
@@ -121,9 +121,11 @@ fn embedded_python() -> Vec<String> {
 
 /// Names whose in-process stand-in cannot serve a real workspace, so the host
 /// binary wins where one exists: `make` (recipes run in the sandbox),
-/// `openssl` (only `rand`), `man` (builtin help), and `ps`/`free`/`nproc`
-/// (sandbox values, unlike crabot's own `uname`/`hostname`/`TZ`).
-const HOST_PREFERRED: [&str; 6] = ["make", "openssl", "man", "ps", "free", "nproc"];
+/// `openssl` (only `rand`), `man` (builtin help), `ps`/`free`/`nproc`
+/// (sandbox values, unlike crabot's own `uname`/`hostname`/`TZ`), and
+/// `stdbuf` (its in-process buffering only reaches bashkit builtins, not
+/// bridged host commands).
+const HOST_PREFERRED: [&str; 7] = ["make", "openssl", "man", "ps", "free", "nproc", "stdbuf"];
 
 /// The [`HOST_PREFERRED`] names this host resolves; the rest keep bashkit's answer.
 fn host_preferred() -> &'static HashSet<&'static str> {
@@ -180,6 +182,12 @@ pub(crate) fn analyze_script(script: &str, workspace: &Path) -> Result<ScriptPla
     })
 }
 
+/// Wrapper builtins: their args hide another command, which analysis reports
+/// as its own `AnalyzedCommand`.
+const WRAPPER_BUILTINS: &[&str] = &[
+    "env", "timeout", "xargs", "nice", "sudo", "flock", "busybox", "stdbuf",
+];
+
 /// Collect host bridges, or `Err(())` when faithful in-process execution is impossible.
 fn scan_bridgable_commands(analysis: &ScriptAnalysis, names: &mut Vec<String>) -> Result<(), ()> {
     for command in &analysis.commands {
@@ -193,11 +201,9 @@ fn scan_bridgable_commands(analysis: &ScriptAnalysis, names: &mut Vec<String>) -
         // Extract commands hidden in wrapper arguments for host bridging.
         match name {
             "find" => collect_find_commands(command, names)?,
-            "env" | "nice" | "sudo" | "flock" | "busybox" | "timeout" | "xargs" => {
-                collect_wrapped_command(command, names)?
-            }
             "watch" => return Err(()),    // never runs its command
             "parallel" => return Err(()), // dry-run stub only
+            _ if WRAPPER_BUILTINS.contains(&name) => collect_wrapped_command(command, names)?,
             _ => {}
         }
         push_external(name, names);
@@ -723,8 +729,8 @@ fn operand_would_split(word: &Word) -> bool {
 /// interpreter re-entries (`eval`/`source`/`.`/`bash`/`sh`), and path-based or
 /// glob-shaped names. `[` is exempt — its name is literally `[`.
 ///
-/// Wrappers that are not builtins (`doas`, `setsid`, `stdbuf`) are bridged
-/// themselves and spawn the wrapped command like real bash.
+/// Wrappers that are not builtins (`doas`, `setsid`) are bridged themselves
+/// and spawn the wrapped command like real bash.
 fn is_unbridgeable(name: &str) -> bool {
     matches!(
         name,
@@ -765,18 +771,20 @@ enum Wrapped {
 fn wrapper_command(name: &str, args: &[&str]) -> Wrapped {
     match name {
         // `timeout [OPTION] DURATION COMMAND [ARG]...`
-        "timeout" => match skip_options(args, &TIMEOUT_OPTS) {
-            Ok(i) => wrapped_at(args, i + 1),
-            Err(()) => Wrapped::Unknown,
-        },
+        "timeout" => wrapped_after_options(args, &TIMEOUT_OPTS, 1),
+        // `stdbuf OPTION... COMMAND [ARG]...`
+        "stdbuf" => {
+            if requests_help(args) {
+                Wrapped::Nothing
+            } else {
+                wrapped_after_options(args, &STDBUF_OPTS, 0)
+            }
+        }
         // `xargs [OPTION]... [COMMAND [ARG]...]`
-        "xargs" => match skip_options(args, &XARGS_OPTS) {
-            Ok(i) => wrapped_at(args, i),
-            Err(()) => Wrapped::Unknown,
-        },
+        "xargs" => wrapped_after_options(args, &XARGS_OPTS, 0),
         // `env [-i] [-u NAME] [NAME=VALUE]... [COMMAND [ARG]...]`
         "env" => {
-            if matches!(args.first().copied(), Some("--help" | "--version")) {
+            if requests_help(args) {
                 return Wrapped::Nothing; // help prints; nothing runs
             }
             match skip_options(args, &ENV_OPTS) {
@@ -800,6 +808,19 @@ fn wrapper_command(name: &str, args: &[&str]) -> Wrapped {
             Some(_) => Wrapped::Command(0),
         },
         _ => Wrapped::Unknown,
+    }
+}
+
+/// Whether the wrapper's first operand asks for help or its version.
+fn requests_help(args: &[&str]) -> bool {
+    matches!(args.first().copied(), Some("--help" | "--version"))
+}
+
+/// The wrapped command after `opts` and `offset` leading operands.
+fn wrapped_after_options(args: &[&str], opts: &WrapperOpts, offset: usize) -> Wrapped {
+    match skip_options(args, opts) {
+        Ok(i) => wrapped_at(args, i + offset),
+        Err(()) => Wrapped::Unknown,
     }
 }
 
@@ -837,7 +858,7 @@ fn is_env_assignment(arg: &str) -> bool {
 
 /// `nice [-n N] [--adjustment=N] [COMMAND [ARG]...]` — what it runs.
 fn nice_command(args: &[&str]) -> Wrapped {
-    if matches!(args.first().copied(), Some("--help" | "--version")) {
+    if requests_help(args) {
         return Wrapped::Nothing; // help prints; nothing runs
     }
     let mut i = 0;
@@ -924,7 +945,7 @@ fn is_var_assignment(arg: &str) -> bool {
 /// `flock [OPTIONS] FILE|FD [COMMAND]` — what it runs; `-c`/`--command`
 /// hands a shell string to real bash instead.
 fn flock_command(args: &[&str]) -> Wrapped {
-    if matches!(args.first().copied(), Some("--help" | "--version")) {
+    if requests_help(args) {
         return Wrapped::Nothing; // help prints; nothing runs
     }
     let mut i = 0;
@@ -972,6 +993,13 @@ const TIMEOUT_OPTS: WrapperOpts = WrapperOpts {
     lenient: true,
 };
 
+const STDBUF_OPTS: WrapperOpts = WrapperOpts {
+    with_value: &["-i", "-o", "-e", "--input", "--output", "--error"],
+    attached: &["-i", "-o", "-e", "--input=", "--output=", "--error="],
+    plain: &[],
+    lenient: false,
+};
+
 const ENV_OPTS: WrapperOpts = WrapperOpts {
     with_value: &["-u", "--unset", "-C", "--chdir"],
     attached: &["-u", "-C", "--unset=", "--chdir="],
@@ -1002,10 +1030,16 @@ fn skip_options(args: &[&str], opts: &WrapperOpts) -> Result<usize, ()> {
         if arg == "--" {
             return Ok(i + 1); // end of options
         }
-        if opts.with_value.contains(&arg) {
+        if let Some(long) = arg.strip_prefix("--") {
+            match long_option(long, opts)? {
+                Some(next_word) => i += 1 + usize::from(next_word),
+                None if opts.lenient => i += 1, // timeout skips unknown flags
+                None => return Err(()),         // unknown option — bashkit errors; fall back
+            }
+        } else if opts.with_value.contains(&arg) {
             i += 2; // flag + value
         } else if opts.attached.iter().any(|f| arg.starts_with(f)) {
-            i += 1; // attached value (`-n5`, `--max-procs=4`)
+            i += 1; // attached value (`-n5`)
         } else if opts.plain.contains(&arg) {
             i += 1;
         } else if arg.len() > 1 && arg.starts_with('-') {
@@ -1021,6 +1055,51 @@ fn skip_options(args: &[&str], opts: &WrapperOpts) -> Result<usize, ()> {
         }
     }
     Ok(i)
+}
+
+/// Match `--name[=value]` like GNU getopt (exact name or unambiguous prefix).
+/// `Ok(Some(next_word))` says whether the value is the following word; `None`
+/// when no option matches.
+fn long_option(long: &str, opts: &WrapperOpts) -> Result<Option<bool>, ()> {
+    let (name, inline) = long
+        .split_once('=')
+        .map_or((long, false), |(name, _)| (name, true));
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let mut known: Vec<(&str, bool)> = Vec::new();
+    for (flags, takes_value) in [
+        (opts.with_value, true),
+        (opts.attached, true),
+        (opts.plain, false),
+    ] {
+        for flag in flags {
+            let Some(flag) = flag.strip_prefix("--") else {
+                continue;
+            };
+            let flag = flag.strip_suffix('=').unwrap_or(flag);
+            if !known.iter().any(|(known, _)| *known == flag) {
+                known.push((flag, takes_value));
+            }
+        }
+    }
+    let matched = if let Some(exact) = known.iter().find(|(flag, _)| *flag == name) {
+        *exact
+    } else {
+        let mut hits = known.iter().filter(|(flag, _)| flag.starts_with(name));
+        match (hits.next(), hits.next()) {
+            (Some(only), None) => *only,
+            (Some(_), Some(_)) => return Err(()), // ambiguous prefix — bashkit errors; fall back
+            _ => return Ok(None),
+        }
+    };
+    if matched.1 {
+        Ok(Some(!inline))
+    } else if inline {
+        Err(()) // a flag takes no `=value`
+    } else {
+        Ok(Some(false))
+    }
 }
 
 /// `find [PATH]... [EXPRESSION]` — register the command of every
@@ -2204,6 +2283,11 @@ fn classify_args(analysis: &ScriptAnalysis) -> ArgCensus {
         let Some(name) = command.name.as_deref() else {
             continue; // dynamic names already made the analysis opaque
         };
+        // A wrapper's args repeat its command's; that command's own entry
+        // decides whether its operands convert (builtin) or stay native (host).
+        if is_interpreter_builtin(name) && WRAPPER_BUILTINS.contains(&name) {
+            continue;
+        }
         // Bridged host commands keep native paths; protect-all builtins take
         // no file operands.
         if !is_interpreter_builtin(name) || PROTECT_ALL_BUILTINS.contains(&name) {
@@ -2238,13 +2322,11 @@ fn add_census(census: &mut ArgCensus, arg: &str, class: ArgClass) {
     }
 }
 
-/// Builtins whose args are output/format text, variable handling, or wrapped
-/// commands — never rewritten, even when host-path-shaped.
+/// Builtins whose args are output/format text or variable handling — never
+/// rewritten, even when host-path-shaped.
 #[cfg(windows)]
 const PROTECT_ALL_BUILTINS: &[&str] = &[
     "echo", "printf", "test", "[", "expr", // output/format text
-    // Wrappers: args carry bridged commands.
-    "env", "timeout", "xargs", "nice", "sudo", "flock", "busybox",
     // (`watch`/`parallel` need no entry: their stubs fail analysis first)
     "read", "declare", "typeset", "local", "export", "unset", "set", "shopt", "return", "exit",
     "wait", "kill", "sleep", "seq", "true", "false", "shift", "let", "alias", "unalias", "type",
@@ -2385,19 +2467,24 @@ fn classify_pattern_first_args(
     }
 }
 
-/// `find [PATH]... [EXPRESSION]` — leading bare operands are search paths
-/// (converted); from the first flag on, args are predicates, patterns, or
-/// `-exec` templates for bridged commands (protected).
+/// `find [PATH]... [EXPRESSION]` — search paths convert, predicates protect;
+/// `-exec`/`-execdir` templates have their own command entry, so skip them.
 #[cfg(windows)]
 fn classify_find_args(command: &AnalyzedCommand, census: &mut ArgCensus) {
     let mut expression = false;
+    let mut in_exec = false;
     for arg in command.args.iter().flatten() {
-        if expression || arg.starts_with('-') || matches!(arg.as_str(), "!" | "(" | ")") {
-            expression = true;
-            add_census(census, arg, Protect);
-        } else {
-            add_census(census, arg, Convert);
+        if in_exec {
+            in_exec = !matches!(arg.as_str(), ";" | "\\;" | "+");
+            continue;
         }
+        if matches!(arg.as_str(), "-exec" | "-execdir") {
+            expression = true;
+            in_exec = true;
+            continue;
+        }
+        expression |= arg.starts_with('-') || matches!(arg.as_str(), "!" | "(" | ")");
+        add_census(census, arg, if expression { Protect } else { Convert });
     }
 }
 
@@ -2975,7 +3062,7 @@ fn home_host_path() -> Option<PathBuf> {
     None
 }
 
-/// bashkit 0.25's banner when `sed`/`awk` lossily decode non-UTF-8 input;
+/// bashkit's banner when `sed`/`awk` lossily decode non-UTF-8 input;
 /// dropped so legacy-encoded files don't turn clean exits into a `STDERR:` block.
 const LOSSY_INPUT_NOTICE: &str =
     "warning: input is not valid UTF-8; invalid bytes were replaced with U+FFFD";
@@ -3048,4 +3135,61 @@ fn format_exec_result(result: &ExecResult) -> String {
         );
     }
     super::truncate_output(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wrapped command name `wrapper_command` resolves, or `None`/`Err`.
+    fn wrapped(name: &str, args: &[&str]) -> Result<Option<String>, ()> {
+        match wrapper_command(name, args) {
+            Wrapped::Command(i) => Ok(args.get(i).map(|arg| arg.to_string())),
+            Wrapped::Nothing => Ok(None),
+            Wrapped::Unknown => Err(()),
+        }
+    }
+
+    #[test]
+    fn stdbuf_wrapper_resolves_value_options() {
+        for args in [
+            &["-oL", "git", "status"][..],
+            &["-o", "L", "git", "status"][..],
+            &["--output=L", "git", "status"][..],
+            &["--output", "L", "git", "status"][..],
+            &["--out=L", "git", "status"][..],
+            &["--out", "L", "git", "status"][..],
+            &["-i0", "--error", "L", "--", "git", "status"][..],
+        ] {
+            assert_eq!(wrapped("stdbuf", args), Ok(Some("git".into())), "{args:?}");
+        }
+        assert_eq!(wrapped("stdbuf", &["--help"]), Ok(None));
+        assert_eq!(wrapped("stdbuf", &["--version"]), Ok(None));
+        assert_eq!(wrapped("stdbuf", &["--bogus", "git"]), Err(()));
+        assert_eq!(wrapped("stdbuf", &["-x", "git"]), Err(()));
+    }
+
+    #[test]
+    fn long_option_prefix_must_be_unambiguous() {
+        const OPTS: WrapperOpts = WrapperOpts {
+            with_value: &["--output", "--out-file"],
+            attached: &["--output=", "--out-file="],
+            plain: &["--verbose"],
+            lenient: false,
+        };
+        assert_eq!(skip_options(&["--outp=x", "cmd"], &OPTS), Ok(1));
+        assert_eq!(skip_options(&["--ver", "cmd"], &OPTS), Ok(1));
+        assert_eq!(skip_options(&["--o", "cmd"], &OPTS), Err(()));
+        assert_eq!(skip_options(&["--verbose=x", "cmd"], &OPTS), Err(()));
+        assert_eq!(skip_options(&["--unknown", "cmd"], &OPTS), Err(()));
+    }
+
+    #[test]
+    fn lenient_wrapper_skips_unknown_long_options() {
+        assert_eq!(
+            skip_options(&["--unknown", "5", "cmd"], &TIMEOUT_OPTS),
+            Ok(1)
+        );
+        assert_eq!(skip_options(&["--pres", "5", "cmd"], &TIMEOUT_OPTS), Ok(1));
+    }
 }
