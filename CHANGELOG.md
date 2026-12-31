@@ -1,3 +1,18 @@
+# Crabot v2.0.0
+
+- **GPUI interface** — the entire UI is rebuilt on [GPUI](https://gpui-kit.com) (`gpui-kit`) in place of iced: panes, settings pages, dialogs, and the `send_input` notice windows now use GPUI widgets, the conversation list is virtualized so long sessions stay responsive, and the iced renderer picker is retired (the legacy setting is ignored).
+- **GUI-free agent core** — conversation types, JSONL sessions, prompt assembly, snapshots, HTML export, and the LLM loop move into a new `crabot-agent` crate; `crabot-config` also owns the model database and theme palette. UI and domain state are separated so agent tests run headless without GPUI.
+- **Progressive Markdown streaming** — assistant Markdown renders progressively as response chunks arrive instead of waiting for the complete reply.
+- **Per-model Strict Mode** — the model config panel gains a Strict Mode checkbox that overrides the provider default per model label; sessions remember their own thinking level and strict mode and restore them on tab switches and reopen.
+- **Called Tools section** — a collapsible right-pane section counts tool calls per tool across the whole session.
+- **Delete session** — the session header menu adds a confirmed Delete session action that removes the saved session from disk and resets the tab to an empty session.
+- **Subtask failure confirmations** — a failed sub-agent asks before reporting the error to its waiting parent; confirmations queue with the subtask and parent tab names, focus the subtask so it can be resumed or retried first, and park the parent's queued spawns until answered.
+- **Session and prompt controls** — the session picker jumps with arrow keys, `Home`/`End`, and `PageUp`/`PageDown` and auto-scrolls to the selection; prompt recipes can be dragged to reorder; the tool dropdown groups items under bold headers; the `ask` answer controls pin above the status bar with an input hint; finishing a run reveals the final reply's content block even after scrolling up paused follow or opening a completed background tab.
+- **Fixes and polish** — response body reads after headers now time out and retry instead of hanging on a silent provider stream; Windows native title bar colors follow the active theme; Modified Files actions use compact icon buttons.
+- **Dependencies & assets** — gpui-kit 1.2.0, bashkit 0.26.0 (wrapped builtins keep host-path conversion and bridged commands, and large host files read in parts), xcap 0.11.0, and pulldown-cmark 0.13.6; bundled defaults add a `ProtectGit` skill, raise the seeded renew reminder threshold to 75% fill, and refresh the model database.
+
+**Full Changelog**: [`v1.6.0...v2.0.0`](https://github.com/J-F-Liu/crabot/compare/v1.6.0...v2.0.0)
+
 # Crabot v1.6.0
 
 - **Multi-model prompt fan-out** — when two or more model-config tabs have a model selected, a `Multi` / `多选` tab lets you check targets and run the same prompt in parallel sessions.
