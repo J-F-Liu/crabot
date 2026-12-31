@@ -168,6 +168,8 @@ fn field_placeholder(key: &FieldKey, app: &App) -> String {
             .tr("Send user prompt to start dialog with LLM")
             .to_string(),
         FieldKey::Search => lang.tr("Search…").to_string(),
+        FieldKey::AskAnswer => lang.tr("Type your answer…").to_string(),
+        FieldKey::PromptDate => "YYYY-MM-DD".to_string(),
         FieldKey::ProviderName => lang.tr("Provider name").to_string(),
         FieldKey::ProviderBaseUrl => lang.tr("Base URL of the provider").to_string(),
         FieldKey::ProviderApiKey => lang
@@ -179,7 +181,6 @@ fn field_placeholder(key: &FieldKey, app: &App) -> String {
         FieldKey::ProviderHeaders => lang
             .tr("Extra HTTP headers, e.g. {\"X-Foo\":\"bar\"}")
             .to_string(),
-        FieldKey::PromptDate => "YYYY-MM-DD".to_string(),
         FieldKey::ModelSearch => lang.tr("Search models…").to_string(),
         FieldKey::NewLabel => lang.tr("Label name").to_string(),
         FieldKey::NewModelId => lang.tr("Model ID").to_string(),

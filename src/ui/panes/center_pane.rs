@@ -46,6 +46,7 @@ use self::math::{FormulaCache, SafeImagePlugin, math_plugins, safe_image_source}
 use self::search_highlight::highlighted_text;
 
 const HEADER_MAX_HEIGHT: f32 = 200.0;
+const PENDING_ASK_MAX_HEIGHT: f32 = 240.0;
 
 static FORMULA_CACHE: LazyLock<Arc<Mutex<FormulaCache>>> =
     LazyLock::new(|| Arc::new(Mutex::new(FormulaCache::default())));
@@ -226,20 +227,6 @@ pub(crate) fn session_header_block(
         );
     }
 
-    if let Some(request) = tab.session_state.ask_request.as_ref() {
-        col = col.child(tool_message::ask_view(
-            request,
-            &tab.session_state.ask_input,
-            tab.session_state.ask_custom_input,
-            tab.session_state.ask_seconds_left,
-            app.settings.font_scale,
-            lang,
-            root,
-            bindings,
-            cx,
-        ));
-    }
-
     if tab.search.visible {
         col = col.child(search_bar::search_bar_view(
             &tab.search.query,
@@ -303,7 +290,41 @@ fn background_tabs_label(tabs: &[usize], single: &str, many: &str, lang: Lang) -
     Some(lang.tr(template).replacen("{}", &nums, 1))
 }
 
-/// Bottom center-pane bar: pending ask controls, phase label, stop/retry, background tabs, and usage.
+/// Bottom center-pane bar: interactive controls for a pending `ask` tool call.
+pub(crate) fn pending_ask_bar(
+    app: &App,
+    root: &WeakEntity<AppView>,
+    bindings: &Bindings,
+    cx: &mut GpuiApp,
+) -> Option<AnyElement> {
+    let state = &app.conversation.viewing().session_state;
+    let request = state.ask_request.as_ref()?;
+    // Let long questions or many options scroll instead of collapsing the list.
+    Some(
+        div()
+            .id("pending-ask-bar")
+            .w_full()
+            .flex_none()
+            .min_w_0()
+            .max_h(px(PENDING_ASK_MAX_HEIGHT))
+            .overflow_x_hidden()
+            .overflow_y_scroll()
+            .px(px(12.0))
+            .py(px(6.0))
+            .child(tool_message::ask_view(
+                request,
+                state,
+                app.settings.font_scale,
+                app.settings.language,
+                root,
+                bindings,
+                cx,
+            ))
+            .into_any_element(),
+    )
+}
+
+/// Bottom center-pane bar: phase label, stop/retry, background tabs, and usage.
 pub(crate) fn center_status_bar(
     app: &App,
     root: &WeakEntity<AppView>,

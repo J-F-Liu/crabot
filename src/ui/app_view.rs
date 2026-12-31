@@ -8,6 +8,7 @@ use gpui_kit::base::{ElementExt as _, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App as GpuiApp, AppContext as _, AsyncWindowContext, Context, Entity,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement as _, KeyBinding,
@@ -921,6 +922,15 @@ impl Render for AppView {
                         );
                         list_area.contain_text_selection("center-selection")
                     }))
+                    .when_some(
+                        center_pane::pending_ask_bar(
+                            &self.app,
+                            &self.weak_self,
+                            &self.bindings,
+                            cx,
+                        ),
+                        |col, bar| col.child(bar),
+                    )
                     .child(center_pane::center_status_bar(
                         &self.app,
                         &self.weak_self,

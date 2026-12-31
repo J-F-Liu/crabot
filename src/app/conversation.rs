@@ -556,7 +556,7 @@ fn has_pending_ask(app: &App, pos: usize) -> bool {
         .is_some()
 }
 
-/// Scroll to and focus the ask controls of a tab with a pending question.
+/// Scroll to the pending `ask` tool row and focus the answer input.
 fn reveal_pending_ask(app: &App, pos: usize) -> AppTask {
     if has_pending_ask(app, pos) {
         let tab_number = app.conversation.session_tabs[pos].number;

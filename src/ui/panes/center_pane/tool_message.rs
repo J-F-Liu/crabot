@@ -19,7 +19,7 @@ use gpui_kit::{
 use super::search_highlight::{highlighted_text, text_highlights};
 use crate::app::conversation::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, dialog_index_for_flat_turn};
 use crate::app::search::SearchRef;
-use crate::app::session_state::{ASK_EXTEND_SECS, AskAction};
+use crate::app::session_state::{ASK_EXTEND_SECS, AskAction, SessionState};
 use crate::app::{AttachmentPreview, ConversationEvent, Message, PreviewContent, SessionTab};
 use crate::ui::app_view::{AppView, Bindings, FieldKey};
 use crate::ui::icons;
@@ -94,18 +94,18 @@ fn ask_button(
 }
 
 /// Interactive response controls for the builtin ask tool.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_view(
     request: &AskRequest,
-    input: &str,
-    custom_input: bool,
-    seconds_left: u64,
+    state: &SessionState,
     font_scale: f32,
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
     cx: &App,
 ) -> AnyElement {
+    let input = state.ask_input.as_str();
+    let custom_input = state.ask_custom_input;
+    let seconds_left = state.ask_seconds_left;
     let muted = cx.theme().muted_foreground;
     let extend_label =
         lang.tr("Extend +{} min")

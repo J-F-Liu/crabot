@@ -44,6 +44,7 @@ pub(crate) enum ScrollTarget {
     RevealTurn(usize),
     /// Reveal a turn's content block by flat turn index (skipping reasoning).
     RevealTurnContent(usize),
+    /// Scroll to the pending `ask` tool row (its controls are pinned above the status bar).
     RevealAsk,
 }
 
