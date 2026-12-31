@@ -171,21 +171,24 @@ pub(crate) fn session_header_block(
                 .text_color(cx.theme().muted_foreground)
                 .selectable(true)
         };
-        let mut info = h_flex()
-            .w_full()
-            .gap_2()
-            .pl(px(12.0))
-            .pr(px(14.0))
-            .py(px(4.0))
-            .items_center();
+        // Equal `flex_1` side slots keep the parent label centered between the
+        // model on the left and the creation time on the right.
+        let mut left = h_flex().flex_1().min_w_0();
         if let Some(model_id) = model_id {
-            info = info.child(info_label(
+            left = left.child(info_label(
                 "session-model-info",
                 lang.tr("Model: {model_id}")
                     .replacen("{model_id}", model_id, 1),
             ));
         }
-        info = info.child(div().flex_1());
+
+        let mut info = h_flex()
+            .w_full()
+            .gap_2()
+            .px(px(14.0))
+            .py(px(4.0))
+            .items_center()
+            .child(left);
         if !parent.is_empty() {
             let source = parent_label(conversation, parent, lang);
             info = info.child(info_label(
@@ -193,11 +196,13 @@ pub(crate) fn session_header_block(
                 lang.tr("Spawned from {}").replacen("{}", &source, 1),
             ));
         }
-        info = info.child(info_label(
-            "session-created-info",
-            lang.tr("Created: {}")
-                .replacen("{}", &tab.session.created_at_text(), 1),
-        ));
+        info = info.child(
+            h_flex().flex_1().min_w_0().justify_end().child(info_label(
+                "session-created-info",
+                lang.tr("Created: {}")
+                    .replacen("{}", &tab.session.created_at_text(), 1),
+            )),
+        );
         col = col.child(info);
     }
 
@@ -1231,10 +1236,11 @@ fn text_turn_element(
             flat_turn, row_key, tc, tab, lang, font_scale, query, search, row_ix, list_state,
             slots, root, cx,
         );
-        let block = if has_reasoning {
-            section_box(body, None, cx.theme().primary)
-        } else {
+        // Assistant content always gets the framed box; user messages stay plain.
+        let block = if is_user {
             body
+        } else {
+            section_box(body, None, cx.theme().primary)
         };
         let reveal = content_reveal.clone();
         col = col.child(

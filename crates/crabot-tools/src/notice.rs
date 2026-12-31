@@ -19,6 +19,10 @@ use crate::{CANCEL_REASON, Rect};
 pub const COUNTDOWN: Duration = Duration::from_secs(2);
 /// Frame border thickness, in logical pixels.
 pub const BORDER: f32 = 4.0;
+/// Corner radius of the label capsule, in logical pixels.
+pub const LABEL_RADIUS: f32 = 10.0;
+/// Border thickness of the label capsule, in logical pixels.
+pub const LABEL_BORDER: f32 = 2.0;
 /// Size of the label capsule, in logical pixels.
 pub const LABEL_SIZE: (f32, f32) = (520.0, 64.0);
 /// The text announced in the middle of the frame.

@@ -20,28 +20,43 @@ pub(crate) fn supports_overlay(window: &Window) -> bool {
     }
 }
 
-/// Place the notice window in native screen coordinates and apply its shape/passthrough.
-pub(crate) fn present_window(window: &Window, cx: &App, frame: Frame) {
-    shape::apply(window, cx, frame);
-}
+/// Captured native window handle and one-time setup for a notice frame.
+///
+/// Native calls run while the App is unborrowed: synchronous Windows messages
+/// can re-enter GPUI and must be able to borrow the App.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeWindow(imp::NativeWindow);
 
-/// Show a shaped notice window without activating it or stealing focus.
-pub(crate) fn show_window(window: &Window) {
-    shape::show(window);
-}
+impl NativeWindow {
+    /// Capture the native handle and one-time window setup from `window`.
+    pub(crate) fn capture(window: &Window, cx: &App) -> Option<Self> {
+        imp::capture(window, cx).map(Self)
+    }
 
-/// Hide a notice window synchronously, before input actions are allowed to start.
-pub(crate) fn hide_window(window: &Window) {
-    shape::hide(window);
+    /// Place the window in native screen coordinates and apply its shape/passthrough.
+    pub(crate) fn present(self, frame: Frame) {
+        imp::present(self.0, frame);
+    }
+
+    /// Show a shaped window without activating it or stealing focus.
+    pub(crate) fn show(self) {
+        imp::show(self.0);
+    }
+
+    /// Hide a window synchronously, before input actions are allowed to start.
+    pub(crate) fn hide(self) {
+        imp::hide(self.0);
+    }
 }
 
 #[cfg(windows)]
-mod shape {
+mod imp {
     use gpui_kit::{App, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn,
+        ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF,
+        RGN_OR, SetWindowRgn,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SW_HIDE,
@@ -49,7 +64,10 @@ mod shape {
         ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
-    use crabot::tools::notice::{BORDER, Frame};
+    use crabot::tools::notice::{BORDER, Frame, LABEL_RADIUS};
+
+    #[derive(Clone, Copy)]
+    pub(super) struct NativeWindow(HWND);
 
     /// Native window handle; UFCS avoids GPUI's inherent `window_handle()`.
     fn hwnd(window: &Window) -> Option<HWND> {
@@ -60,69 +78,94 @@ mod shape {
         }
     }
 
-    pub(super) fn apply(window: &Window, _cx: &App, frame: Frame) {
-        let Some(hwnd) = hwnd(window) else {
-            return;
-        };
-        // SAFETY: the handle belongs to this live GPUI window; Win32 APIs only style/clip it.
+    fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd belongs to a live notice window.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        Some((
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ))
+    }
+
+    pub(super) fn capture(window: &Window, _cx: &App) -> Option<NativeWindow> {
+        hwnd(window).map(NativeWindow)
+    }
+
+    pub(super) fn present(window: NativeWindow, frame: Frame) {
+        let hwnd = window.0;
+        // SAFETY: the handle belongs to a live notice window; Win32 APIs only style/clip it.
         unsafe {
-            let native = frame.native();
-            let wanted = (
-                pixel(native.x),
-                pixel(native.y),
-                pixel(native.width),
-                pixel(native.height),
-            );
-            let mut current = RECT::default();
-            GetWindowRect(hwnd, &mut current);
-            let placed = (
-                current.left,
-                current.top,
-                current.right - current.left,
-                current.bottom - current.top,
-            );
-            if placed != wanted {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    wanted.0,
-                    wanted.1,
-                    wanted.2,
-                    wanted.3,
-                    SWP_NOACTIVATE,
-                );
-            } else {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
+            // Hide from Alt+Tab/taskbar and preserve the target's focus before measuring.
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let wanted_style = style | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize;
             if wanted_style != style {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_style);
             }
 
-            let mut client = RECT::default();
-            if GetClientRect(hwnd, &mut client) == 0 {
-                return;
+            let native = frame.native();
+            let client_rect = (
+                pixel(native.x),
+                pixel(native.y),
+                pixel(native.width),
+                pixel(native.height),
+            );
+            // Borderless windows still carry non-client insets: size the outer rect so the
+            // client area matches the frame, re-applying after WM_DPICHANGED moves the window.
+            for _ in 0..3 {
+                let Some(inset) = client_metrics(hwnd) else {
+                    return;
+                };
+                let outer = (
+                    client_rect.0 - inset.left,
+                    client_rect.1 - inset.top,
+                    client_rect.2 + inset.border_width,
+                    client_rect.3 + inset.border_height,
+                );
+                if window_rect(hwnd) == Some(outer) {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    break;
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    outer.0,
+                    outer.1,
+                    outer.2,
+                    outer.3,
+                    SWP_NOACTIVATE,
+                );
             }
-            let scale = client.right as f32 / frame.rect.width.max(1.0);
+
+            // Re-read after SetWindowPos: WM_NCCALCSIZE settles the client rect.
+            let Some(client) = client_metrics(hwnd) else {
+                return;
+            };
+            let scale = client.width as f32 / frame.rect.width.max(1.0);
             let thickness = pixel(BORDER * scale).max(1);
-            let ring = CreateRectRgn(0, 0, client.right, client.bottom);
+            // Window regions use window coordinates, while GPUI paints in client coordinates.
+            let (left, top) = (client.left, client.top);
+            let ring = CreateRectRgn(left, top, left + client.width, top + client.height);
             if ring.is_null() {
                 return;
             }
             let hole = CreateRectRgn(
-                thickness,
-                thickness,
-                client.right - thickness,
-                client.bottom - thickness,
+                left + thickness,
+                top + thickness,
+                left + client.width - thickness,
+                top + client.height - thickness,
             );
             if !hole.is_null() {
                 CombineRgn(ring, ring, hole, RGN_DIFF);
@@ -130,11 +173,15 @@ mod shape {
             }
             if frame.announce {
                 let label = frame.label();
-                let capsule = CreateRectRgn(
-                    pixel(label.x * scale),
-                    pixel(label.y * scale),
-                    pixel((label.x + label.width) * scale),
-                    pixel((label.y + label.height) * scale),
+                // Follow the view's rounded capsule so no opaque corners show through.
+                let corner = pixel(LABEL_RADIUS * 2.0 * scale);
+                let capsule = CreateRoundRectRgn(
+                    left + pixel(label.x * scale),
+                    top + pixel(label.y * scale),
+                    left + pixel((label.x + label.width) * scale),
+                    top + pixel((label.y + label.height) * scale),
+                    corner,
+                    corner,
                 );
                 if !capsule.is_null() {
                     CombineRgn(ring, ring, capsule, RGN_OR);
@@ -147,22 +194,48 @@ mod shape {
         }
     }
 
-    pub(super) fn show(window: &Window) {
-        let Some(hwnd) = hwnd(window) else {
-            return;
-        };
-        // SAFETY: hwnd belongs to this live window on this thread; already positioned and
-        // clipped while hidden. Synchronous ShowWindow keeps show/hide order deterministic.
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    /// Client area position inside the window and the non-client border widths.
+    struct ClientMetrics {
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        border_width: i32,
+        border_height: i32,
     }
 
-    pub(super) fn hide(window: &Window) {
-        let Some(hwnd) = hwnd(window) else {
-            return;
-        };
-        // SAFETY: hwnd belongs to this live window on this thread. Unlike GPUI's
+    fn client_metrics(hwnd: HWND) -> Option<ClientMetrics> {
+        let (window_x, window_y, window_width, window_height) = window_rect(hwnd)?;
+        let mut client = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: hwnd belongs to a live window on this thread.
+        if unsafe {
+            GetClientRect(hwnd, &mut client) == 0 || ClientToScreen(hwnd, &mut origin) == 0
+        } {
+            return None;
+        }
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        Some(ClientMetrics {
+            left: origin.x - window_x,
+            top: origin.y - window_y,
+            width,
+            height,
+            border_width: window_width - width,
+            border_height: window_height - height,
+        })
+    }
+
+    pub(super) fn show(window: NativeWindow) {
+        // SAFETY: handle belongs to this live window on this thread; already positioned and
+        // clipped while hidden. Synchronous ShowWindow keeps show/hide order deterministic.
+        unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+    }
+
+    pub(super) fn hide(window: NativeWindow) {
+        // SAFETY: handle belongs to this live window on this thread. Unlike GPUI's
         // ShowWindowAsync in Drop, ShowWindow synchronously clears WS_VISIBLE.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        unsafe { ShowWindow(window.0, SW_HIDE) };
     }
 
     fn pixel(value: f32) -> i32 {
@@ -171,7 +244,7 @@ mod shape {
 }
 
 #[cfg(target_os = "linux")]
-mod shape {
+mod imp {
     use std::sync::Mutex;
 
     use gpui_kit::{App, Window};
@@ -185,6 +258,9 @@ mod shape {
 
     use crabot::tools::notice::{BORDER, Frame};
 
+    #[derive(Clone, Copy)]
+    pub(super) struct NativeWindow(u32);
+
     static CONNECTION: Mutex<Option<RustConnection>> = Mutex::new(None);
 
     fn window_id(window: &Window) -> Option<u32> {
@@ -196,10 +272,12 @@ mod shape {
         }
     }
 
-    pub(super) fn apply(window: &Window, _cx: &App, frame: Frame) {
-        let Some(id) = window_id(window) else {
-            return;
-        };
+    pub(super) fn capture(window: &Window, _cx: &App) -> Option<NativeWindow> {
+        window_id(window).map(NativeWindow)
+    }
+
+    pub(super) fn present(window: NativeWindow, frame: Frame) {
+        let id = window.0;
         with_connection(|connection| {
             let native = frame.native();
             let _ = connection.configure_window(
@@ -269,20 +347,16 @@ mod shape {
         });
     }
 
-    pub(super) fn show(window: &Window) {
-        let Some(id) = window_id(window) else {
-            return;
-        };
+    pub(super) fn show(window: NativeWindow) {
+        let id = window.0;
         with_connection(|connection| {
             let _ = connection.map_window(id);
             let _ = connection.flush();
         });
     }
 
-    pub(super) fn hide(window: &Window) {
-        let Some(id) = window_id(window) else {
-            return;
-        };
+    pub(super) fn hide(window: NativeWindow) {
+        let id = window.0;
         with_connection(|connection| {
             let _ = connection.unmap_window(id);
             // Round-trip so the server has processed the unmap before `go` wakes input actions.
@@ -307,35 +381,54 @@ mod shape {
 
 /// macOS has no window region: transparent window draws its own ring and ignores clicks.
 #[cfg(target_os = "macos")]
-mod shape {
+mod imp {
+    use std::ffi::c_void;
+
     use gpui_kit::{App, Window};
     use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindow};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use crabot::tools::notice::Frame;
 
-    pub(super) fn apply(window: &Window, cx: &App, frame: Frame) {
-        with_ns_window(window, |ns_window| {
-            // GPUI creates `titlebar: None` panels with a transparent-but-titled style mask and
-            // titlebar container; hide that container and disable the default shadow so only
-            // our ring and label draw on the transparent window.
-            window.set_native_titlebar_visibility(false);
-            ns_window.setHasShadow(false);
-            ns_window.setIgnoresMouseEvents(true);
-            ns_window.setLevel(NSFloatingWindowLevel);
+    #[derive(Clone, Copy)]
+    pub(super) struct NativeWindow {
+        /// NSView backing the GPUI window; its NSWindow is resolved on the main thread.
+        ns_view: *mut c_void,
+        primary_height: Option<f64>,
+    }
 
-            // `frame.rect` is in points in Quartz's top-left global space (primary top-left
-            // `(0, 0)`); AppKit frames use points with bottom-left origin at the primary
-            // screen's bottom-left corner. `FullSizeContentView` makes frame size == content.
-            let primary_height = cx
-                .primary_display()
-                .map_or(frame.rect.height as f64, |display| {
-                    f64::from(display.bounds().size.height.as_f32())
-                });
-            let x = f64::from(frame.rect.x);
-            let y = primary_height - f64::from(frame.rect.y) - f64::from(frame.rect.height);
-            let w = f64::from(frame.rect.width.max(1.0));
-            let h = f64::from(frame.rect.height.max(1.0));
+    pub(super) fn capture(window: &Window, cx: &App) -> Option<NativeWindow> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: `ns_view` is the live NSView backing this GPUI window on the main thread.
+        let view: &NSView = unsafe { &*(raw.ns_view.as_ptr() as *const NSView) };
+        let ns_window = view.window()?;
+        // `titlebar: None` panels carry a titled style mask and titlebar container; hide them
+        // and the default shadow so only our ring and label draw on the transparent window.
+        window.set_native_titlebar_visibility(false);
+        ns_window.setHasShadow(false);
+        ns_window.setIgnoresMouseEvents(true);
+        ns_window.setLevel(NSFloatingWindowLevel);
+        let primary_height = cx
+            .primary_display()
+            .map(|display| f64::from(display.bounds().size.height.as_f32()));
+        Some(NativeWindow {
+            ns_view: raw.ns_view.as_ptr(),
+            primary_height,
+        })
+    }
+
+    pub(super) fn present(window: NativeWindow, frame: Frame) {
+        // `frame.rect` is top-left Quartz points; AppKit frames use bottom-left origin at
+        // the primary screen. `FullSizeContentView` makes frame size equal content size.
+        let primary_height = window.primary_height.unwrap_or(frame.rect.height as f64);
+        let x = f64::from(frame.rect.x);
+        let y = primary_height - f64::from(frame.rect.y) - f64::from(frame.rect.height);
+        let w = f64::from(frame.rect.width.max(1.0));
+        let h = f64::from(frame.rect.height.max(1.0));
+        with_ns_window(window, |ns_window| {
             let current = ns_window.frame();
             if (current.origin.x - x).abs() > 0.5
                 || (current.origin.y - y).abs() > 0.5
@@ -352,29 +445,23 @@ mod shape {
         });
     }
 
-    pub(super) fn show(window: &Window) {
+    pub(super) fn show(window: NativeWindow) {
         with_ns_window(window, |ns_window| {
             // Same non-key ordering GPUI uses for `focus: false` popups.
             ns_window.orderFront(None);
         });
     }
 
-    pub(super) fn hide(window: &Window) {
+    pub(super) fn hide(window: NativeWindow) {
         with_ns_window(window, |ns_window| {
             // `orderOut:` removes the window from the screen synchronously.
             ns_window.orderOut(None);
         });
     }
 
-    fn with_ns_window(window: &Window, f: impl FnOnce(&NSWindow)) {
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
-            return;
-        };
-        // SAFETY: `ns_view` is the live NSView backing this GPUI window on the main thread.
-        let view: &NSView = unsafe { &*(raw.ns_view.as_ptr() as *const NSView) };
+    fn with_ns_window(window: NativeWindow, f: impl FnOnce(&NSWindow)) {
+        // SAFETY: `ns_view` is the live NSView backing this notice window on the main thread.
+        let view: &NSView = unsafe { &*(window.ns_view as *const NSView) };
         if let Some(ns_window) = view.window() {
             f(&ns_window);
         }
@@ -382,13 +469,20 @@ mod shape {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-mod shape {
+mod imp {
     use crabot::tools::notice::Frame;
     use gpui_kit::{App, Window};
 
-    pub(super) fn apply(_window: &Window, _cx: &App, _frame: Frame) {}
+    #[derive(Clone, Copy)]
+    pub(super) struct NativeWindow;
 
-    pub(super) fn show(_window: &Window) {}
+    pub(super) fn capture(_window: &Window, _cx: &App) -> Option<NativeWindow> {
+        Some(NativeWindow)
+    }
 
-    pub(super) fn hide(_window: &Window) {}
+    pub(super) fn present(_window: NativeWindow, _frame: Frame) {}
+
+    pub(super) fn show(_window: NativeWindow) {}
+
+    pub(super) fn hide(_window: NativeWindow) {}
 }
