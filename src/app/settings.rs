@@ -5,7 +5,7 @@ use crabot::model::ModelChoice;
 use crate::app::model_config;
 use crate::app::session_list::relabel_actions;
 use crate::app::settings::{
-    about::{AboutEvent, HOMEPAGE, UpdateCheck},
+    about::{AboutEvent, HOMEPAGE},
     ai_models::ModelsEvent,
     builtin_tools::BuiltinToolsEvent,
     custom_tools::CustomToolsEvent,
@@ -17,7 +17,7 @@ use crate::app::settings::{
 };
 use crate::app::task::{AppTask, InputFocus, UiCommand};
 use crate::app::update;
-use crate::app::{App, Message, ModelSettingsEvent, session_state, tool_state};
+use crate::app::{App, Message, ModelSettingsEvent, OverlayEvent, session_state, tool_state};
 use crate::tools;
 
 pub(crate) mod about;
@@ -54,12 +54,8 @@ pub(crate) fn open_settings(app: &mut App) -> AppTask {
     app.settings_dialog.language = app.settings.language;
     app.settings_dialog.theme = app.settings.theme;
     app.settings_dialog.font_scale = app.settings.font_scale;
-    app.settings_dialog.update_check = app
-        .overlay
-        .update_available
-        .as_ref()
-        .map(|v| UpdateCheck::Available(v.clone()))
-        .unwrap_or(UpdateCheck::Idle);
+    app.settings_dialog.update_check = app.overlay.update_check.clone();
+    app.settings_dialog.update_checking = false;
     app.settings_dialog.open = true;
     maybe_fetch_models(&app.settings_dialog).unwrap_or_default()
 }
@@ -194,10 +190,8 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> AppTask {
         }
         SettingsEvent::About(AboutEvent::CheckForUpdate) => {
             app.settings_dialog.update(event);
-            return AppTask::perform(update::check_for_updates(), |result| {
-                Message::ModelSettings(ModelSettingsEvent::Settings(SettingsEvent::About(
-                    AboutEvent::UpdateCheckResult(result),
-                )))
+            return AppTask::perform(update::check_for_updates(), |outcome| {
+                Message::Overlay(OverlayEvent::VersionCheckResult(outcome))
             });
         }
         SettingsEvent::About(AboutEvent::OpenHomepage) => {
@@ -208,17 +202,6 @@ pub(crate) fn handle_event(app: &mut App, event: SettingsEvent) -> AppTask {
         SettingsEvent::About(AboutEvent::ToggleAutoCheckUpdates(v)) => {
             app.settings_dialog.update(event);
             app.settings.auto_check_updates = v;
-        }
-        SettingsEvent::About(AboutEvent::UpdateCheckResult(latest)) => {
-            app.settings_dialog
-                .update(SettingsEvent::About(AboutEvent::UpdateCheckResult(
-                    latest.clone(),
-                )));
-            if let Some(version) = latest {
-                app.settings.last_update_version = Some(version.clone());
-                app.save_settings();
-                app.overlay.update_available = Some(version);
-            }
         }
         _ => {
             let focus = match &event {

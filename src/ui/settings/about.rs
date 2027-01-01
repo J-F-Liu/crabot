@@ -9,13 +9,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::{
-    AnyElement, App as GpuiApp, FontWeight, Image, ImageFormat, IntoElement as _, ObjectFit,
+    AnyElement, App as GpuiApp, FontWeight, Hsla, Image, ImageFormat, IntoElement as _, ObjectFit,
     ParentElement as _, Styled as _, WeakEntity, Window, div, img, px, relative,
 };
 
-use crate::app::settings::about::{AboutEvent, HOMEPAGE, UpdateCheck};
+use crate::app::settings::about::{AboutEvent, HOMEPAGE};
 use crate::app::settings::state::SettingsState;
 use crate::app::settings::types::{SettingsEvent, settings_event_message};
+use crate::app::update::UpdateCheckOutcome;
 use crate::ui::app_view::{AppView, Bindings};
 use crate::ui::theme::active_colors;
 use crate::ui::widgets::{on_bool_message, on_message};
@@ -26,6 +27,14 @@ use gpui_kit::component::Disableable as _;
 const APP_NAME: &str = "Crabot";
 /// Current version from Cargo.toml.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Status text shown beside the update-check button.
+fn status_line(text: impl Into<String>, color: impl Into<Hsla>) -> AnyElement {
+    div()
+        .text_color(color)
+        .child(text.into())
+        .into_any_element()
+}
 
 /// Embedded logo decoded once from the compiled-in assets.
 fn logo_image() -> Option<Arc<Image>> {
@@ -93,7 +102,7 @@ pub(super) fn about_page(
                 )),
         );
 
-    let checking = matches!(state.update_check, UpdateCheck::Checking);
+    let checking = state.update_checking;
     let check_btn = Button::new("about-check-updates")
         .secondary()
         .small()
@@ -110,23 +119,25 @@ pub(super) fn about_page(
             settings_event_message(SettingsEvent::About(AboutEvent::CheckForUpdate)),
         ));
 
-    let update_status: AnyElement = match &state.update_check {
-        UpdateCheck::Checking => div()
-            .text_color(cx.theme().muted_foreground)
-            .child(lang.tr("Checking…"))
-            .into_any_element(),
-        UpdateCheck::UpToDate => div()
-            .text_color(cx.theme().muted_foreground)
-            .child(lang.tr("You're up to date!"))
-            .into_any_element(),
-        UpdateCheck::Available(version) => div()
-            .text_color(cx.theme().success)
-            .child(
+    let update_status: AnyElement = if checking {
+        status_line(lang.tr("Checking…"), cx.theme().muted_foreground)
+    } else {
+        match &state.update_check {
+            Some(UpdateCheckOutcome::UpToDate) => {
+                status_line(lang.tr("You're up to date!"), cx.theme().muted_foreground)
+            }
+            Some(UpdateCheckOutcome::Available(version)) => status_line(
                 lang.tr("v{version} available")
                     .replace("{version}", version),
-            )
-            .into_any_element(),
-        UpdateCheck::Idle => div().into_any_element(),
+                cx.theme().success,
+            ),
+            Some(UpdateCheckOutcome::Failed(failure)) => status_line(
+                lang.tr("Update check failed: {reason}")
+                    .replace("{reason}", lang.tr(failure.label())),
+                c.danger,
+            ),
+            None => div().into_any_element(),
+        }
     };
 
     let auto_check = Switch::new("about-auto-check")

@@ -1,18 +1,22 @@
 use crate::app::task::AppTask;
-use crate::app::update::{self, UpdateDownloadState};
+use crate::app::update::{self, UpdateCheckOutcome, UpdateDownloadState};
 use crate::app::{App, Message, OverlayEvent};
 
 pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
     match event {
-        OverlayEvent::VersionCheckResult(latest) => {
-            if latest.is_some() {
-                app.settings.last_update_version = latest.clone();
+        OverlayEvent::VersionCheckResult(outcome) => {
+            if let UpdateCheckOutcome::Available(version) = &outcome {
+                app.settings.last_update_version = Some(version.clone());
                 app.save_settings();
+                app.overlay.update_banner_dismissed = false;
             }
-            app.overlay.update_available = latest;
+            app.overlay.update_check = Some(outcome.clone());
+            // Keep an open About tab in sync with the result.
+            app.settings_dialog.update_check = Some(outcome);
+            app.settings_dialog.update_checking = false;
         }
         OverlayEvent::DismissUpdateBanner => {
-            app.overlay.update_available = None;
+            app.overlay.update_banner_dismissed = true;
             app.overlay.download_state = UpdateDownloadState::Idle;
         }
         OverlayEvent::OpenReleaseNotes => {
@@ -58,13 +62,10 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
             app.overlay.download_state = UpdateDownloadState::InProgress { downloaded, total };
         }
         OverlayEvent::UpdateReady(result) => {
-            app.overlay.download_state = match result {
-                Ok(path) => UpdateDownloadState::ReadyToRestart(path),
-                Err(e) => {
-                    tracing::error!("Update download failed: {e}");
-                    UpdateDownloadState::Failed
-                }
-            };
+            app.overlay.download_state = result.map_or_else(
+                UpdateDownloadState::Failed,
+                UpdateDownloadState::ReadyToRestart,
+            );
         }
         OverlayEvent::RestartFromUpdate => {
             if let UpdateDownloadState::ReadyToRestart(path) = &app.overlay.download_state {
@@ -73,9 +74,8 @@ pub(crate) fn update(app: &mut App, event: OverlayEvent) -> AppTask {
                 let current_exe = std::env::current_exe().ok();
                 app.settings.last_update_version = None;
                 app.save_settings();
-                if let Err(e) = update::install_update(&path) {
-                    tracing::error!("Failed to install update: {e}");
-                    app.overlay.download_state = UpdateDownloadState::Failed;
+                if let Err(failure) = update::install_update(&path) {
+                    app.overlay.download_state = UpdateDownloadState::Failed(failure);
                     return AppTask::none();
                 }
                 // Clean up and exit; the GPUI quit flag closes the event loop.

@@ -50,6 +50,7 @@ pub static TABLE: &[(&str, &str)] = &[
     ("Checking…", "正在检查…"),
     ("You're up to date!", "已是最新版本！"),
     ("v{version} available", "v{version} 可用"),
+    ("Update check failed: {reason}", "检查更新失败：{reason}"),
     (
         "Automatically check for new versions on startup",
         "启动时自动检查新版本",

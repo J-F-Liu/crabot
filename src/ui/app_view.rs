@@ -970,17 +970,15 @@ impl Render for AppView {
             .flex_col()
             .size_full()
             .line_height(relative(1.375))
-            .child({
-                if let Some(latest) = &self.app.overlay.update_available {
-                    update::update_banner(
-                        latest,
-                        &self.app.overlay.download_state,
-                        lang,
-                        &self.weak_self,
-                    )
-                } else {
-                    div().into_any_element()
-                }
+            .child(match self.app.overlay.visible_update() {
+                Some(latest) => update::update_banner(
+                    latest,
+                    &self.app.overlay.download_state,
+                    cx.theme().danger,
+                    lang,
+                    &self.weak_self,
+                ),
+                None => div().into_any_element(),
             })
             .child(div().flex_1().min_h_0().min_w_0().child(panes))
             .on_drag_move::<gpui_kit::ExternalPaths>({

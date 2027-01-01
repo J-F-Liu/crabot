@@ -448,7 +448,10 @@ pub(crate) struct OverlayState {
     pub(crate) subtask_confirms: VecDeque<SubtaskConfirm>,
     /// Monotonic id source for queued confirmations.
     next_subtask_confirm_id: u64,
-    pub(crate) update_available: Option<String>,
+    /// Latest update-check outcome; shared by the banner and the About tab.
+    pub(crate) update_check: Option<update::UpdateCheckOutcome>,
+    /// User dismissed the update banner in this run; cleared by a new available version.
+    pub(crate) update_banner_dismissed: bool,
     pub(crate) download_state: update::UpdateDownloadState,
 }
 
@@ -458,6 +461,14 @@ impl OverlayState {
         let id = self.next_subtask_confirm_id;
         self.next_subtask_confirm_id = id.wrapping_add(1);
         id
+    }
+
+    /// Newer version to advertise in the banner; hidden once dismissed this run.
+    pub(crate) fn visible_update(&self) -> Option<&str> {
+        if self.update_banner_dismissed {
+            return None;
+        }
+        self.update_check.as_ref()?.available()
     }
 }
 
@@ -656,7 +667,7 @@ pub(crate) enum ModelSettingsEvent {
 /// Events for overlays: update banner, external links, version check.
 #[derive(Clone)]
 pub(crate) enum OverlayEvent {
-    VersionCheckResult(Option<String>),
+    VersionCheckResult(update::UpdateCheckOutcome),
     DismissUpdateBanner,
     OpenReleaseNotes,
     InstallUpdate,
@@ -665,7 +676,7 @@ pub(crate) enum OverlayEvent {
         downloaded: u64,
         total: Option<u64>,
     },
-    UpdateReady(Result<PathBuf, String>),
+    UpdateReady(Result<PathBuf, update::UpdateFailure>),
     RestartFromUpdate,
     EmptyWorkspaceConfirm(Option<PathBuf>),
     /// User answered the Revert-All confirmation dialog.
@@ -778,11 +789,12 @@ impl App {
         let enabled_mcp_count = tools.enabled_mcp_servers.len();
 
         let date_str = system::current_date();
-        let update_available = saved
+        let update_check = saved
             .last_update_version
             .as_ref()
             .filter(|v| update::version_gt(v, update::CURRENT_VERSION))
-            .cloned();
+            .cloned()
+            .map(update::UpdateCheckOutcome::Available);
 
         let workspace_options = system::build_workspace_options(&saved.recent_workspaces);
         let acp_server_enabled = saved.acp_server_enabled;
@@ -857,7 +869,8 @@ impl App {
                 delete_session: None,
                 subtask_confirms: VecDeque::new(),
                 next_subtask_confirm_id: 0,
-                update_available,
+                update_check,
+                update_banner_dismissed: false,
                 download_state: update::UpdateDownloadState::Idle,
             },
             quit_requested: false,
@@ -885,9 +898,9 @@ impl App {
             .map(|server| self.tools.start_discovery(server))
             .fold(AppTask::none(), |acc, next| acc.chain(next));
         let update_task =
-            if self.settings.auto_check_updates && self.overlay.update_available.is_none() {
-                AppTask::perform(update::check_for_updates(), |result| {
-                    Message::Overlay(OverlayEvent::VersionCheckResult(result))
+            if self.settings.auto_check_updates && self.overlay.visible_update().is_none() {
+                AppTask::perform(update::check_for_updates(), |outcome| {
+                    Message::Overlay(OverlayEvent::VersionCheckResult(outcome))
                 })
             } else {
                 AppTask::none()

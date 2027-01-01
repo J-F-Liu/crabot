@@ -10,6 +10,7 @@ use super::{
     RowUidMap, about, ai_models, builtin_tools, custom_tools, mcp_servers, prompt_recipes,
     tool_playground,
 };
+use crate::app::update::UpdateCheckOutcome;
 use crate::tools::custom::{
     CustomTool, HttpHeader, HttpRequest, ToolKind, ToolList, ToolMode, ToolParameter,
 };
@@ -110,7 +111,10 @@ pub(crate) struct SettingsState {
     pub(crate) playground_running: bool,
     pub(super) playground_cancel: CancellationToken,
     pub(super) playground_generation: u64,
-    pub(crate) update_check: about::UpdateCheck,
+    /// Latest known check outcome, copied from the overlay when the dialog opens.
+    pub(crate) update_check: Option<UpdateCheckOutcome>,
+    /// A manual check is in flight.
+    pub(crate) update_checking: bool,
     pub(crate) auto_check_updates: bool,
 }
 
@@ -169,7 +173,8 @@ impl Default for SettingsState {
             working_mcp: McpList::default(),
             expanded_mcp: None,
             save_feedback: None,
-            update_check: about::UpdateCheck::Idle,
+            update_check: None,
+            update_checking: false,
             auto_check_updates: true,
             playground_tools: Vec::new(),
             playground_selected_index: None,

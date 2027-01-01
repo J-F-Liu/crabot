@@ -1,12 +1,12 @@
 //! Version-check banner for newer GitHub releases.
 
-use gpui_kit::base::h_flex;
+use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div, px,
+    AnyElement, Hsla, IntoElement as _, ParentElement as _, Styled as _, WeakEntity, div, px,
 };
 
 use crate::app::update::{CURRENT_VERSION, UpdateDownloadState, progress_percent};
@@ -19,6 +19,7 @@ use crabot::i18n::Lang;
 pub(crate) fn update_banner(
     latest: &str,
     download_state: &UpdateDownloadState,
+    danger: Hsla,
     lang: Lang,
     root: &WeakEntity<AppView>,
 ) -> AnyElement {
@@ -45,9 +46,13 @@ pub(crate) fn update_banner(
                 Message::Overlay(OverlayEvent::InstallUpdate),
             ))
             .into_any_element(),
-        UpdateDownloadState::Failed => Button::new("update-retry")
+        UpdateDownloadState::Failed(failure) => Button::new("update-retry")
             .small()
             .label(lang.tr("Update Failed"))
+            .accessibility_label(
+                lang.tr("Update failed: {reason}")
+                    .replace("{reason}", lang.tr(failure.label())),
+            )
             .on_click(on_message(
                 root,
                 Message::Overlay(OverlayEvent::InstallUpdate),
@@ -100,6 +105,16 @@ pub(crate) fn update_banner(
             Message::Overlay(OverlayEvent::DismissUpdateBanner),
         ));
 
+    let mut message_col = v_flex().flex_1().min_w_0().child(Label::new(message));
+    if let UpdateDownloadState::Failed(failure) = download_state {
+        message_col = message_col.child(
+            div()
+                .min_w_0()
+                .text_color(danger)
+                .child(lang.tr(failure.label())),
+        );
+    }
+
     div()
         .w_full()
         .p_2()
@@ -108,7 +123,7 @@ pub(crate) fn update_banner(
                 .w_full()
                 .items_center()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(Label::new(message)))
+                .child(message_col)
                 .child(notes_btn)
                 .child(action)
                 .child(dismiss),

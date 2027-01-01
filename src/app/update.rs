@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use semver::Version;
 
 /// Version of the running binary.
@@ -24,36 +25,181 @@ pub(crate) enum UpdateDownloadState {
     InProgress { downloaded: u64, total: Option<u64> },
     /// Ready — button changes to "Restart to Update".
     ReadyToRestart(PathBuf),
-    /// Failed — check stderr for details.
-    Failed,
+    /// Failed; carries the user-visible category.
+    Failed(UpdateFailure),
+}
+
+/// User-visible failure category; technical details stay in logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateFailure {
+    /// Connection to GitHub failed or was interrupted.
+    Network,
+    /// GitHub rejected the request due to rate limiting.
+    RateLimited,
+    /// GitHub returned an unexpected status, redirect, or version.
+    UnexpectedResponse,
+    /// No prebuilt update asset exists for this platform.
+    UnsupportedPlatform,
+    /// Saving, extracting, or installing the update failed.
+    FileSystem,
+    /// The running version is already the latest release.
+    NoNewerVersion,
+    /// Client setup or internal version parsing failed.
+    Unknown,
+}
+
+impl UpdateFailure {
+    /// English source string also serves as the i18n key and log label.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Network => "Network error",
+            Self::RateLimited => "Rate limited by GitHub",
+            Self::UnexpectedResponse => "Unexpected GitHub response",
+            Self::UnsupportedPlatform => "Unsupported platform",
+            Self::FileSystem => "File operation failed",
+            Self::NoNewerVersion => "Already up to date",
+            Self::Unknown => "Unknown error",
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Map an HTTP status to a user-visible failure category.
+fn failure_from_status(status: StatusCode) -> UpdateFailure {
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        UpdateFailure::RateLimited
+    } else {
+        UpdateFailure::UnexpectedResponse
+    }
+}
+
+/// Log the underlying error and return the user-visible failure category.
+fn log_failure(
+    context: &str,
+    error: impl std::fmt::Display,
+    failure: UpdateFailure,
+) -> UpdateFailure {
+    tracing::warn!("{context}: {error}");
+    failure
+}
+
+/// Log an install failure detail and return the file-system category.
+fn install_failed(error: impl std::fmt::Display) -> UpdateFailure {
+    log_failure("install update failed", error, UpdateFailure::FileSystem)
+}
+
+/// Build a failed check outcome, logging the technical detail.
+fn check_failed(
+    context: &str,
+    detail: impl std::fmt::Display,
+    failure: UpdateFailure,
+) -> UpdateCheckOutcome {
+    UpdateCheckOutcome::Failed(log_failure(context, detail, failure))
+}
+
+/// Result of a release check, shared by the banner and the About tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateCheckOutcome {
+    /// The latest release is not newer than the running version.
+    UpToDate,
+    /// A newer version is available.
+    Available(String),
+    /// The check failed; carries the user-visible category.
+    Failed(UpdateFailure),
+}
+
+impl UpdateCheckOutcome {
+    /// Newer version, when one was found.
+    pub(crate) fn available(&self) -> Option<&str> {
+        match self {
+            Self::Available(version) => Some(version),
+            _ => None,
+        }
+    }
 }
 
 /// Query GitHub for the latest stable release of Crabot.
-/// Returns `Some(version)` if a newer version exists, `None` otherwise.
-pub(crate) async fn check_for_updates() -> Option<String> {
-    let client = reqwest::Client::builder()
+pub(crate) async fn check_for_updates() -> UpdateCheckOutcome {
+    let client = match reqwest::Client::builder()
         .user_agent(crabot::app_title())
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?;
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return check_failed(
+                "update check failed: HTTP client error",
+                e,
+                UpdateFailure::Unknown,
+            );
+        }
+    };
     // `/releases/latest` redirects (302) to `/releases/tag/v{version}`.
-    let response = client
-        .get(format!("{RELEASES_URL}/latest"))
-        .send()
-        .await
-        .ok()?;
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)?
-        .to_str()
-        .ok()?;
+    let response = match client.get(format!("{RELEASES_URL}/latest")).send().await {
+        Ok(response) => response,
+        Err(e) => return check_failed("update check failed", e, UpdateFailure::Network),
+    };
+    let status = response.status();
+    if !status.is_redirection() {
+        return check_failed(
+            "update check failed",
+            format_args!("GitHub responded with {status}"),
+            failure_from_status(status),
+        );
+    }
+    let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+        return check_failed(
+            "update check failed",
+            "GitHub redirect has no Location header",
+            UpdateFailure::UnexpectedResponse,
+        );
+    };
+    let location = match location.to_str() {
+        Ok(location) => location,
+        Err(e) => {
+            return check_failed(
+                "update check failed: invalid Location header",
+                e,
+                UpdateFailure::UnexpectedResponse,
+            );
+        }
+    };
+    let latest = match version_from_location(location) {
+        Ok(version) => version,
+        Err(e) => {
+            return check_failed("update check failed", e, UpdateFailure::UnexpectedResponse);
+        }
+    };
+    let Ok(current) = Version::parse(CURRENT_VERSION) else {
+        return check_failed(
+            "update check failed",
+            format_args!("invalid current version: {CURRENT_VERSION}"),
+            UpdateFailure::Unknown,
+        );
+    };
+    if latest > current {
+        UpdateCheckOutcome::Available(latest.to_string())
+    } else {
+        UpdateCheckOutcome::UpToDate
+    }
+}
+
+/// Parse the release version out of a `/releases/tag/v{version}` redirect URL.
+fn version_from_location(location: &str) -> Result<Version, String> {
+    let tag = location
+        .rsplit('/')
+        .next()
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| format!("unexpected redirect from GitHub: {location}"))?;
     // GitHub tags are prefixed with "v" (e.g. "v0.4.2"); strip it before parsing.
-    let tag = location.rsplit('/').next()?;
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    let latest = Version::parse(version).ok()?;
-    let current = Version::parse(CURRENT_VERSION).ok()?;
-    (latest > current).then(|| latest.to_string())
+    Version::parse(version).map_err(|e| format!("invalid release tag '{tag}': {e}"))
 }
 
 /// Compare two semver strings (e.g. "0.4.2" > "0.4.1").
@@ -68,7 +214,7 @@ pub(crate) fn version_gt(a: &str, b: &str) -> bool {
 // ── Self-update helpers ──────────────────────────────────────────
 
 /// Asset file name for the current platform, e.g. "crabot-windows-x86_64.zip".
-fn platform_asset_name() -> Result<String, String> {
+fn platform_asset_name() -> Result<String, UpdateFailure> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let ext = if os == "windows" { "zip" } else { "tar.gz" };
@@ -78,7 +224,10 @@ fn platform_asset_name() -> Result<String, String> {
         | ("linux", "x86_64")
         | ("macos", "x86_64")
         | ("macos", "aarch64") => Ok(format!("crabot-{os}-{arch}.{ext}")),
-        _ => Err(format!("Unsupported platform: {os}-{arch}")),
+        _ => {
+            tracing::warn!("unsupported platform: {os}-{arch}");
+            Err(UpdateFailure::UnsupportedPlatform)
+        }
     }
 }
 
@@ -98,38 +247,56 @@ pub(crate) fn progress_percent(downloaded: u64, total: Option<u64>) -> Option<u3
 /// `on_progress` with `(downloaded_bytes, total_bytes)` per body chunk.
 pub(crate) async fn check_and_download(
     on_progress: impl FnMut(u64, Option<u64>) + Send,
-) -> Result<PathBuf, String> {
-    let version = check_for_updates()
-        .await
-        .ok_or_else(|| "No newer version available".to_string())?;
+) -> Result<PathBuf, UpdateFailure> {
+    let version = match check_for_updates().await {
+        UpdateCheckOutcome::Available(version) => version,
+        UpdateCheckOutcome::UpToDate => return Err(UpdateFailure::NoNewerVersion),
+        UpdateCheckOutcome::Failed(failure) => return Err(failure),
+    };
     download_and_extract(version, on_progress).await
 }
 
 /// Download `version`, extract it to a temp dir, and return the executable path.
-pub(crate) async fn download_and_extract(
+async fn download_and_extract(
     version: String,
     mut on_progress: impl FnMut(u64, Option<u64>) + Send,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, UpdateFailure> {
     tracing::info!(version = %version, "downloading crabot update");
     let asset_name = platform_asset_name()?;
     let url = asset_download_url(&version, &asset_name);
 
     // Stream the body chunk-by-chunk so the UI can report download progress.
-    let mut response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .user_agent(crabot::app_title())
         .timeout(Duration::from_secs(600))
         .build()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            log_failure(
+                "update download failed: HTTP client error",
+                e,
+                UpdateFailure::Unknown,
+            )
+        })?;
+    let mut response = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| log_failure("update download failed", e, UpdateFailure::Network))?
         .error_for_status()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let failure = e
+                .status()
+                .map_or(UpdateFailure::Network, failure_from_status);
+            log_failure("update download failed", e, failure)
+        })?;
     let total = response.content_length();
     let mut downloaded = 0;
     let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(64 * 1024 * 1024) as usize);
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| log_failure("update download failed", e, UpdateFailure::Network))?
+    {
         downloaded += chunk.len() as u64;
         bytes.extend_from_slice(&chunk);
         on_progress(downloaded, total);
@@ -154,10 +321,12 @@ pub(crate) async fn download_and_extract(
         Ok::<_, String>(dir)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| log_failure("update extraction failed", e, UpdateFailure::FileSystem))?
+    .map_err(|e| log_failure("update extraction failed", e, UpdateFailure::FileSystem))?;
 
     // Keep the dir alive: the exe path must stay valid until restart.
-    let exe = find_executable(extract_dir.path())?;
+    let exe = find_executable(extract_dir.path())
+        .map_err(|e| log_failure("update extraction failed", e, UpdateFailure::FileSystem))?;
     *crabot::lock(&EXTRACT_DIR) = Some(extract_dir);
     Ok(exe)
 }
@@ -224,11 +393,9 @@ fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
 /// Install an extracted update: copy every file beside the new exe into the
 /// running exe's directory. The current exe is renamed to `.old` first because
 /// Windows locks it; the next update removes that leftover.
-pub(crate) fn install_update(new_exe: &Path) -> Result<(), String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let target_dir = parent_dir(&current)?;
-    // Companion files sit beside the archive's exe, which marks the package root.
-    let source_dir = parent_dir(new_exe)?;
+pub(crate) fn install_update(new_exe: &Path) -> Result<(), UpdateFailure> {
+    let current = std::env::current_exe().map_err(install_failed)?;
+    let target_dir = parent_dir(&current).map_err(install_failed)?;
 
     let mut backup = current.clone().into_os_string();
     backup.push(".old");
@@ -238,7 +405,9 @@ pub(crate) fn install_update(new_exe: &Path) -> Result<(), String> {
     {
         tracing::warn!(path = %backup.display(), "failed to remove stale backup: {e}");
     }
-    rename_file(&current, &backup)?;
+    // Companion files sit beside the archive's exe, which marks the package root.
+    let source_dir = parent_dir(new_exe).map_err(install_failed)?;
+    rename_file(&current, &backup).map_err(install_failed)?;
 
     let copied = copy_tree(source_dir, target_dir, new_exe)
         .and_then(|count| copy_file(new_exe, &current).map(|()| count));
@@ -261,7 +430,7 @@ pub(crate) fn install_update(new_exe: &Path) -> Result<(), String> {
                     "failed to restore the original executable: {restore}"
                 );
             }
-            Err(e)
+            Err(install_failed(e))
         }
     }
 }

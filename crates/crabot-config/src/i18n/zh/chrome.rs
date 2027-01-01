@@ -49,6 +49,14 @@ pub static TABLE: &[(&str, &str)] = &[
     // ── update.rs ──
     ("Install New Version", "安装新版本"),
     ("Update Failed", "更新失败"),
+    ("Update failed: {reason}", "更新失败：{reason}"),
+    ("Network error", "网络错误"),
+    ("Rate limited by GitHub", "GitHub 请求受限"),
+    ("Unexpected GitHub response", "GitHub 响应异常"),
+    ("Unsupported platform", "不支持当前平台"),
+    ("File operation failed", "文件操作失败"),
+    ("Already up to date", "已是最新版本"),
+    ("Unknown error", "未知错误"),
     ("⏳ Downloading…", "⏳ 下载中…"),
     ("Restart to Update", "重启以更新"),
     (
