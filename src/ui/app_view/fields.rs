@@ -96,7 +96,6 @@ pub(crate) enum SelectKey {
     ModelId,
     ThinkingLevel,
     Preamble,
-    Workspace,
 
     Language,
     ProviderSelect,

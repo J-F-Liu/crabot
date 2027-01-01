@@ -58,6 +58,9 @@ pub fn workspace_display(path: &Path) -> String {
     folder_name(path).unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Label for the picker action that opens the workspace folder dialog.
+pub const NEW_WORKSPACE_LABEL: &str = "📁 Select new...";
+
 /// Picker options for the recent-workspace list.
 pub fn build_workspace_options(recent: &[(PathBuf, bool)]) -> Vec<FilepathEntry> {
     let mut entries: Vec<FilepathEntry> = recent
@@ -81,11 +84,6 @@ pub fn build_workspace_options(recent: &[(PathBuf, bool)]) -> Vec<FilepathEntry>
             e.display = format!("{}/{}", parent_name, e.display);
         }
     }
-
-    entries.push(FilepathEntry {
-        display: "📁 Select new...".to_string(),
-        path: PathBuf::new(),
-    });
 
     entries
 }

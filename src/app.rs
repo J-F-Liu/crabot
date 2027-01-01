@@ -114,9 +114,22 @@ pub(crate) struct PromptWorkspaceState {
     pub(crate) drop_hover_at: Option<Instant>,
     /// Whether the skills multi-select popover is open.
     pub(crate) skills_menu_expanded: bool,
+    /// Whether the workspace picker popover is open.
+    pub(crate) workspace_menu_expanded: bool,
+    /// Keyboard cursor row in the workspace picker; the last row is "Select new...".
+    pub(crate) workspace_menu_cursor: usize,
 }
 
 impl PromptWorkspaceState {
+    /// Whether the prompt-area menu `menu` is currently open.
+    pub(crate) fn is_menu_open(&self, menu: PromptMenu) -> bool {
+        match menu {
+            PromptMenu::Skills => self.skills_menu_expanded,
+            PromptMenu::Recipe => self.recipe_dropdown_expanded,
+            PromptMenu::Workspace => self.workspace_menu_expanded,
+        }
+    }
+
     /// Hide the drag highlight (drop, leave, escape, or window blur).
     pub(crate) fn clear_drop_hover(&mut self) {
         self.drop_hover = false;
@@ -158,6 +171,7 @@ impl PromptWorkspaceState {
 pub(crate) enum PromptMenu {
     Skills,
     Recipe,
+    Workspace,
 }
 
 /// Tool registry, enabled-tool sets.
@@ -531,7 +545,13 @@ pub(crate) enum PromptEvent {
     ToggleExpanded(&'static str),
     /// A freshly built files tree for the expanded preview pane.
     FileTreeReady(String),
-    SelectWorkspace(FilepathEntry),
+    SelectWorkspace(PathBuf),
+    /// Open the folder dialog for a new workspace.
+    PickWorkspace,
+    /// Move the workspace picker's keyboard cursor.
+    NavigateWorkspace(PickerNav),
+    /// Activate the workspace picker's cursor row (a workspace or "Select new...").
+    ConfirmWorkspace,
     WorkspaceDialogResult(Option<PathBuf>),
     SelectPreamble(FilepathEntry),
     /// Preamble options refreshed (e.g. before opening its selector).
@@ -574,9 +594,9 @@ pub(crate) enum ToolEvent {
     McpToolsDiscovered((String, u64, crabot::tools::mcp::DiscoverResult)),
 }
 
-/// Directional selection movement in the open session picker.
+/// Directional selection movement in an open picker.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionNav {
+pub(crate) enum PickerNav {
     Up,
     Down,
     First,
@@ -621,7 +641,7 @@ pub(crate) enum ConversationEvent {
     /// Open the delete confirmation for a dialog.
     RequestDeleteDialog(usize),
     /// Move the open session picker's selection.
-    NavigateSession(SessionNav),
+    NavigateSession(PickerNav),
     ResendSessionHistory,
     /// Clone the viewing session into a new tab.
     CloneSession,
@@ -834,6 +854,8 @@ impl App {
             drop_hover: false,
             drop_hover_at: None,
             skills_menu_expanded: false,
+            workspace_menu_expanded: false,
+            workspace_menu_cursor: 0,
         };
 
         // The first tab starts from the persisted left-pane state.

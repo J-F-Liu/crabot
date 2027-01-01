@@ -1,12 +1,13 @@
 //! Prompt panel views: system-prompt fields and the user-prompt composer,
 //! menus, and files tree.
 
-use std::path::PathBuf;
-
 use crabot::i18n::Lang;
-use crabot::system::{AGENTS_MD, DATE, FilepathEntry, PREAMBLE, SKILLS, WORKSPACE, WORKSPACE_TREE};
+use crabot::system::{
+    AGENTS_MD, DATE, FilepathEntry, NEW_WORKSPACE_LABEL, PREAMBLE, SKILLS, WORKSPACE,
+    WORKSPACE_TREE,
+};
 use crabot::user::{AttachmentKind, WorkMode};
-use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::base::{ElementExt as _, h_flex, v_flex};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -14,17 +15,21 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App as GpuiApp, ClipboardEntry, Div, ElementId, FontWeight,
+    Anchor, AnyElement, App as GpuiApp, ClipboardEntry, Div, ElementId, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TextAlign, WeakEntity, Window, div, px,
 };
 
+use super::WorkspacePickerState;
 use crate::app::{App, Message, PromptEvent, PromptMenu, PromptWorkspaceState};
-use crate::ui::app_view::{AppView, Bindings, FieldKey, SelectKey};
+use crate::ui::app_view::{
+    AppView, Bindings, FieldKey, SelectKey, WorkspaceConfirm, dispatch_menu_open_change,
+};
 use crate::ui::icons;
 use crate::ui::theme::{active_colors, input_background};
 use crate::ui::widgets::{
@@ -32,12 +37,22 @@ use crate::ui::widgets::{
     menu_popover, on_bool_message, on_message,
 };
 
+/// Workspace picker geometry: fixed row height, visible rows, and list padding.
+const WORKSPACE_ROW_HEIGHT: f32 = 28.0;
+const WORKSPACE_VISIBLE_ROWS: usize = 10;
+const WORKSPACE_LIST_PADDING: f32 = 4.0;
+const WORKSPACE_LIST_HEIGHT: f32 =
+    WORKSPACE_ROW_HEIGHT * WORKSPACE_VISIBLE_ROWS as f32 + WORKSPACE_LIST_PADDING * 2.0;
+/// Fallback popup width before the trigger has been measured.
+const WORKSPACE_POPOVER_WIDTH: f32 = 240.0;
+
 /// System-prompt panel: heading plus its toggleable section fields.
 pub(crate) fn system_prompt_section(
     prompt: &PromptWorkspaceState,
     lang: Lang,
     root: &WeakEntity<AppView>,
     bindings: &Bindings,
+    workspace_picker: &WorkspacePickerState,
     cx: &GpuiApp,
 ) -> AnyElement {
     let mut fields = v_flex()
@@ -59,10 +74,11 @@ pub(crate) fn system_prompt_section(
             cx,
         ))
         .child(workspace_field_view(
-            &prompt.workspace,
+            prompt,
             lang,
             root,
-            bindings,
+            workspace_picker,
+            cx,
         ));
     if prompt.agents_md_exists {
         fields = fields.child(agents_md_field_view(&prompt.agents_md, root));
@@ -165,6 +181,196 @@ fn picker_control(key: &SelectKey, bindings: &Bindings) -> AnyElement {
     }
 }
 
+/// Dropdown trigger button shared by the prompt picker popovers.
+fn picker_trigger(id: &'static str, label: impl Into<SharedString>, cx: &GpuiApp) -> Button {
+    Button::new(id)
+        .small()
+        .w_full()
+        .h(px(30.0))
+        .text_size(px(16.0))
+        .bg(input_background(cx))
+        .dropdown_caret(true)
+        .border_1()
+        .border_color(cx.theme().border)
+        .label(label)
+}
+
+/// Content and state of one workspace picker row.
+struct WorkspaceRow {
+    id: ElementId,
+    label: String,
+    checked: bool,
+    highlighted: bool,
+    message: Message,
+}
+
+/// Fixed-height workspace picker row with cursor/current styling.
+fn workspace_row(
+    row: WorkspaceRow,
+    (hover_bg, hover_fg): (Hsla, Hsla),
+    root: &WeakEntity<AppView>,
+) -> AnyElement {
+    h_flex()
+        .id(row.id)
+        .w_full()
+        .min_w_0()
+        .h(px(WORKSPACE_ROW_HEIGHT))
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .text_size(px(14.0))
+        .line_height(gpui_kit::relative(1.25))
+        .cursor_pointer()
+        .when(row.highlighted, |this| {
+            this.bg(hover_bg).text_color(hover_fg)
+        })
+        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .child(div().flex_1().min_w_0().truncate().child(row.label))
+        .child(
+            Icon::new(IconName::Check)
+                .xsmall()
+                .flex_shrink_0()
+                .when(!row.checked, |this| this.invisible()),
+        )
+        .on_click(on_message(root, row.message))
+        .into_any_element()
+}
+
+/// Workspace picker: fixed-height scrolling list plus a pinned "Select new..." footer.
+fn workspace_picker_control(
+    prompt: &PromptWorkspaceState,
+    lang: Lang,
+    root: &WeakEntity<AppView>,
+    picker: &WorkspacePickerState,
+    cx: &GpuiApp,
+) -> AnyElement {
+    let rows = prompt.workspace_rows();
+    let current_row = rows.current_row();
+    let entries = rows.into_entries();
+    let trigger_label = current_row
+        .and_then(|row| entries.get(row))
+        .map(|entry| entry.display.clone())
+        .unwrap_or_else(|| lang.tr("Please select").to_string());
+
+    let colors = active_colors(cx);
+    let hover_bg: Hsla = colors.accent.into();
+    let hover_fg: Hsla = colors.on_accent.into();
+    let border_color = cx.theme().border;
+    let open_root = root.clone();
+    let content_root = root.clone();
+    let action_root = root.clone();
+    let scroll = picker.scroll.clone();
+    let open_scroll = picker.scroll.clone();
+    let content_focus = picker.focus.clone();
+    let trigger_width = picker.trigger_width.clone();
+    let width = trigger_width.get();
+    let popup_width = if width > 0.0 {
+        width
+    } else {
+        WORKSPACE_POPOVER_WIDTH
+    };
+    let cursor = prompt.workspace_menu_cursor;
+
+    let popover = Popover::new("workspace-picker-popover")
+        .anchor(Anchor::TopLeft)
+        .offset(px(1.0))
+        .p(px(0.0))
+        .w(px(popup_width))
+        .open(prompt.workspace_menu_expanded)
+        .track_focus(&picker.focus)
+        .on_open_change(
+            move |is_open: &bool, window: &mut Window, cx: &mut GpuiApp| {
+                if *is_open && let Some(row) = current_row {
+                    open_scroll.scroll_to_item(row);
+                }
+                dispatch_menu_open_change(&open_root, window, cx, PromptMenu::Workspace, *is_open);
+            },
+        )
+        .trigger(picker_trigger(
+            "workspace-picker-trigger",
+            trigger_label,
+            cx,
+        ))
+        .content(move |_, _, _| -> AnyElement {
+            let mut list = v_flex()
+                .id("workspace-popover-list")
+                .w_full()
+                .max_h(px(WORKSPACE_LIST_HEIGHT))
+                .px(px(WORKSPACE_LIST_PADDING))
+                .py(px(WORKSPACE_LIST_PADDING))
+                .overflow_y_scroll()
+                .track_scroll(&scroll);
+            for (index, entry) in entries.iter().enumerate() {
+                list = list.child(workspace_row(
+                    WorkspaceRow {
+                        id: ElementId::from(format!("workspace-option-{index}")),
+                        label: entry.display.clone(),
+                        checked: current_row == Some(index),
+                        highlighted: index == cursor,
+                        message: Message::Prompt(PromptEvent::SelectWorkspace(entry.path.clone())),
+                    },
+                    (hover_bg, hover_fg),
+                    &content_root,
+                ));
+            }
+            let footer = workspace_row(
+                WorkspaceRow {
+                    id: ElementId::from("workspace-select-new"),
+                    label: lang.tr(NEW_WORKSPACE_LABEL).to_string(),
+                    checked: false,
+                    highlighted: cursor >= entries.len(),
+                    message: Message::Prompt(PromptEvent::PickWorkspace),
+                },
+                (hover_bg, hover_fg),
+                &content_root,
+            );
+
+            div()
+                .w_full()
+                .track_focus(&content_focus)
+                .key_context("WorkspacePicker")
+                .on_action({
+                    let action_root = action_root.clone();
+                    move |_: &WorkspaceConfirm, window: &mut Window, cx: &mut GpuiApp| {
+                        dispatch_deferred(
+                            &action_root,
+                            window,
+                            cx,
+                            vec![Message::Prompt(PromptEvent::ConfirmWorkspace)],
+                        );
+                    }
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(list)
+                        .child(Scrollbar::vertical(&scroll).viewport_from_layout()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(border_color)
+                        .p(px(WORKSPACE_LIST_PADDING))
+                        .child(footer),
+                )
+                .into_any_element()
+        })
+        .into_any_element();
+
+    div()
+        .w_full()
+        .on_prepaint(move |bounds, _, _| {
+            trigger_width.set(f32::from(bounds.size.width));
+        })
+        .child(popover)
+        .into_any_element()
+}
+
 pub(crate) fn preamble_picker_view(
     checked: bool,
     lang: Lang,
@@ -225,28 +431,9 @@ pub(crate) fn skills_picker_view(
         .w(px(240.0))
         .open(expanded)
         .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
-            dispatch_deferred(
-                &open_root,
-                window,
-                cx,
-                vec![Message::Prompt(PromptEvent::MenuOpenChanged(
-                    PromptMenu::Skills,
-                    *open,
-                ))],
-            );
+            dispatch_menu_open_change(&open_root, window, cx, PromptMenu::Skills, *open);
         })
-        .trigger(
-            Button::new("skills-trigger")
-                .small()
-                .w_full()
-                .h(px(30.0))
-                .text_size(px(16.0))
-                .bg(input_background(cx))
-                .dropdown_caret(true)
-                .border_1()
-                .border_color(cx.theme().border)
-                .label(summary),
-        )
+        .trigger(picker_trigger("skills-trigger", summary, cx))
         .content(move |_, _, _| -> AnyElement {
             let mut col = v_flex().w_full().gap_1();
             let content_root = content_root.clone();
@@ -283,20 +470,24 @@ pub(crate) fn skills_picker_view(
 }
 
 pub(crate) fn workspace_field_view(
-    field: &(bool, PathBuf),
+    prompt: &PromptWorkspaceState,
     lang: Lang,
     root: &WeakEntity<AppView>,
-    bindings: &Bindings,
+    picker: &WorkspacePickerState,
+    cx: &GpuiApp,
 ) -> AnyElement {
     let label = Checkbox::new("workspace-enable")
         .label(lang.tr(WORKSPACE).to_string())
         .text_size(px(16.0))
         .center_label()
-        .checked(field.0)
+        .checked(prompt.workspace.0)
         .on_change(on_bool_message(root, |v| {
             Message::Prompt(PromptEvent::ToggleEnabled(WORKSPACE, v))
         }));
-    field_row(label, picker_control(&SelectKey::Workspace, bindings))
+    field_row(
+        label,
+        workspace_picker_control(prompt, lang, root, picker, cx),
+    )
 }
 
 pub(crate) fn agents_md_field_view(
@@ -591,15 +782,7 @@ fn recipe_popover_view(
         .w(px(360.0))
         .open(prompt.recipe_dropdown_expanded)
         .on_open_change(move |open: &bool, window: &mut Window, cx: &mut GpuiApp| {
-            dispatch_deferred(
-                &open_root,
-                window,
-                cx,
-                vec![Message::Prompt(PromptEvent::MenuOpenChanged(
-                    PromptMenu::Recipe,
-                    *open,
-                ))],
-            );
+            dispatch_menu_open_change(&open_root, window, cx, PromptMenu::Recipe, *open);
         })
         .trigger(
             Button::new("recipe-trigger")

@@ -11,8 +11,12 @@ use crabot::workspace;
 use crate::app::conversation::{ensure_current_listed, refresh_session_list};
 use crate::app::task::AppTask;
 use crate::app::{
-    App, ConversationEvent, Message, PromptEvent, PromptMenu, PromptOptions, PromptWorkspaceState,
+    App, ConversationEvent, Message, PickerNav, PromptEvent, PromptMenu, PromptOptions,
+    PromptWorkspaceState,
 };
+
+/// Maximum number of workspace paths kept in the recent list.
+const MAX_RECENT_WORKSPACES: usize = 20;
 
 /// File types offered by the attachment picker's text filter.
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -58,20 +62,34 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
                 app.tools.tool_list_state.update(name);
             }
         }
-        PromptEvent::SelectWorkspace(entry) => {
-            if entry.path.as_os_str().is_empty() {
-                return AppTask::perform_window(|window| {
-                    let dialog = rfd::AsyncFileDialog::new().set_parent(window);
-                    async move {
-                        let path = dialog
-                            .pick_folder()
-                            .await
-                            .map(|handle| handle.path().to_path_buf());
-                        Message::Prompt(PromptEvent::WorkspaceDialogResult(path))
-                    }
-                });
+        PromptEvent::SelectWorkspace(path) => return apply_workspace(app, path),
+        PromptEvent::PickWorkspace => {
+            app.prompt.workspace_menu_expanded = false;
+            return pick_workspace_task();
+        }
+        PromptEvent::NavigateWorkspace(nav) => {
+            let rows = app.prompt.workspace_rows();
+            let last = rows.new_row();
+            let current = app.prompt.workspace_menu_cursor.min(last);
+            app.prompt.workspace_menu_cursor = match nav {
+                PickerNav::Up => current.saturating_sub(1),
+                PickerNav::Down => (current + 1).min(last),
+                PickerNav::First => 0,
+                PickerNav::Last => last,
+                // Page keys are not handled by the workspace picker.
+                PickerNav::PageUp(_) | PickerNav::PageDown(_) => current,
+            };
+        }
+        PromptEvent::ConfirmWorkspace => {
+            app.prompt.workspace_menu_expanded = false;
+            let rows = app.prompt.workspace_rows();
+            let cursor = app.prompt.workspace_menu_cursor;
+            if cursor == rows.new_row() {
+                return pick_workspace_task();
             }
-            return apply_workspace(app, entry.path);
+            return rows
+                .path_at(cursor)
+                .map_or_else(AppTask::none, |path| apply_workspace(app, path));
         }
         PromptEvent::WorkspaceDialogResult(Some(path)) => {
             return apply_workspace(app, path);
@@ -94,19 +112,17 @@ pub(crate) fn update(app: &mut App, event: PromptEvent) -> AppTask {
             }
         }
         PromptEvent::MenuOpenChanged(menu, open) => {
-            match menu {
-                PromptMenu::Skills => {
-                    app.prompt.skills_menu_expanded = open;
-                    if open {
-                        refresh_skills_options(app);
-                    }
-                }
-                PromptMenu::Recipe => app.prompt.recipe_dropdown_expanded = open,
-            }
+            app.prompt.skills_menu_expanded = open && menu == PromptMenu::Skills;
+            app.prompt.recipe_dropdown_expanded = open && menu == PromptMenu::Recipe;
+            app.prompt.workspace_menu_expanded = open && menu == PromptMenu::Workspace;
             if open {
                 match menu {
-                    PromptMenu::Skills => app.prompt.recipe_dropdown_expanded = false,
-                    PromptMenu::Recipe => app.prompt.skills_menu_expanded = false,
+                    PromptMenu::Skills => refresh_skills_options(app),
+                    PromptMenu::Recipe => {}
+                    PromptMenu::Workspace => {
+                        app.prompt.workspace_menu_cursor =
+                            app.prompt.workspace_rows().current_row().unwrap_or(0);
+                    }
                 }
             }
         }
@@ -265,6 +281,7 @@ fn refresh_skills_options(app: &mut App) {
 /// outgoing AGENTS.md preference, bump recents, and refresh the tree,
 /// AGENTS.md content and session list.
 pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> AppTask {
+    app.prompt.workspace_menu_expanded = false;
     // Save current workspace preference before switching.
     let cur = &app.prompt.workspace.1;
     if !cur.as_os_str().is_empty() {
@@ -272,12 +289,21 @@ pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> AppTask {
         app.settings.set_recent_workspace_enabled(cur, enabled);
     }
 
-    let preferred = switch_workspace(app, &path);
+    let preferred = app
+        .settings
+        .recent_workspaces
+        .iter()
+        .find_map(|(p, e)| (p == &path).then_some(*e))
+        .unwrap_or(true);
     app.settings.recent_workspaces.retain(|(p, _)| p != &path);
     app.settings
         .recent_workspaces
         .insert(0, (path.clone(), preferred));
-    app.settings.recent_workspaces.truncate(10);
+    app.settings
+        .recent_workspaces
+        .truncate(MAX_RECENT_WORKSPACES);
+    app.prompt.agents_md.0 = preferred;
+    set_workspace_path(app, &path);
     // Persist the recents immediately so a crash cannot lose the switch.
     app.save_settings();
 
@@ -285,18 +311,17 @@ pub(crate) fn apply_workspace(app: &mut App, path: PathBuf) -> AppTask {
     scan_workspace_content(path.clone(), Some(preferred)).chain(session_list_task(app, path, false))
 }
 
-/// Make `path` the current prompt workspace: restore its AGENTS.md preference
-/// (default on) and refresh the picker options. Returns that preference.
-fn switch_workspace(app: &mut App, path: &Path) -> bool {
-    let preferred = app
-        .settings
-        .recent_workspaces
-        .iter()
-        .find_map(|(p, e)| (p == path).then_some(*e))
-        .unwrap_or(true);
-    app.prompt.agents_md.0 = preferred;
-    set_workspace_path(app, path);
-    preferred
+fn pick_workspace_task() -> AppTask {
+    AppTask::perform_window(|window| {
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+        async move {
+            let path = dialog
+                .pick_folder()
+                .await
+                .map(|handle| handle.path().to_path_buf());
+            Message::Prompt(PromptEvent::WorkspaceDialogResult(path))
+        }
+    })
 }
 
 /// Point the pane at `path` and refresh the picker options; no scans.
@@ -348,7 +373,66 @@ pub(crate) fn compose_system_prompt(
     )
 }
 
+/// Rows of the workspace picker: recent workspaces with the current path
+/// prepended when it is not listed.
+pub(crate) struct WorkspaceRows {
+    entries: Vec<FilepathEntry>,
+    current: Option<usize>,
+}
+
+impl WorkspaceRows {
+    pub(crate) fn into_entries(self) -> Vec<FilepathEntry> {
+        self.entries
+    }
+
+    /// Row index of the current workspace, if one is set.
+    pub(crate) fn current_row(&self) -> Option<usize> {
+        self.current
+    }
+
+    /// Row index of the pinned "Select new..." row, which is the last row.
+    pub(crate) fn new_row(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Workspace path at `row`; `None` for the "Select new..." row or an out-of-range row.
+    pub(crate) fn path_at(&self, row: usize) -> Option<PathBuf> {
+        self.entries.get(row).map(|entry| entry.path.clone())
+    }
+}
+
 impl PromptWorkspaceState {
+    /// Recent workspace rows, prepending the current path when it is not listed.
+    pub(crate) fn workspace_rows(&self) -> WorkspaceRows {
+        let current = &self.workspace.1;
+        if current.as_os_str().is_empty() {
+            return WorkspaceRows {
+                entries: self.workspace_options.clone(),
+                current: None,
+            };
+        }
+        if let Some(row) = self
+            .workspace_options
+            .iter()
+            .position(|e| &e.path == current)
+        {
+            return WorkspaceRows {
+                entries: self.workspace_options.clone(),
+                current: Some(row),
+            };
+        }
+        let mut entries = Vec::with_capacity(self.workspace_options.len() + 1);
+        entries.push(FilepathEntry {
+            display: crabot::system::workspace_display(current),
+            path: current.clone(),
+        });
+        entries.extend(self.workspace_options.iter().cloned());
+        WorkspaceRows {
+            entries,
+            current: Some(0),
+        }
+    }
+
     /// Refresh the Date field after a date rollover.
     pub(crate) fn refresh_date(&mut self) {
         let today = crabot::system::current_date();

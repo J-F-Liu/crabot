@@ -313,6 +313,7 @@ impl PromptWorkspaceState {
         // Dropdowns never stay open across tabs.
         self.skills_menu_expanded = false;
         self.recipe_dropdown_expanded = false;
+        self.workspace_menu_expanded = false;
     }
 }
 

@@ -24,7 +24,7 @@ use crate::app::snapshot;
 use crate::app::task::{AppTask, ScrollTarget, UiCommand};
 use crate::app::{
     App, AttachmentPreview, ConversationEvent, DeleteDialogConfirm, DeleteSessionConfirm, Message,
-    PreviewContent, PromptOptions, SessionNav,
+    PickerNav, PreviewContent, PromptOptions,
 };
 use crabot::export;
 
@@ -739,7 +739,7 @@ pub(crate) fn ensure_current_listed(app: &mut App) {
     surface_session_in_list(app, app.conversation.viewing);
 }
 
-fn navigate_session(app: &mut App, nav: SessionNav) -> AppTask {
+fn navigate_session(app: &mut App, nav: PickerNav) -> AppTask {
     // Picking opens a new tab while running, so keys must not navigate then.
     if app.conversation.viewing_is_streaming() {
         return AppTask::none();
@@ -748,12 +748,12 @@ fn navigate_session(app: &mut App, nav: SessionNav) -> AppTask {
     let loading = app.conversation.session_list_loading;
     let current_id = &app.conversation.viewing().session.id;
     let entry = match nav {
-        SessionNav::Up => step_session_entry(entries, loading, current_id, true, 1),
-        SessionNav::Down => step_session_entry(entries, loading, current_id, false, 1),
-        SessionNav::PageUp(rows) => step_session_entry(entries, loading, current_id, true, rows),
-        SessionNav::PageDown(rows) => step_session_entry(entries, loading, current_id, false, rows),
-        SessionNav::First => first_session_entry(entries),
-        SessionNav::Last => last_session_entry(entries),
+        PickerNav::Up => step_session_entry(entries, loading, current_id, true, 1),
+        PickerNav::Down => step_session_entry(entries, loading, current_id, false, 1),
+        PickerNav::PageUp(rows) => step_session_entry(entries, loading, current_id, true, rows),
+        PickerNav::PageDown(rows) => step_session_entry(entries, loading, current_id, false, rows),
+        PickerNav::First => first_session_entry(entries),
+        PickerNav::Last => last_session_entry(entries),
     };
     entry
         .filter(|entry| &entry.id != current_id)

@@ -23,7 +23,8 @@ use crate::app::session_list::picker_session_row;
 use crate::app::settings::types::SettingsEvent;
 use crate::app::task::{self, AppTask, TaskEnv, UiCommand};
 use crate::app::{
-    App, ConversationEvent, LayoutEvent, Message, ModelSettingsEvent, PromptEvent, SessionNav,
+    App, ConversationEvent, LayoutEvent, Message, ModelSettingsEvent, PickerNav, PromptEvent,
+    PromptMenu,
 };
 use crate::ui::notice::NoticeController;
 use crate::ui::panes::center_pane::session_tabs;
@@ -71,6 +72,7 @@ gpui_kit::actions!(
         SessionEnd,
         SessionPageUp,
         SessionPageDown,
+        WorkspaceConfirm,
         EscapeWorkspace,
     ]
 );
@@ -92,6 +94,8 @@ pub(crate) struct AppView {
     pub(crate) session_picker_focus: FocusHandle,
     /// Scroll position of the session picker popover list.
     pub(crate) session_list_scroll: ScrollHandle,
+    /// Focus, scroll, and trigger width state for the workspace picker.
+    pub(crate) workspace_picker: left_pane::WorkspacePickerState,
     resizable_state: Entity<ResizableState>,
     overlays: overlay::OverlayCoordinator,
     pending: VecDeque<Message>,
@@ -158,6 +162,7 @@ impl AppView {
             focus_handle,
             session_picker_focus,
             session_list_scroll: ScrollHandle::default(),
+            workspace_picker: left_pane::WorkspacePickerState::new(cx.focus_handle()),
             resizable_state,
             overlays: overlay::OverlayCoordinator::default(),
             pending: VecDeque::new(),
@@ -233,12 +238,28 @@ impl AppView {
                 }
             },
         );
+        let workspace_picker_focus_out = cx.on_focus_out(
+            &app_view.workspace_picker.focus,
+            window,
+            |this, _, window, cx| {
+                if this.app.prompt.workspace_menu_expanded {
+                    dispatch_menu_open_change(
+                        &this.weak_self,
+                        window,
+                        cx,
+                        PromptMenu::Workspace,
+                        false,
+                    );
+                }
+            },
+        );
         app_view._window_subs = vec![
             bounds_sub,
             activation_sub,
             appearance_sub,
             focus_lost_sub,
             session_picker_focus_out,
+            workspace_picker_focus_out,
         ];
 
         app_view._global_subs = register_global_hooks(cx, main_window_id, &weak_self);
@@ -404,6 +425,18 @@ impl AppView {
         }
     }
 
+    /// Keep the workspace picker's keyboard cursor visible.
+    fn reveal_workspace_cursor_in_picker(&self) {
+        if !self.app.prompt.workspace_menu_expanded {
+            return;
+        }
+        let count = self.app.prompt.workspace_rows().new_row();
+        let cursor = self.app.prompt.workspace_menu_cursor;
+        self.workspace_picker
+            .scroll
+            .scroll_to_item(cursor.min(count.saturating_sub(1)));
+    }
+
     /// Number of session picker rows visible in its viewport.
     fn picker_page_rows(&self) -> usize {
         let scroll = &self.session_list_scroll;
@@ -413,10 +446,10 @@ impl AppView {
             .max(1)
     }
 
-    /// Route a session navigation key to the open picker or the conversation scroll.
+    /// Route a navigation key to the open picker or the conversation scroll.
     fn handle_session_key(
         &mut self,
-        picker_nav: SessionNav,
+        picker_nav: PickerNav,
         scroll: LayoutEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -426,6 +459,15 @@ impl AppView {
         }
         if window.focused_input(cx).is_some() {
             cx.propagate();
+            return;
+        }
+        if self.app.prompt.workspace_menu_expanded {
+            self.dispatch_batch(
+                vec![Message::Prompt(PromptEvent::NavigateWorkspace(picker_nav))],
+                window,
+                cx,
+            );
+            self.reveal_workspace_cursor_in_picker();
             return;
         }
         if !self.app.conversation.session_menu_open {
@@ -786,31 +828,31 @@ impl AppView {
             el,
             SessionUp,
             LayoutEvent::ScrollBy(-SCROLL_STEP),
-            |_: &AppView| SessionNav::Up
+            |_: &AppView| PickerNav::Up
         );
         let el = session_key_handler!(
             el,
             SessionDown,
             LayoutEvent::ScrollBy(SCROLL_STEP),
-            |_: &AppView| SessionNav::Down
+            |_: &AppView| PickerNav::Down
         );
         let el = session_key_handler!(el, SessionHome, LayoutEvent::ScrollToHome, |_: &AppView| {
-            SessionNav::First
+            PickerNav::First
         });
         let el = session_key_handler!(el, SessionEnd, LayoutEvent::ScrollToEnd, |_: &AppView| {
-            SessionNav::Last
+            PickerNav::Last
         });
         let el = session_key_handler!(
             el,
             SessionPageUp,
             LayoutEvent::ScrollPageUp,
-            |this: &AppView| SessionNav::PageUp(this.picker_page_rows())
+            |this: &AppView| PickerNav::PageUp(this.picker_page_rows())
         );
         let el = session_key_handler!(
             el,
             SessionPageDown,
             LayoutEvent::ScrollPageDown,
-            |this: &AppView| SessionNav::PageDown(this.picker_page_rows())
+            |this: &AppView| PickerNav::PageDown(this.picker_page_rows())
         );
 
         el.on_action(cx.listener(|this, _: &EscapeWorkspace, window, cx| {
@@ -879,8 +921,11 @@ impl Render for AppView {
                         let left_content = div().size_full().child(left_pane::left_pane_view(
                             &self.app,
                             &self.bindings,
-                            &self.session_list_scroll,
-                            &self.session_picker_focus,
+                            left_pane::LeftPanePickers {
+                                session_scroll: &self.session_list_scroll,
+                                session_focus: &self.session_picker_focus,
+                                workspace: &self.workspace_picker,
+                            },
                             &self.weak_self,
                             window,
                             cx,
@@ -1147,6 +1192,28 @@ fn register_global_hooks(
     vec![quit_sub, closed_sub]
 }
 
+/// Dispatch a menu open-state change only if the domain state still differs.
+pub(crate) fn dispatch_menu_open_change(
+    root: &WeakEntity<AppView>,
+    window: &mut Window,
+    cx: &mut GpuiApp,
+    menu: PromptMenu,
+    open: bool,
+) {
+    let root = root.clone();
+    window.defer(cx, move |window, cx| {
+        let _ = root.update(cx, |view, vcx| {
+            if view.app.prompt.is_menu_open(menu) != open {
+                view.dispatch_batch(
+                    vec![Message::Prompt(PromptEvent::MenuOpenChanged(menu, open))],
+                    window,
+                    vcx,
+                );
+            }
+        });
+    });
+}
+
 /// Bind root `Workspace` key bindings after `gpui_kit::init`.
 pub(crate) fn bind_workspace_keys(cx: &mut GpuiApp) {
     let is_mac = cx.platform_info().is_mac();
@@ -1185,6 +1252,7 @@ pub(crate) fn bind_workspace_keys(cx: &mut GpuiApp) {
         KeyBinding::new("end", SessionEnd, ctx),
         KeyBinding::new("pageup", SessionPageUp, ctx),
         KeyBinding::new("pagedown", SessionPageDown, ctx),
+        KeyBinding::new("enter", WorkspaceConfirm, Some("WorkspacePicker")),
         KeyBinding::new("escape", EscapeWorkspace, ctx),
     ];
     cx.bind_keys(bindings);

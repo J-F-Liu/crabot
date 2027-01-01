@@ -5,6 +5,9 @@ pub mod prompt;
 pub mod session_list;
 pub mod tool_list;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::base::v_flex;
 use gpui_kit::{
     AnyElement, App as GpuiApp, FocusHandle, InteractiveElement as _, IntoElement as _,
@@ -19,11 +22,34 @@ use self::tool_list::tool_list_view;
 use crate::app::App;
 use crate::ui::app_view::{AppView, Bindings};
 
+/// Persistent workspace picker state owned by `AppView`.
+pub(crate) struct WorkspacePickerState {
+    pub(crate) focus: FocusHandle,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) trigger_width: Rc<Cell<f32>>,
+}
+
+impl WorkspacePickerState {
+    pub(crate) fn new(focus: FocusHandle) -> Self {
+        Self {
+            focus,
+            scroll: ScrollHandle::default(),
+            trigger_width: Rc::new(Cell::new(0.0)),
+        }
+    }
+}
+
+/// Persistent picker handles owned by `AppView`.
+pub(crate) struct LeftPanePickers<'a> {
+    pub(crate) session_scroll: &'a ScrollHandle,
+    pub(crate) session_focus: &'a FocusHandle,
+    pub(crate) workspace: &'a WorkspacePickerState,
+}
+
 pub(crate) fn left_pane_view(
     app: &App,
     bindings: &Bindings,
-    session_list_scroll: &ScrollHandle,
-    session_picker_focus: &FocusHandle,
+    pickers: LeftPanePickers<'_>,
     root: &WeakEntity<AppView>,
     window: &mut Window,
     cx: &mut GpuiApp,
@@ -51,7 +77,14 @@ pub(crate) fn left_pane_view(
         .gap_2()
         .px_3()
         .py_1()
-        .child(system_prompt_section(prompt, lang, root, bindings, cx))
+        .child(system_prompt_section(
+            prompt,
+            lang,
+            root,
+            bindings,
+            pickers.workspace,
+            cx,
+        ))
         .child(session_picker_view(
             SessionPickerParams {
                 entries: &conversation.session_list,
@@ -59,8 +92,8 @@ pub(crate) fn left_pane_view(
                 loading: conversation.session_list_loading,
                 open: conversation.session_menu_open,
                 lang,
-                scroll_handle: session_list_scroll,
-                picker_focus: session_picker_focus,
+                scroll_handle: pickers.session_scroll,
+                picker_focus: pickers.session_focus,
             },
             root,
             cx,

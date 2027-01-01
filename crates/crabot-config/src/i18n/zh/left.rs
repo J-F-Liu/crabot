@@ -76,7 +76,8 @@ pub static TABLE: &[(&str, &str)] = &[
     ("tool listing failed", "工具列表失败"),
     ("no tools", "无工具"),
     ("timed out", "超时"),
-    // ── workspace picker pseudo-entry (prompt.rs) ──
+    // ── workspace picker (prompt.rs) ──
+    ("Please select", "请选择"),
     ("📁 Select new...", "📁 选择新文件夹…"),
     // ── prompt controls ──
     ("Refresh", "刷新"),
