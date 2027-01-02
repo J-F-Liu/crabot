@@ -30,6 +30,7 @@ mod overlay;
 pub(crate) mod prompt;
 pub(crate) mod prompt_options;
 pub(crate) mod search;
+pub(crate) mod session_config;
 pub(crate) mod session_list;
 pub(crate) mod session_state;
 pub(crate) mod session_tab;

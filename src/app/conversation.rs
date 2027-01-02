@@ -841,6 +841,11 @@ fn continue_renew_spawn(app: &mut App, spawn: SuccessorSpawn) -> AppTask {
     let options = successor_options(app, parent_pos, &spawn);
     let new_task = new_session(app, options, parent_id);
     let tab_pos = app.conversation.viewing;
+    // Renew continues the same session: carry over a client-provided system prompt.
+    if let Some(parent) = parent_pos.and_then(|pos| app.conversation.session_tabs.get(pos)) {
+        let system_prompt = parent.session.system_prompt.clone();
+        app.conversation.session_tabs[tab_pos].session.system_prompt = system_prompt;
+    }
     let SpawnKind::Renew { mode } = &spawn.kind else {
         return AppTask::none();
     };
@@ -1635,7 +1640,12 @@ fn start_dialog(
     // Needs `&app`, so build it before re-borrowing the tab below.
     let system_prompt = match system_prompt_override {
         Some(override_prompt) => override_prompt,
-        None => super::prompt::build_system_prompt(&app.prompt, options, &app.tools.tool_registry),
+        None => {
+            let client = &app.conversation.session_tabs[tab_pos].session.system_prompt;
+            crabot::prompt::resolve_system_prompt(client.as_ref(), || {
+                super::prompt::build_system_prompt(&app.prompt, options, &app.tools.tool_registry)
+            })
+        }
     };
 
     // A new run on this tab supersedes earlier undecided confirmations (implicit "No").

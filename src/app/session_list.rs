@@ -9,6 +9,8 @@ use crabot::session::{
 };
 use serde::Deserialize;
 
+use crate::app::App;
+
 /// Translation keys for load-earlier rows.
 pub(crate) const LOAD_EARLIER_LABEL: &str = "Load earlier…";
 pub(crate) const LOADING_LABEL: &str = "Loading…";
@@ -310,6 +312,42 @@ pub(crate) fn relabel_actions(entries: &mut [SessionEntry], lang: Lang) {
             _ => {}
         }
     }
+}
+
+/// Where a session id resolves to: an open tab or a saved session file.
+pub(crate) enum SessionRef {
+    Tab(usize),
+    File(PathBuf),
+}
+
+/// Position of the open tab for `session_id`.
+pub(crate) fn tab_pos_for_session(app: &App, session_id: &str) -> Option<usize> {
+    app.conversation
+        .session_tabs
+        .iter()
+        .position(|tab| tab.session.id == session_id)
+}
+
+/// Resolve a session id to an open tab, else a saved file in `cwd` or a known workspace.
+pub(crate) fn locate_session(app: &App, session_id: &str, cwd: &Path) -> Option<SessionRef> {
+    if let Some(pos) = tab_pos_for_session(app, session_id) {
+        return Some(SessionRef::Tab(pos));
+    }
+    let mut workspaces: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    for path in std::iter::once(&app.prompt.workspace.1)
+        .chain(
+            app.conversation
+                .session_tabs
+                .iter()
+                .map(|tab| &tab.session.workspace),
+        )
+        .chain(app.settings.recent_workspaces.iter().map(|(path, _)| path))
+    {
+        if !path.as_os_str().is_empty() && !workspaces.contains(path) {
+            workspaces.push(path.clone());
+        }
+    }
+    crabot::session::find_session_file(&workspaces, session_id).map(SessionRef::File)
 }
 
 /// Insert an entry into its year-month group, creating the group in order if missing.

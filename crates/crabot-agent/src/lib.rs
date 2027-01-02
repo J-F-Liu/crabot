@@ -9,6 +9,7 @@
 #![warn(clippy::significant_drop_in_scrutinee)]
 
 pub mod chat;
+pub mod config_options;
 pub mod event;
 #[cfg(feature = "export")]
 pub mod export;

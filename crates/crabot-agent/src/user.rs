@@ -46,13 +46,18 @@ impl WorkMode {
         self.name.eq_ignore_ascii_case("review")
     }
 
-    /// The default mode (the one named `"Code"`, or the first mode).
-    pub fn default_mode() -> WorkMode {
+    /// Look up a work mode by name (case-insensitive).
+    pub fn find(name: &str) -> Option<WorkMode> {
         WorkMode::all()
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case("code"))
-            .or_else(|| WorkMode::all().first())
+            .find(|m| m.name.eq_ignore_ascii_case(name))
             .copied()
+    }
+
+    /// The default mode (the one named `"Code"`, or the first mode).
+    pub fn default_mode() -> WorkMode {
+        Self::find("code")
+            .or_else(|| WorkMode::all().first().copied())
             .unwrap_or(WorkMode {
                 name: ArrayString::from("Code").unwrap(),
             })
@@ -62,11 +67,7 @@ impl WorkMode {
 impl From<&str> for WorkMode {
     /// Look up a work mode by name (case-insensitive).
     fn from(name: &str) -> Self {
-        WorkMode::all()
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name))
-            .copied()
-            .unwrap_or_else(WorkMode::default_mode)
+        WorkMode::find(name).unwrap_or_else(WorkMode::default_mode)
     }
 }
 

@@ -3,11 +3,9 @@
 use std::collections::HashSet;
 
 use crabot::model::{
-    Model, ModelChoice, ModelConfig, ModelList, THINKING_NONE, clamp_thinking_level,
+    Model, ModelChoice, ModelConfig, ModelList, THINKING_DEFAULT, THINKING_NONE,
+    clamp_thinking_level, thinking_choice, thinking_choices,
 };
-
-/// Pick-list value keeping thinking on for a model that offers no levels.
-pub(crate) const THINKING_DEFAULT: &str = "default";
 
 /// Multi tab state: `active` is view-only, `checked` is global.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,27 +37,19 @@ impl MultiModelState {
 
     /// Drop unavailable selections and deactivate when fewer than two sources remain.
     pub(crate) fn prune(&mut self, models: &ModelList) {
-        self.checked.retain(|label| {
-            models
-                .models
-                .get(label)
-                .is_some_and(|cfg| is_multi_source(models, cfg))
-        });
+        self.checked.retain(|label| models.is_usable_label(label));
         if !multi_tab_visible(models) {
             self.active = false;
         }
     }
 }
 
-fn is_multi_source(models: &ModelList, cfg: &ModelConfig) -> bool {
-    !cfg.is_empty() && models.get_model(cfg).is_some()
-}
-
 pub(crate) fn multi_sources(models: &ModelList) -> impl Iterator<Item = (&str, &ModelConfig)> {
     models
         .models
         .iter()
-        .filter_map(|(label, cfg)| is_multi_source(models, cfg).then_some((label.as_str(), cfg)))
+        .filter(|(_, cfg)| models.is_usable(cfg))
+        .map(|(label, cfg)| (label.as_str(), cfg))
 }
 
 /// Whether at least two model-config tabs have a selectable model.
@@ -100,11 +90,7 @@ pub(crate) fn update(
         Event::ToggleMultiModel(label, enabled) => {
             if !enabled {
                 multi.checked.remove(&label);
-            } else if provided_models
-                .models
-                .get(&label)
-                .is_some_and(|cfg| is_multi_source(provided_models, cfg))
-            {
+            } else if provided_models.is_usable_label(&label) {
                 multi.checked.insert(label);
             }
         }
@@ -193,39 +179,17 @@ fn sync_preset(models: &mut ModelList, choice: &ModelChoice) -> bool {
 
 /// Pick-list entries and current value for the thinking row: `none` is off, a
 /// level keeps thinking on, `default` is on for a model without levels.
-pub(crate) fn thinking_picker<'a>(
-    config: Option<&'a ModelConfig>,
-    model: Option<&'a Model>,
-) -> (Vec<&'a str>, &'a str) {
-    let mut options = vec![THINKING_NONE];
-    if let Some(m) = model.filter(|m| m.thinking) {
-        let levels: Vec<&str> = m
-            .thinking_levels
-            .iter()
-            .map(String::as_str)
-            .filter(|level| *level != THINKING_NONE)
-            .collect();
-        if levels.is_empty() {
-            options.push(THINKING_DEFAULT);
-        } else {
-            options.extend(levels);
-        }
-    }
-
-    (options, thinking_level_label(config, model))
+pub(crate) fn thinking_picker(
+    config: Option<&ModelConfig>,
+    model: Option<&Model>,
+) -> (Vec<String>, String) {
+    (thinking_choices(model), thinking_level_label(config, model))
 }
 
 /// Display string for a tab's current thinking setting, matching [`thinking_picker`].
-pub(crate) fn thinking_level_label<'a>(
-    config: Option<&'a ModelConfig>,
-    model: Option<&Model>,
-) -> &'a str {
-    if !model.is_some_and(|m| m.thinking) {
-        return THINKING_NONE;
-    }
-    match config.map(|cfg| cfg.thinking_level.as_str()) {
-        Some("") => THINKING_DEFAULT,
-        Some(level) => level,
-        None => THINKING_NONE,
-    }
+pub(crate) fn thinking_level_label(config: Option<&ModelConfig>, model: Option<&Model>) -> String {
+    thinking_choice(
+        config.map_or(THINKING_NONE, |cfg| cfg.thinking_level.as_str()),
+        model,
+    )
 }

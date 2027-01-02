@@ -105,17 +105,7 @@ impl PromptOptions {
         agents_md: &str,
     ) -> Self {
         let recorded = session.options.clone().unwrap_or_default();
-        let selected_model = if models.models.contains_key(&recorded.model) {
-            recorded.model.clone()
-        } else if let Some(label) = session
-            .model
-            .as_ref()
-            .and_then(|model| models.find_label(model))
-        {
-            label
-        } else {
-            models.ensure_valid_label(&recorded.model)
-        };
+        let selected_model = recorded.model_label(models, session.model.as_ref());
         let model = recorded.model_choice(models, &selected_model);
         let enabled_tools: HashSet<String> = if session.options.is_some() {
             recorded.enabled_tools.into_iter().collect()
@@ -172,6 +162,14 @@ impl PromptOptions {
     /// Drop tools that task sub-agents must not call.
     pub(crate) fn drop_task_filtered_tools(&mut self) {
         self.enabled_tools.remove("renew");
+    }
+
+    /// Copy model choice and work mode from a recorded snapshot.
+    pub(crate) fn apply_control_options(&mut self, recorded: &SessionOptions, models: &ModelList) {
+        let label = recorded.model_label(models, None);
+        self.model = recorded.model_choice(models, &label);
+        self.workmode = WorkMode::from(recorded.workmode.as_str());
+        self.workmode_enabled = recorded.workmode_enabled;
     }
 
     /// A listed server is on iff one of its tools is checked.
@@ -255,6 +253,20 @@ impl App {
         }
     }
 
+    /// Persist `options` on the tab at `pos` and mirror client controls to the live pane.
+    pub(crate) fn write_tab_options(&mut self, pos: usize, options: &PromptOptions) {
+        let tab = &mut self.conversation.session_tabs[pos];
+        tab.session.options = Some(options.to_session_options());
+        // Keep `tab_model_config` (ACP prompts, pending dispatches, resends) in sync.
+        tab.session.model = options.model.resolve(&self.models);
+        if tab.session.save_path().is_some_and(|path| path.is_file()) {
+            let _ = tab.session.save();
+        }
+        if pos == self.conversation.viewing {
+            self.prompt.restore_controls(options);
+        }
+    }
+
     /// Make `pos` the viewing tab and restore its session's options.
     pub(crate) fn set_viewing(&mut self, pos: usize) -> AppTask {
         self.conversation.viewing = pos;
@@ -293,9 +305,16 @@ impl App {
 }
 
 impl PromptWorkspaceState {
+    /// Update only the client-controllable fields (model, work mode).
+    pub(crate) fn restore_controls(&mut self, options: &PromptOptions) {
+        self.model.clone_from(&options.model);
+        self.workmode = options.workmode;
+        self.workmode_enabled = options.workmode_enabled;
+    }
+
     /// Load the per-session components and toggles from `options`.
     fn restore(&mut self, options: &PromptOptions) {
-        self.model.clone_from(&options.model);
+        self.restore_controls(options);
         self.selected_preamble
             .clone_from(&options.selected_preamble);
         self.preamble_enabled = options.preamble_enabled;
@@ -306,8 +325,6 @@ impl PromptWorkspaceState {
         self.agents_md = (options.agents_md_enabled, options.agents_md.clone());
         self.date.0 = options.date_enabled;
         self.files.enabled = options.files_enabled;
-        self.workmode = options.workmode;
-        self.workmode_enabled = options.workmode_enabled;
         // Multi is a view mode, not session state; the checked set stays global.
         self.multi_model.active = false;
         // Dropdowns never stay open across tabs.

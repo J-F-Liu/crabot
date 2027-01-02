@@ -69,6 +69,18 @@ impl ModelList {
             .find(|model| model.id == config.model_id)
     }
 
+    /// Whether `config` selects an existing provider/model.
+    pub fn is_usable(&self, config: &ModelConfig) -> bool {
+        !config.is_empty() && self.get_model(config).is_some()
+    }
+
+    /// Whether `label` names a configured model that still resolves.
+    pub fn is_usable_label(&self, label: &str) -> bool {
+        self.models
+            .get(label)
+            .is_some_and(|config| self.is_usable(config))
+    }
+
     pub fn get_model_info(&self, config: &ModelConfig) -> Option<ModelInfo> {
         let provider = self.providers.get(&config.provider_id)?;
         let model = provider.models.iter().find(|m| m.id == config.model_id)?;
@@ -163,6 +175,8 @@ impl PartialEq for Model {
 
 /// Thinking picker value that disables thinking.
 pub const THINKING_NONE: &str = "none";
+/// Thinking-level choice keeping thinking on for a model that offers no levels.
+pub const THINKING_DEFAULT: &str = "default";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -214,6 +228,53 @@ pub fn clamp_thinking_level(level: &str, model: &Model) -> String {
     } else {
         String::new()
     }
+}
+
+/// Selectable thinking-level choice ids for `model`: `none` always, then its
+/// levels, or `default` for a thinking model without explicit levels.
+pub fn thinking_choices(model: Option<&Model>) -> Vec<String> {
+    let mut choices = vec![THINKING_NONE.to_string()];
+    if let Some(model) = model.filter(|model| model.thinking) {
+        if model.thinking_levels.is_empty() {
+            choices.push(THINKING_DEFAULT.to_string());
+        } else {
+            choices.extend(
+                model
+                    .thinking_levels
+                    .iter()
+                    .filter(|level| *level != THINKING_NONE)
+                    .cloned(),
+            );
+        }
+    }
+    choices
+}
+
+/// Choice id matching the stored `thinking_level`, clamped to what `model` offers.
+pub fn thinking_choice(thinking_level: &str, model: Option<&Model>) -> String {
+    let Some(model) = model.filter(|model| model.thinking) else {
+        return THINKING_NONE.to_string();
+    };
+    let level = clamp_thinking_level(thinking_level, model);
+    if level == THINKING_NONE {
+        THINKING_NONE.to_string()
+    } else if level.is_empty() {
+        THINKING_DEFAULT.to_string()
+    } else {
+        level
+    }
+}
+
+/// Stored `thinking_level` for a choice id; `None` when `model` does not offer it.
+pub fn thinking_level_for_choice(choice: &str, model: Option<&Model>) -> Option<String> {
+    if !thinking_choices(model).iter().any(|item| item == choice) {
+        return None;
+    }
+    Some(if choice == THINKING_DEFAULT {
+        String::new()
+    } else {
+        choice.to_string()
+    })
 }
 
 /// Model-config label plus per-session request overrides.

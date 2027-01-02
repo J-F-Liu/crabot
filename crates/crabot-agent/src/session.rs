@@ -15,6 +15,7 @@ use crate::chat::{
     is_enveloped_error, strip_error_envelope,
 };
 use crate::model::{Currency, ModelChoice, ModelConfig, ModelList, TokenAmount, currency_symbol};
+use crate::prompt::SystemPromptSpec;
 use crate::search;
 use crate::tools::ask::{ask_question, is_ask_failure};
 use crate::tools::todo::TodoItem;
@@ -101,6 +102,17 @@ impl SessionOptions {
     pub fn model_choice(&self, models: &ModelList, label: &str) -> ModelChoice {
         ModelChoice::new(models, label, self.thinking_level.clone(), self.strict_mode)
     }
+
+    /// Model label, falling back to `recorded` config or a configured label when stale.
+    pub fn model_label(&self, models: &ModelList, recorded: Option<&ModelConfig>) -> String {
+        if models.models.contains_key(&self.model) {
+            self.model.clone()
+        } else if let Some(label) = recorded.and_then(|model| models.find_label(model)) {
+            label
+        } else {
+            models.ensure_valid_label(&self.model)
+        }
+    }
 }
 
 /// One self-contained line in a `{id}.jsonl` session file.
@@ -117,6 +129,9 @@ pub enum SessionRecord {
         /// Prompt options from the last dialog sent to the LLM; `None` before the first send.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<Box<SessionOptions>>,
+        /// Client-provided system instructions (ACP `systemPrompt`), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<SystemPromptSpec>,
         #[serde(default, with = "local_datetime")]
         created_at: DateTime<Local>,
     },
@@ -230,12 +245,16 @@ pub struct Session {
     pub id: String,
     /// Parent session id — set by `renew`/`task` spawns, empty for user tabs.
     pub parent: String,
+    /// Title fixed at creation time; sessions are never renamed.
     pub title: String,
     pub model: Option<ModelConfig>,
     pub workspace: PathBuf,
     /// Left-pane options (last sent, or initial options before the first send).
     #[serde(skip)]
     pub options: Option<SessionOptions>,
+    /// Client-provided system instructions (ACP `systemPrompt`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<SystemPromptSpec>,
     /// Timestamped messages in the order sent to and received from the LLM.
     history: Vec<HistoryEntry>,
     /// Notice turns (warnings) shown between messages but never sent to the LLM.
@@ -713,6 +732,7 @@ impl Session {
             model: None,
             workspace: PathBuf::new(),
             options: None,
+            system_prompt: None,
             history: Vec::new(),
             notices: Vec::new(),
             persisted_notices: 0,
@@ -1514,6 +1534,7 @@ impl Session {
                     workspace,
                     created_at,
                     options,
+                    system_prompt,
                 }) => {
                     saw_meta = true;
                     session.id = id;
@@ -1523,6 +1544,7 @@ impl Session {
                     session.workspace = workspace;
                     session.created_at = created_at;
                     session.options = options.map(|options| *options);
+                    session.system_prompt = system_prompt;
                 }
                 Ok(SessionRecord::Message { message, timestamp }) => {
                     session.history.push(HistoryEntry { message, timestamp });
@@ -1747,6 +1769,7 @@ impl Session {
             workspace: self.workspace.clone(),
             created_at: self.created_at,
             options: self.options.clone().map(Box::new),
+            system_prompt: self.system_prompt.clone(),
         }
     }
 }
@@ -1894,6 +1917,87 @@ pub fn recent_months(count: usize) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Locate a saved session file by id in the first matching workspace.
+/// Rejects ids outside ascii alphanumerics, `-`, and `_` to prevent path escape.
+pub fn find_session_file(workspaces: &[PathBuf], id: &str) -> Option<PathBuf> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let month = year_month_from_id(id);
+    workspaces.iter().find_map(|workspace| {
+        let path = sessions_dir(workspace)
+            .join(&month)
+            .join(format!("{id}.jsonl"));
+        path.is_file().then_some(path)
+    })
+}
+
+/// Header fields of a saved session, read without loading its history.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMeta {
+    pub id: String,
+    pub model: Option<ModelConfig>,
+    pub workspace: PathBuf,
+    pub options: Option<SessionOptions>,
+}
+
+/// Read the latest `Meta` record without parsing message lines.
+/// Mirrors [`Session::load`] for id, model, options, and workspace.
+pub fn read_session_meta(path: &Path) -> Result<SessionMeta, String> {
+    if !is_jsonl(path) {
+        return Err(format!("Not a session JSONL file: {}", path.display()));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Failed to open session file: {e}"))?;
+    let mut meta = SessionMeta::default();
+    let mut saw_meta = false;
+    for (line_no, line) in BufReader::new(file).lines().enumerate() {
+        let line =
+            line.map_err(|e| format!("Failed to read session file at line {}: {e}", line_no + 1))?;
+        if !line.contains(r#""type":"meta""#) {
+            continue;
+        }
+        match serde_json::from_str::<SessionRecord>(&line) {
+            Ok(SessionRecord::Meta {
+                id,
+                model,
+                workspace,
+                options,
+                ..
+            }) => {
+                saw_meta = true;
+                meta = SessionMeta {
+                    id,
+                    model,
+                    workspace,
+                    options: options.map(|options| *options),
+                };
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                "Skipping unparseable line {} in {}: {e}",
+                line_no + 1,
+                path.display()
+            ),
+        }
+    }
+    if !saw_meta {
+        meta.id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+    }
+    if let Some(workspace) = workspace_from_path(path) {
+        meta.workspace = workspace;
+    }
+    Ok(meta)
 }
 
 /// Whether `name` is a `YYYY-MM` month directory name.

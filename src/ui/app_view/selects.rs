@@ -69,9 +69,9 @@ pub(crate) fn select_spec(key: &SelectKey, app: &App) -> (Vec<SelectOption>, Opt
             let (levels, selected) = thinking_picker(cfg.as_ref(), model);
             let opts = levels
                 .into_iter()
-                .map(|l| SelectOption::new(l, l))
+                .map(|l| SelectOption::new(l.as_str(), l.as_str()))
                 .collect();
-            (opts, Some(selected.to_string()))
+            (opts, Some(selected))
         }
         SelectKey::Preamble => {
             let opts = app

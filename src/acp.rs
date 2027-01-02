@@ -16,9 +16,9 @@
 //!   `Content`/terminal event out to every feed registered for that session.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::app::task::AppTask;
@@ -26,8 +26,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification, ContentBlock,
     ContentChunk, InitializeRequest, InitializeResponse, MessageId, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
-    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities, SessionId,
+    SessionNotification, SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse,
+    SessionSystemPromptCapabilities, SessionSystemPromptModeCapabilities,
+    SessionSystemPromptOverrideCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    SystemPrompt as AcpSystemPrompt, SystemPromptMode as AcpSystemPromptMode,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, Handled, Stdio};
 use agent_client_protocol_http::AcpHttpServer;
@@ -38,10 +42,17 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::conversation;
+use crate::app::session_config as session_controls;
+use crate::app::session_config::{ControlReply, OptionsQuery, SessionControlError};
+use crate::app::session_list::tab_pos_for_session;
 use crate::app::{App, Message};
+use crabot::config_options::ConfigOptionView;
 use crabot::event::AgentEvent;
 use crabot::lock;
+use crabot::prompt::SystemPromptSpec;
 use crabot::user::UserPrompt;
+
+mod session_config;
 
 // ── Bridge state (handler thread ↔ UI thread) ─────────────────────
 
@@ -49,7 +60,9 @@ use crabot::user::UserPrompt;
 enum AcpCommand {
     NewSession {
         cwd: PathBuf,
-        reply: oneshot::Sender<Result<String, String>>,
+        system_prompt: Option<SystemPromptSpec>,
+        config_options: Vec<(String, String)>,
+        reply: ControlReply<NewSessionReply>,
     },
     Prompt {
         session_id: String,
@@ -59,6 +72,52 @@ enum AcpCommand {
     Cancel {
         session_id: String,
     },
+    SetConfigOption {
+        session_id: String,
+        config_id: String,
+        value: String,
+        reply: ControlReply<Vec<ConfigOptionView>>,
+    },
+    QueryOptions {
+        session_id: Option<String>,
+        cwd: PathBuf,
+        reply: ControlReply<Vec<ConfigOptionView>>,
+    },
+}
+
+/// Reply payload for `session/new`.
+struct NewSessionReply {
+    session_id: String,
+    config_options: Vec<ConfigOptionView>,
+}
+
+/// Session ids created by this ACP connection; guards cross-connection access.
+#[derive(Clone, Default)]
+struct ConnectionSessions(Arc<Mutex<HashSet<String>>>);
+
+impl ConnectionSessions {
+    fn insert(&self, session_id: &str) {
+        lock(&self.0).insert(session_id.to_string());
+    }
+
+    fn contains(&self, session_id: &str) -> bool {
+        lock(&self.0).contains(session_id)
+    }
+}
+
+/// Build the protocol's unknown-session error (`-32002` + `data.sessionId`).
+fn session_not_found(session_id: &str) -> Error {
+    agent_client_protocol::v1::schema::Error::session_not_found(session_id.to_string()).into()
+}
+
+impl From<SessionControlError> for Error {
+    fn from(error: SessionControlError) -> Self {
+        match error {
+            SessionControlError::NotFound(id) => session_not_found(&id),
+            SessionControlError::InvalidParams(message) => Error::invalid_params().data(message),
+            SessionControlError::Internal(message) => Error::internal_error().data(message),
+        }
+    }
 }
 
 /// Events streamed from a session tab back to a waiting ACP prompt handler.
@@ -76,6 +135,8 @@ pub(crate) enum AcpEvent {
     },
     /// Abort the turn with a JSON-RPC error.
     Error(String),
+    /// The session has no open tab (closed in the UI, or unknown).
+    SessionNotFound,
     /// The turn ended; `cancelled` maps to `StopReason::Cancelled`.
     Done { cancelled: bool },
 }
@@ -104,6 +165,17 @@ fn push_command(command: AcpCommand) {
     let _ = COMMAND_PING.send(());
 }
 
+/// Queue a command and await its UI-thread reply as a protocol result.
+async fn send_request<T>(command: impl FnOnce(ControlReply<T>) -> AcpCommand) -> Result<T, Error> {
+    let (reply, reply_rx) = oneshot::channel();
+    push_command(command(reply));
+    match reply_rx.await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(Error::internal_error().data("crabot closed the request")),
+    }
+}
+
 /// Stream yielding one tick on subscribe plus one tick per queued command, so
 /// the UI thread drains commands promptly.
 pub(crate) fn events() -> BoxStream<'static, ()> {
@@ -112,18 +184,69 @@ pub(crate) fn events() -> BoxStream<'static, ()> {
 
 // ── ACP agent connection ──────────────────────────────────────────
 
+/// ACP capabilities: v1 with system prompts (append/override) and session options.
+fn agent_capabilities() -> AgentCapabilities {
+    AgentCapabilities::new().session_capabilities(
+        SessionCapabilities::new()
+            .options(SessionOptionsCapabilities::new())
+            .system_prompt(
+                SessionSystemPromptCapabilities::new().mode(
+                    SessionSystemPromptModeCapabilities::new()
+                        .override_(SessionSystemPromptOverrideCapabilities::new()),
+                ),
+            ),
+    )
+}
+
+/// Parse client `systemPrompt`; reject unsupported modes, non-text blocks, and blank content.
+fn parse_system_prompt(
+    prompt: Option<AcpSystemPrompt>,
+) -> Result<Option<SystemPromptSpec>, String> {
+    let Some(prompt) = prompt else {
+        return Ok(None);
+    };
+    let mode = match prompt.mode {
+        AcpSystemPromptMode::Append => crabot::prompt::SystemPromptMode::Append,
+        AcpSystemPromptMode::Override => crabot::prompt::SystemPromptMode::Override,
+        other => return Err(format!("unsupported systemPrompt mode: {other:?}")),
+    };
+    let content = prompt
+        .content
+        .iter()
+        .map(text_block)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "systemPrompt only supports text content blocks".to_string())?
+        .join("\n");
+    if content.trim().is_empty() {
+        return Err("systemPrompt content must not be empty".into());
+    }
+    Ok(Some(SystemPromptSpec { mode, content }))
+}
+
+/// Text of a text content block; `None` for other block kinds.
+fn text_block(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::Text(text) => Some(text.text.as_str()),
+        _ => None,
+    }
+}
+
 /// Build a fresh agent connection for each ACP client connection.
 fn build_agent_connection() -> impl ConnectTo<Client> {
+    let sessions = ConnectionSessions::default();
+    let sessions_new = sessions.clone();
+    let sessions_prompt = sessions.clone();
+    let sessions_cancel = sessions.clone();
+    let sessions_config = sessions.clone();
     Agent
         .v1()
         .name("crabot")
-        // initialize — advertise v1 only; `loadSession` stays unset (false)
-        // because this bridge cannot replay session history yet.
+        // initialize — advertise v1 with session system prompt and options support.
         .on_receive_request(
             async |_req: InitializeRequest, responder, _cx| {
                 responder.respond(
                     InitializeResponse::new(ProtocolVersion::V1)
-                        .agent_capabilities(AgentCapabilities::default()),
+                        .agent_capabilities(agent_capabilities()),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -137,22 +260,37 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
         )
         // session/new — create a crabot session tab in the foreground.
         .on_receive_request(
-            async |req: NewSessionRequest, responder, _cx| {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                push_command(AcpCommand::NewSession {
-                    cwd: req.cwd.clone(),
-                    reply: reply_tx,
-                });
-                match reply_rx.await {
-                    Ok(Ok(session_id)) => {
-                        responder.respond(NewSessionResponse::new(SessionId::new(session_id)))
+            async move |req: NewSessionRequest, responder, _cx| {
+                let system_prompt = match parse_system_prompt(req.system_prompt) {
+                    Ok(system_prompt) => system_prompt,
+                    Err(message) => {
+                        return responder.respond_with_error(Error::invalid_params().data(message));
                     }
-                    Ok(Err(message)) => {
-                        responder.respond_with_error(Error::invalid_params().data(message))
+                };
+                let config_options = match session_config::parse_initial(req.config_options) {
+                    Ok(config_options) => config_options,
+                    Err(message) => {
+                        return responder.respond_with_error(Error::invalid_params().data(message));
                     }
-                    Err(_) => {
-                        responder.respond_with_internal_error("crabot closed the session request")
+                };
+                match send_request(|reply| AcpCommand::NewSession {
+                    cwd: req.cwd,
+                    system_prompt,
+                    config_options,
+                    reply,
+                })
+                .await
+                {
+                    Ok(reply) => {
+                        sessions_new.insert(&reply.session_id);
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new(reply.session_id))
+                                .config_options(Some(session_config::to_protocol(
+                                    reply.config_options,
+                                ))),
+                        )
                     }
+                    Err(error) => responder.respond_with_error(error),
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -162,23 +300,24 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
         // Hand off to a spawned task that streams chunks back as notifications
         // and answers once the turn ends.
         .on_receive_request(
-            async |req: PromptRequest, responder, cx| {
+            async move |req: PromptRequest, responder, cx| {
+                let session_id = req.session_id.to_string();
+                if !sessions_prompt.contains(&session_id) {
+                    responder.respond_with_error(session_not_found(&session_id))?;
+                    return Ok(Handled::Yes);
+                }
                 let text: String = req
                     .prompt
                     .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text(text) => Some(text.text.clone()),
-                        _ => None,
-                    })
+                    .filter_map(text_block)
                     .collect::<Vec<_>>()
                     .join("\n");
                 let (feed_tx, mut feed_rx) = mpsc::unbounded_channel();
-                let session_id = req.session_id.to_string();
                 cx.spawn({
                     let cx = cx.clone();
                     async move {
                         push_command(AcpCommand::Prompt {
-                            session_id,
+                            session_id: session_id.clone(),
                             text,
                             feed: feed_tx,
                         });
@@ -200,6 +339,11 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
                                         .respond_with_error(Error::internal_error().data(message));
                                     return Ok(());
                                 }
+                                AcpEvent::SessionNotFound => {
+                                    let _ = responder
+                                        .respond_with_error(session_not_found(&session_id));
+                                    return Ok(());
+                                }
                                 AcpEvent::Done { cancelled } => {
                                     if cancelled {
                                         stop_reason = StopReason::Cancelled;
@@ -209,7 +353,7 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
                             };
                             if cx
                                 .send_notification(SessionNotification::new(
-                                    req.session_id.clone(),
+                                    SessionId::new(session_id.clone()),
                                     update,
                                 ))
                                 .is_err()
@@ -218,7 +362,7 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
                                 // doesn't keep burning tokens; the response is
                                 // dropped with the connection.
                                 push_command(AcpCommand::Cancel {
-                                    session_id: req.session_id.to_string(),
+                                    session_id: session_id.clone(),
                                 });
                                 break;
                             }
@@ -231,6 +375,55 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
             },
             agent_client_protocol::on_receive_request!(),
         )
+        // session/options — advertise the options a new or existing session has.
+        .on_receive_request(
+            async move |req: SessionOptionsRequest, responder, _cx| {
+                let session_id = req.session_id.map(|id| id.to_string());
+                match send_request(|reply| AcpCommand::QueryOptions {
+                    session_id,
+                    cwd: req.cwd,
+                    reply,
+                })
+                .await
+                {
+                    Ok(views) => responder.respond(
+                        SessionOptionsResponse::new()
+                            .config_options(Some(session_config::to_protocol(views))),
+                    ),
+                    Err(error) => responder.respond_with_error(error),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        // session/set_config_option — update model, thinking level, or work mode.
+        .on_receive_request(
+            async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                let session_id = req.session_id.to_string();
+                if !sessions_config.contains(&session_id) {
+                    return responder.respond_with_error(session_not_found(&session_id));
+                }
+                let value = match session_config::parse_value(&req.value) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return responder.respond_with_error(Error::invalid_params().data(message));
+                    }
+                };
+                match send_request(|reply| AcpCommand::SetConfigOption {
+                    session_id,
+                    config_id: req.config_id.to_string(),
+                    value,
+                    reply,
+                })
+                .await
+                {
+                    Ok(views) => responder.respond(SetSessionConfigOptionResponse::new(
+                        session_config::to_protocol(views),
+                    )),
+                    Err(error) => responder.respond_with_error(error),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         // session/set_mode — no session modes; acknowledge as a no-op.
         .on_receive_request(
             async |_req: SetSessionModeRequest, responder, _cx| {
@@ -238,13 +431,13 @@ fn build_agent_connection() -> impl ConnectTo<Client> {
             },
             agent_client_protocol::on_receive_request!(),
         )
-        // session/cancel — stop the tab's stream; its terminal `Cancelled`
-        // event resolves the pending prompt with StopReason::Cancelled.
+        // session/cancel — stop the tab's stream.
         .on_receive_notification(
-            async |notif: CancelNotification, _cx| {
-                push_command(AcpCommand::Cancel {
-                    session_id: notif.session_id.to_string(),
-                });
+            async move |notif: CancelNotification, _cx| {
+                let session_id = notif.session_id.to_string();
+                if sessions_cancel.contains(&session_id) {
+                    push_command(AcpCommand::Cancel { session_id });
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -461,25 +654,60 @@ pub(crate) fn drain_commands(app: &mut App) -> AppTask {
 
 fn handle_command(app: &mut App, command: AcpCommand) -> Option<AppTask> {
     match command {
-        AcpCommand::NewSession { cwd, reply } => new_session(app, cwd, reply),
+        AcpCommand::NewSession {
+            cwd,
+            system_prompt,
+            config_options,
+            reply,
+        } => new_session(app, cwd, system_prompt, config_options, reply),
         AcpCommand::Prompt {
             session_id,
             text,
             feed,
         } => prompt(app, session_id, text, feed),
         AcpCommand::Cancel { session_id } => {
-            if let Some(tab) = app
-                .conversation
-                .session_tabs
-                .iter_mut()
-                .find(|tab| tab.session.id == session_id)
-            {
+            if let Some(pos) = tab_pos_for_session(app, &session_id) {
                 // Resolve waiting prompt feeds and flag the session so a
                 // pending-prompt relaunch in the terminal-event race window
                 // is suppressed.
                 end_session(&session_id, true, None);
                 mark_cancelled(&session_id);
-                tab.session_state.stop();
+                app.conversation.session_tabs[pos].session_state.stop();
+            }
+            None
+        }
+        AcpCommand::SetConfigOption {
+            session_id,
+            config_id,
+            value,
+            reply,
+        } => {
+            let result = match tab_pos_for_session(app, &session_id) {
+                Some(pos) => session_controls::apply_config_value(app, pos, &config_id, &value),
+                None => Err(SessionControlError::NotFound(session_id)),
+            };
+            let _ = reply.send(result);
+            None
+        }
+        AcpCommand::QueryOptions {
+            session_id,
+            cwd,
+            reply,
+        } => {
+            match session_controls::query_config_options(app, session_id.as_deref(), &cwd) {
+                Ok(OptionsQuery::Ready(views)) => {
+                    let _ = reply.send(Ok(views));
+                }
+                Ok(OptionsQuery::File(path)) => session_controls::spawn_saved_config_options(
+                    path,
+                    cwd,
+                    app.models.clone(),
+                    app.settings.language,
+                    reply,
+                ),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
             }
             None
         }
@@ -494,41 +722,43 @@ fn handle_command(app: &mut App, command: AcpCommand) -> Option<AppTask> {
 fn new_session(
     app: &mut App,
     cwd: PathBuf,
-    reply: oneshot::Sender<Result<String, String>>,
+    system_prompt: Option<SystemPromptSpec>,
+    config_options: Vec<(String, String)>,
+    reply: ControlReply<NewSessionReply>,
 ) -> Option<AppTask> {
     let workspace = app.prompt.workspace.1.clone();
-    let adopt_task = if cwd.as_os_str().is_empty() || same_dir(&cwd, &workspace) {
-        None
-    } else if !cwd.is_dir() {
-        let _ = reply.send(Err(format!("cwd is not a directory: {}", cwd.display())));
-        return None;
-    } else {
-        Some(crate::app::prompt::apply_workspace(app, cwd))
-    };
+    let adopt_task =
+        if cwd.as_os_str().is_empty() || session_controls::same_directory(&cwd, &workspace) {
+            None
+        } else if !cwd.is_dir() {
+            let _ = reply.send(Err(SessionControlError::InvalidParams(format!(
+                "cwd is not a directory: {}",
+                cwd.display()
+            ))));
+            return None;
+        } else {
+            Some(crate::app::prompt::apply_workspace(app, cwd))
+        };
     // Inherit the left-pane options after the workspace adoption above, so the
     // new tab starts in the client's cwd.
     let options = app.new_tab_options();
     let new_tab_task = conversation::new_session(app, options, String::new());
     // The client holds this id now — finalize it before the first prompt.
-    let tab = app.conversation.viewing_mut();
+    let pos = app.conversation.viewing;
+    let tab = &mut app.conversation.session_tabs[pos];
+    tab.session.system_prompt = system_prompt;
     tab.session.finalize_identity();
-    let session_id = tab.session.id.clone();
+    let config_options = session_controls::apply_initial_config_values(app, pos, &config_options);
+    let session_id = app.conversation.session_tabs[pos].session.id.clone();
     tracing::info!(session_id, "acp: new session tab");
-    let _ = reply.send(Ok(session_id));
+    let _ = reply.send(Ok(NewSessionReply {
+        session_id,
+        config_options,
+    }));
     Some(match adopt_task {
         Some(adopt_task) => adopt_task.chain(new_tab_task),
         None => new_tab_task,
     })
-}
-
-/// True when both paths point at the same directory, comparing canonicalized
-/// forms so `..` segments and Windows casing differences compare equal.
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || dunce::canonicalize(a)
-            .ok()
-            .zip(dunce::canonicalize(b).ok())
-            .is_some_and(|(a, b)| a == b)
 }
 
 /// Register the prompt's feed on its session tab and launch or inject the
@@ -540,13 +770,8 @@ fn prompt(
     text: String,
     feed: mpsc::UnboundedSender<AcpEvent>,
 ) -> Option<AppTask> {
-    let Some(pos) = app
-        .conversation
-        .session_tabs
-        .iter()
-        .position(|tab| tab.session.id == session_id)
-    else {
-        let _ = feed.send(AcpEvent::Error(format!("session not found: {session_id}")));
+    let Some(pos) = tab_pos_for_session(app, &session_id) else {
+        let _ = feed.send(AcpEvent::SessionNotFound);
         return None;
     };
     let model = match conversation::prompt_dispatch_guard(app, pos, false) {
@@ -560,11 +785,13 @@ fn prompt(
         .entry(session_id)
         .or_default()
         .push(feed);
+    let options = app.tab_options(pos);
+    let mode = options.workmode_enabled.then_some(options.workmode);
     Some(conversation::dispatch_prompt(
         app,
         pos,
         &model,
-        UserPrompt::new(None, text, None),
+        UserPrompt::new(mode, text, None),
     ))
 }
 

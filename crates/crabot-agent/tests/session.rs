@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use common::TempDir;
 use crabot_agent::chat::{ToolResult, TurnBody};
 use crabot_agent::model::ModelConfig;
+use crabot_agent::prompt::{SystemPromptMode, SystemPromptSpec};
 use crabot_agent::session::{
-    RENEW_HINT_PROMPT, Session, SessionOptions, SessionRecord, list_session_months,
-    list_session_paths, recent_months,
+    RENEW_HINT_PROMPT, Session, SessionOptions, SessionRecord, find_session_file,
+    list_session_months, list_session_paths, read_session_meta, recent_months,
 };
 use crabot_agent::tools::FileAccess;
 use genai::chat::{
@@ -997,6 +998,87 @@ fn prompt_options_survive_fork_and_legacy_meta() {
     };
     assert_eq!(options.thinking_level, "");
     assert!(!options.strict_mode);
+}
+
+#[test]
+fn system_prompt_spec_survives_save_load_and_fork() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws;
+    session.system_prompt = Some(SystemPromptSpec {
+        mode: SystemPromptMode::Override,
+        content: "client rules".into(),
+    });
+    session.push_message(ChatMessage::user("hi"));
+    session.save().expect("save");
+
+    let loaded = Session::load(&session.save_path().unwrap()).expect("load");
+    assert_eq!(loaded.system_prompt, session.system_prompt);
+
+    let forked = session.fork();
+    assert_eq!(forked.system_prompt, session.system_prompt);
+
+    // Older files without a `system_prompt` field read as `None`.
+    let legacy: SessionRecord = serde_json::from_str(
+        r#"{"type":"meta","id":"legacy","parent":"","model":null,"title":"t","workspace":"/tmp","created_at":"2026-01-01 00:00:00"}"#,
+    )
+    .expect("legacy meta parses");
+    assert!(matches!(
+        legacy,
+        SessionRecord::Meta {
+            system_prompt: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn read_session_meta_reads_latest_meta_without_history() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    session.model = Some(ModelConfig {
+        provider_id: "p".into(),
+        model_id: "m".into(),
+        ..Default::default()
+    });
+    session.options = Some(SessionOptions {
+        model: "Kimi".into(),
+        ..Default::default()
+    });
+    session.push_message(ChatMessage::user("hi"));
+    session.save().expect("save");
+
+    let changed = SessionOptions {
+        model: "Flash".into(),
+        ..Default::default()
+    };
+    session.options = Some(changed.clone());
+    session.save().expect("resave");
+
+    let path = session.save_path().unwrap();
+    let meta = read_session_meta(&path).expect("meta");
+    assert_eq!(meta.id, session.id);
+    assert_eq!(meta.model, session.model);
+    assert_eq!(meta.options, Some(changed));
+    assert_eq!(meta.workspace, ws);
+}
+
+#[test]
+fn find_session_file_locates_saved_sessions_and_rejects_bad_ids() {
+    let (_tmp, ws) = temp_workspace();
+    let mut session = Session::new();
+    session.workspace = ws.clone();
+    session.push_message(ChatMessage::user("hi"));
+    session.save().expect("save");
+    let id = session.id.clone();
+    let path = session.save_path().unwrap();
+
+    let workspaces = vec![ws];
+    assert_eq!(find_session_file(&workspaces, &id), Some(path));
+    assert_eq!(find_session_file(&workspaces, "missing-id"), None);
+    assert_eq!(find_session_file(&workspaces, "../escape"), None);
+    assert_eq!(find_session_file(&workspaces, ""), None);
 }
 
 #[test]
