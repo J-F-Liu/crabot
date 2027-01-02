@@ -1,6 +1,7 @@
 //! LLM interaction engine: [`send_stream`] drives the agent loop — streaming
 //! with retry, tool-call execution, and per-message persistence.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,8 @@ use client::build_client;
 pub use image::ImageCache;
 pub use stream::DialogPhase;
 use stream::{
-    AttemptOutcome, DEFAULT_RETRY_DELAY, MAX_ATTEMPTS, RetryHint, StreamCtx, failure_message,
-    failure_status, mark_cache_tail, pause_before_retry, retry_hint, stream_attempt,
+    AttemptOutcome, RetryDecision, RetryWait, StreamCtx, error_source_chain, failure_message,
+    failure_status, mark_cache_tail, pause_before_retry, retry_decision, stream_attempt,
 };
 use tool_call::{ExecutionCtx, is_serial_tool, run_parallel_batch, run_serial_tool};
 
@@ -307,8 +308,8 @@ pub async fn send_stream(
             let outcome =
                 stream_attempt(&stream_ctx, &chat_req, stream_stall_timeout_secs, on_event).await;
 
-            // Transient outcomes yield a reason, status label, and delay.
-            let (reason, status, retry_delay) = match outcome {
+            // Transient outcomes yield the retry wait details; terminal ones return.
+            let wait = match outcome {
                 AttemptOutcome::Finished {
                     msg,
                     truncated: was_truncated,
@@ -325,80 +326,94 @@ pub async fn send_stream(
                     on_event(AgentEvent::Cancelled).await;
                     return;
                 }
-                AttemptOutcome::Failed { stage, error } => match retry_hint(&error) {
-                    Some(RetryHint::Retry { delay }) if attempt < MAX_ATTEMPTS => (
-                        error.to_string(),
-                        failure_status(&error),
-                        delay.unwrap_or(DEFAULT_RETRY_DELAY),
-                    ),
-                    Some(RetryHint::TooLong { delay }) if attempt < MAX_ATTEMPTS => {
-                        tracing::warn!(
+                AttemptOutcome::Failed { stage, error } => {
+                    let status = failure_status(stage, &error);
+                    let source_chain = error_source_chain(&error);
+                    match retry_decision(Some(&error), attempt) {
+                        RetryDecision::Retry { class, delay } => RetryWait {
                             attempt,
-                            model = %model.model_id,
-                            delay_secs = delay.as_secs(),
-                            "provider requested a retry delay beyond the automatic limit"
-                        );
-                        on_event(AgentEvent::error(
-                            format!(
-                                "The provider asked to retry after {}s, longer than the automatic retry limit. {error}",
-                                delay.as_secs()
-                            ),
-                            failure_status(&error),
-                        ))
-                        .await;
-                        return;
+                            class,
+                            delay,
+                            reason: error.to_string(),
+                            status,
+                            source_chain,
+                        },
+                        RetryDecision::TooLong { delay } => {
+                            tracing::warn!(
+                                attempt,
+                                model = %model.model_id,
+                                delay_secs = delay.as_secs(),
+                                source_chain = ?source_chain,
+                                "provider requested a retry delay beyond the automatic limit"
+                            );
+                            on_event(AgentEvent::error(
+                                format!(
+                                    "The provider asked to retry after {}s, longer than the automatic retry limit. {error}",
+                                    delay.as_secs()
+                                ),
+                                status,
+                            ))
+                            .await;
+                            return;
+                        }
+                        RetryDecision::GiveUp => {
+                            tracing::error!(
+                                attempt,
+                                model = %model.model_id,
+                                error = %error,
+                                source_chain = ?source_chain,
+                                "LLM request failed"
+                            );
+                            on_event(AgentEvent::error(
+                                failure_message(stage, &error, attempt),
+                                status,
+                            ))
+                            .await;
+                            return;
+                        }
                     }
-                    _ => {
-                        tracing::error!(
-                            attempt,
-                            model = %model.model_id,
-                            error = %error,
-                            "LLM request failed"
-                        );
-                        on_event(AgentEvent::error(
-                            failure_message(stage, &error, attempt),
-                            failure_status(&error),
-                        ))
-                        .await;
-                        return;
-                    }
-                },
-                // Transient outcomes retried below like a failure.
+                }
                 outcome @ (AttemptOutcome::Empty | AttemptOutcome::Stalled) => {
-                    let (reason, status, error) = if matches!(outcome, AttemptOutcome::Stalled) {
-                        let stalled =
-                            format!("stream stalled: no data for {stream_stall_timeout_secs}s");
+                    let stalled = matches!(outcome, AttemptOutcome::Stalled);
+                    let (reason, status): (String, Cow<'static, str>) = if stalled {
                         (
-                            stalled.clone(),
+                            format!("stream stalled: no data for {stream_stall_timeout_secs}s"),
                             "response timeout".into(),
-                            format!("LLM {stalled}; the connection may have died. Please retry."),
                         )
                     } else {
-                        (
-                            "empty assistant response".into(),
-                            "empty response".into(),
-                            format!(
-                                "LLM returned an empty response {attempt} times. Please retry."
-                            ),
-                        )
+                        ("empty assistant response".into(), "empty response".into())
                     };
-                    if attempt >= MAX_ATTEMPTS {
-                        tracing::warn!(
+                    match retry_decision(None, attempt) {
+                        RetryDecision::Retry { class, delay } => RetryWait {
                             attempt,
-                            model = %model.model_id,
-                            session = %session_id,
-                            "giving up: {reason}"
-                        );
-                        on_event(AgentEvent::error(error, status)).await;
-                        return;
+                            class,
+                            delay,
+                            reason,
+                            status,
+                            source_chain: None,
+                        },
+                        _ => {
+                            let message = if stalled {
+                                format!("LLM {reason}; the connection may have died. Please retry.")
+                            } else {
+                                format!(
+                                    "LLM returned an empty response {attempt} times. Please retry."
+                                )
+                            };
+                            tracing::warn!(
+                                attempt,
+                                model = %model.model_id,
+                                session = %session_id,
+                                "giving up: {reason}"
+                            );
+                            on_event(AgentEvent::error(message, status)).await;
+                            return;
+                        }
                     }
-                    (reason, status, DEFAULT_RETRY_DELAY)
                 }
             };
 
-            if !pause_before_retry(attempt, retry_delay, &reason, status, on_event, &stream_ctx)
-                .await
-            {
+            if !pause_before_retry(wait, on_event, &stream_ctx).await {
                 on_event(AgentEvent::Cancelled).await;
                 return;
             }

@@ -18,8 +18,12 @@ use crate::chat::assistant_msg_is_empty;
 use crate::event::{AgentEvent, EventCallback, RetryInfo, RetrySignal};
 use crate::model::ModelInfo;
 
-/// Default wait between auto-retry attempts after a transient failure.
-pub(super) const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Cooldown for rate limits and 5xx errors when the provider gives no `Retry-After`.
+const PROVIDER_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// First wait after a transport failure / interrupted stream; doubles per attempt.
+const TRANSPORT_RETRY_BASE: Duration = Duration::from_secs(2);
+/// Stalled and empty responses already proved unproductive; retry promptly.
+const NO_DATA_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Longest provider-requested delay we wait automatically.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// Milliseconds variant of `Retry-After`, supported by OpenAI-style providers.
@@ -107,54 +111,101 @@ fn is_exceeded_quota(e: &genai::Error) -> bool {
             .is_some_and(|body| is_exceeded_quota_body(&body))
 }
 
-/// Whether an SSE `error` payload carries a retryable code.
+/// Retry class for an SSE `error` payload, when its code is retryable.
 /// The code may sit at the top level or under `error`, as a number or a string.
 /// An exhausted-quota type is never retryable.
-fn is_retryable_body(body: &serde_json::Value) -> bool {
-    !is_exceeded_quota_body(body)
-        && body_error_code(body)
-            .and_then(|code| code.trim().parse().ok())
-            .is_some_and(is_retryable_code)
-}
-
-/// What the retry layer should do with a transient failure.
-pub(super) enum RetryHint {
-    /// `delay` is the provider's requested wait, if any.
-    Retry { delay: Option<Duration> },
-    /// The provider asked for a wait longer than we allow.
-    TooLong { delay: Duration },
-}
-
-/// Classify a failure and read the provider's retry guidance.
-/// Header hints override status heuristics; `retry-after-ms` wins over `retry-after`.
-pub(super) fn retry_hint(e: &genai::Error) -> Option<RetryHint> {
-    // Stream errors may wrap the real HTTP failure; keep its headers/delay.
-    if let genai::Error::WebStream { error, .. } = e
-        && let Some(inner) = error.downcast_ref::<genai::Error>()
-    {
-        return retry_hint(inner);
-    }
-    let headers = e.headers();
-    // A 429 quota exhaustion never recovers by waiting, whatever the headers say.
-    if is_exceeded_quota(e) {
+fn body_retry_class(body: &serde_json::Value) -> Option<RetryClass> {
+    if is_exceeded_quota_body(body) {
         return None;
+    }
+    let code = body_error_code(body)?.trim().parse::<u64>().ok()?;
+    is_retryable_code(code).then_some(RetryClass::ProviderBusy)
+}
+
+/// Why a failed request is worth another attempt; picks the backoff schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryClass {
+    /// Transport failure or interrupted stream (no HTTP status).
+    Transport,
+    /// Provider rate limit, 5xx, or explicit retry request.
+    ProviderBusy,
+    /// Stream stalled or finished without content.
+    NoData,
+}
+
+/// What the retry layer should do after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryDecision {
+    Retry {
+        class: RetryClass,
+        delay: Duration,
+    },
+    /// The provider asked for a wait longer than we allow.
+    TooLong {
+        delay: Duration,
+    },
+    /// Fatal failure or attempts exhausted.
+    GiveUp,
+}
+
+/// Decide whether to retry an attempt; `None` error means an empty/stalled stream.
+pub(super) fn retry_decision(error: Option<&genai::Error>, attempt: u32) -> RetryDecision {
+    if attempt >= MAX_ATTEMPTS {
+        return RetryDecision::GiveUp;
+    }
+    let Some(error) = error else {
+        return RetryDecision::Retry {
+            class: RetryClass::NoData,
+            delay: NO_DATA_RETRY_DELAY,
+        };
+    };
+    // Stream errors may wrap the real HTTP failure; keep its headers and delay.
+    if let genai::Error::WebStream { error: inner, .. } = error
+        && let Some(nested) = inner.downcast_ref::<genai::Error>()
+    {
+        return retry_decision(Some(nested), attempt);
+    }
+    let headers = error.headers();
+    // A 429 quota exhaustion never recovers by waiting, whatever the headers say.
+    if is_exceeded_quota(error) {
+        return RetryDecision::GiveUp;
     }
     // `x-should-retry` overrides the status heuristic in both directions.
-    let retryable = match headers.and_then(should_retry_header) {
-        Some(decision) => decision,
-        None => match e.status() {
-            Some(status) => is_retryable_code(u64::from(status.as_u16())),
-            None => is_transient(e),
+    let class = match headers.and_then(should_retry_header) {
+        Some(false) => return RetryDecision::GiveUp,
+        Some(true) => RetryClass::ProviderBusy,
+        None => match error.status() {
+            Some(status) => {
+                if !is_retryable_code(u64::from(status.as_u16())) {
+                    return RetryDecision::GiveUp;
+                }
+                RetryClass::ProviderBusy
+            }
+            None => match transient_class(error) {
+                Some(class) => class,
+                None => return RetryDecision::GiveUp,
+            },
         },
     };
-    if !retryable {
-        return None;
-    }
     // A `Retry-After` header only picks the wait; it never makes a failure retryable.
     match headers.and_then(retry_after) {
-        Some(delay) if delay > MAX_RETRY_DELAY => Some(RetryHint::TooLong { delay }),
-        Some(delay) => Some(RetryHint::Retry { delay: Some(delay) }),
-        None => Some(RetryHint::Retry { delay: None }),
+        Some(delay) if delay > MAX_RETRY_DELAY => RetryDecision::TooLong { delay },
+        Some(delay) => RetryDecision::Retry { class, delay },
+        None => RetryDecision::Retry {
+            class,
+            delay: retry_delay(class, attempt),
+        },
+    }
+}
+
+/// Backoff used when the provider gives no `Retry-After`.
+fn retry_delay(class: RetryClass, attempt: u32) -> Duration {
+    match class {
+        RetryClass::Transport => {
+            TRANSPORT_RETRY_BASE.saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+        }
+        RetryClass::ProviderBusy => PROVIDER_RETRY_DELAY,
+        RetryClass::NoData => NO_DATA_RETRY_DELAY,
     }
 }
 
@@ -189,24 +240,28 @@ fn should_retry_header(headers: &HeaderMap) -> Option<bool> {
     }
 }
 
-/// Transport-level and SSE-body failures with no HTTP status to inspect.
-fn is_transient(e: &genai::Error) -> bool {
-    match e {
-        genai::Error::ChatResponse { body, .. } => is_retryable_body(body),
+/// Retry class for transport-level and SSE-body failures with no HTTP status to inspect.
+fn transient_class(e: &genai::Error) -> Option<RetryClass> {
+    let reqwest = match e {
+        genai::Error::ChatResponse { body, .. } => return body_retry_class(body),
         genai::Error::WebAdapterCall { webc_error, .. }
         | genai::Error::WebModelCall { webc_error, .. } => match webc_error {
-            genai::webc::Error::Reqwest(re) => is_retryable_reqwest(re),
-            _ => false,
+            genai::webc::Error::Reqwest(e) => e,
+            _ => return None,
         },
-        genai::Error::WebStream { error, .. } => {
-            // Nested genai errors are unwrapped by `retry_hint`.
-            if let Some(reqwest_err) = error.downcast_ref::<reqwest::Error>() {
-                return is_retryable_reqwest(reqwest_err);
+        genai::Error::WebStream { error, .. } => match error.downcast_ref::<reqwest::Error>() {
+            Some(e) => e,
+            // Nested genai errors are unwrapped by `retry_decision`.
+            None => {
+                return error
+                    .downcast_ref::<genai::webc::StreamTimeout>()
+                    .is_some()
+                    .then_some(RetryClass::Transport);
             }
-            error.downcast_ref::<genai::webc::StreamTimeout>().is_some()
-        }
-        _ => false,
-    }
+        },
+        _ => return None,
+    };
+    is_retryable_reqwest(reqwest).then_some(RetryClass::Transport)
 }
 
 // ── Failure status ─────────────────────────────────────────────────
@@ -214,13 +269,48 @@ fn is_transient(e: &genai::Error) -> bool {
 /// Longest provider reason kept in a status label, in characters.
 const MAX_REASON_CHARS: usize = 60;
 
+/// Transport cause chain, outermost first, for failure logs.
+pub(super) fn error_source_chain(error: &genai::Error) -> Option<String> {
+    let error: &(dyn std::error::Error + 'static) = match error {
+        genai::Error::WebStream { error, .. } => {
+            if let Some(nested) = error.downcast_ref::<genai::Error>() {
+                return error_source_chain(nested);
+            }
+            error.as_ref()
+        }
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::Reqwest(error) => error,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut chain = Vec::new();
+    push_error_chain(error, &mut chain);
+    Some(chain.join(" <- "))
+}
+
+/// Append an error and each `source()` until the root cause.
+fn push_error_chain(mut error: &(dyn std::error::Error + 'static), chain: &mut Vec<String>) {
+    loop {
+        let text = error.to_string();
+        if chain.last() != Some(&text) {
+            chain.push(text);
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => break,
+        }
+    }
+}
+
 /// Status-bar label: HTTP status, transport failure, provider reason, or the error itself.
-pub(super) fn failure_status(error: &genai::Error) -> Cow<'static, str> {
+pub(super) fn failure_status(stage: FailureStage, error: &genai::Error) -> Cow<'static, str> {
     // Stream errors may wrap the real failure; label the inner error.
     if let genai::Error::WebStream { error: inner, .. } = error
         && let Some(nested) = inner.downcast_ref::<genai::Error>()
     {
-        return failure_status(nested);
+        return failure_status(stage, nested);
     }
     if let Some(status) = error.status() {
         let code = match status.canonical_reason() {
@@ -230,7 +320,7 @@ pub(super) fn failure_status(error: &genai::Error) -> Cow<'static, str> {
         let reasoned = provider_reason(error).map(|reason| format!("{code}: {reason}"));
         return Cow::Owned(reasoned.unwrap_or(code));
     }
-    if let Some(label) = static_label(error) {
+    if let Some(label) = static_label(stage, error) {
         return Cow::Borrowed(label);
     }
     if let Some(reason) = provider_reason(error) {
@@ -261,7 +351,7 @@ fn provider_reason(error: &genai::Error) -> Option<String> {
 }
 
 /// Fixed label for transport failures and shapes that explain themselves.
-fn static_label(error: &genai::Error) -> Option<&'static str> {
+fn static_label(stage: FailureStage, error: &genai::Error) -> Option<&'static str> {
     match error {
         genai::Error::NoChatResponse { .. } => Some("empty response"),
         genai::Error::StreamParse { .. } => Some("invalid stream data"),
@@ -272,7 +362,7 @@ fn static_label(error: &genai::Error) -> Option<&'static str> {
         genai::Error::ClientBuildFail { .. } => Some("client setup failed"),
         genai::Error::WebModelCall { webc_error, .. }
         | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
-            genai::webc::Error::Reqwest(e) => reqwest_label(e),
+            genai::webc::Error::Reqwest(e) => reqwest_label(e, stage),
             genai::webc::Error::ResponseFailedNotJson { .. }
             | genai::webc::Error::ResponseFailedInvalidJson { .. } => Some("invalid response"),
             _ => None,
@@ -284,7 +374,7 @@ fn static_label(error: &genai::Error) -> Option<&'static str> {
             } else {
                 inner
                     .downcast_ref::<reqwest::Error>()
-                    .and_then(reqwest_label)
+                    .and_then(|e| reqwest_label(e, stage))
             }
         }
         _ => None,
@@ -292,10 +382,15 @@ fn static_label(error: &genai::Error) -> Option<&'static str> {
 }
 
 /// Transport label; a mid-stream drop surfaces as a body or decode error.
-fn reqwest_label(e: &reqwest::Error) -> Option<&'static str> {
+fn reqwest_label(e: &reqwest::Error, stage: FailureStage) -> Option<&'static str> {
     if e.is_timeout() {
         Some("response timeout")
-    } else if e.is_connect() || e.is_request() || e.is_body() || e.is_decode() {
+    } else if e.is_decode() || e.is_body() {
+        match stage {
+            FailureStage::MidStream => Some("stream interrupted"),
+            FailureStage::Setup | FailureStage::FirstPoll => Some("connection error"),
+        }
+    } else if e.is_connect() || e.is_request() {
         Some("connection error")
     } else {
         None
@@ -393,12 +488,15 @@ struct AcquiredStream {
     first: Option<ChatStreamEvent>,
 }
 
-/// Where a failed acquisition originated — used to label the error message.
-pub(super) enum AcquireStage {
+/// Where a failed attempt surfaced — used to label the error and pick retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureStage {
     /// `exec_chat_stream` failed while setting up the request.
     Setup,
     /// The first stream poll failed (HTTP status / connection error).
     FirstPoll,
+    /// The stream had started and failed while forwarding events.
+    MidStream,
 }
 
 /// Establish the stream, racing the request and first poll against cancellation.
@@ -406,7 +504,7 @@ pub(super) enum AcquireStage {
 async fn try_acquire_stream(
     ctx: &StreamCtx<'_>,
     chat_req: &ChatRequest,
-) -> Result<Option<AcquiredStream>, (AcquireStage, genai::Error)> {
+) -> Result<Option<AcquiredStream>, (FailureStage, genai::Error)> {
     let stream_result = tokio::select! {
         biased;
         _ = ctx.cancel_token.cancelled() => return Ok(None),
@@ -414,7 +512,7 @@ async fn try_acquire_stream(
     };
     let mut stream = match stream_result {
         Ok(chat_res) => chat_res.stream,
-        Err(e) => return Err((AcquireStage::Setup, e)),
+        Err(e) => return Err((FailureStage::Setup, e)),
     };
 
     // SSE adapters emit a synthetic Start before the request is sent; HTTP
@@ -435,7 +533,7 @@ async fn try_acquire_stream(
         stream,
         first: first
             .transpose()
-            .map_err(|e| (AcquireStage::FirstPoll, e))?,
+            .map_err(|e| (FailureStage::FirstPoll, e))?,
     }))
 }
 
@@ -448,9 +546,9 @@ pub(super) enum AttemptOutcome {
     Empty,
     /// Cancelled by the user or the UI channel closing.
     Cancelled,
-    /// Failure; `stage` is `None` for mid-stream errors.
+    /// Failure; `stage` records where it surfaced.
     Failed {
-        stage: Option<AcquireStage>,
+        stage: FailureStage,
         error: genai::Error,
     },
     /// Stall watchdog fired; retried by the caller like a transient failure.
@@ -508,21 +606,17 @@ fn attempt_finished(ctx: &StreamCtx<'_>, end: StreamEnd) -> AttemptOutcome {
 }
 
 /// Terminal error message for a failed attempt, labeled by where it surfaced.
-pub(super) fn failure_message(
-    stage: Option<AcquireStage>,
-    error: &genai::Error,
-    attempt: u32,
-) -> String {
+pub(super) fn failure_message(stage: FailureStage, error: &genai::Error, attempt: u32) -> String {
     let attempts = format!("{attempt} attempt{}", if attempt == 1 { "" } else { "s" });
     match stage {
-        Some(AcquireStage::Setup) => {
+        FailureStage::Setup => {
             format!("Failed to start the LLM request after {attempts}: {error}")
         }
-        Some(AcquireStage::FirstPoll) => {
+        FailureStage::FirstPoll => {
             format!("The LLM request failed after {attempts}: {error}")
         }
         // Mid-stream failures keep the bare format.
-        None => format!("stream error: {error}"),
+        FailureStage::MidStream => format!("stream error: {error}"),
     }
 }
 
@@ -560,12 +654,7 @@ pub(super) async fn stream_attempt(
     let (mut stream, mut pending_event) = match try_acquire_stream(ctx, chat_req).await {
         Ok(Some(acquired)) => (acquired.stream, acquired.first),
         Ok(None) => return AttemptOutcome::Cancelled,
-        Err((stage, error)) => {
-            return AttemptOutcome::Failed {
-                stage: Some(stage),
-                error,
-            };
-        }
+        Err((stage, error)) => return AttemptOutcome::Failed { stage, error },
     };
 
     // Stall watchdog: Anthropic heartbeats every ~15-30s, so silence past
@@ -616,7 +705,10 @@ pub(super) async fn stream_attempt(
             // Ignore Start, Heartbeat, ThoughtSignature, ToolCallChunk, empty chunks.
             Ok(_) => None,
             Err(error) => {
-                return AttemptOutcome::Failed { stage: None, error };
+                return AttemptOutcome::Failed {
+                    stage: FailureStage::MidStream,
+                    error,
+                };
             }
         };
         let Some(session_event) = session_event else {
@@ -632,16 +724,32 @@ pub(super) async fn stream_attempt(
 
 // ── Retry pause ────────────────────────────────────────────────────
 
+/// Details of one retry wait: failure label, retry class, and delay.
+pub(super) struct RetryWait {
+    pub(super) attempt: u32,
+    pub(super) class: RetryClass,
+    pub(super) delay: Duration,
+    pub(super) reason: String,
+    pub(super) status: Cow<'static, str>,
+    /// Transport error cause chain, when the failure carried one.
+    pub(super) source_chain: Option<String>,
+}
+
 /// Count down `delay` in 1s ticks so Stop and Retry stay responsive.
 /// Ticks enter `Retrying`; `PhaseChange(LlmLoading)` and terminal events exit it.
 pub(super) async fn pause_before_retry(
-    attempt: u32,
-    delay: Duration,
-    reason: &str,
-    status: Cow<'static, str>,
+    wait: RetryWait,
     on_event: &mut EventCallback<'_>,
     ctx: &StreamCtx<'_>,
 ) -> bool {
+    let RetryWait {
+        attempt,
+        class,
+        delay,
+        reason,
+        status,
+        source_chain,
+    } = wait;
     // Drop a click that landed after an earlier countdown had already ended.
     ctx.retry_signal.take();
     // The countdown UI works in whole seconds.
@@ -649,7 +757,9 @@ pub(super) async fn pause_before_retry(
     tracing::warn!(
         attempt,
         model = %ctx.model.model_id,
+        class = ?class,
         error = %reason,
+        source_chain = ?source_chain,
         "transient LLM failure, retrying in {delay_secs}s"
     );
     for seconds_left in (1..=delay_secs).rev() {

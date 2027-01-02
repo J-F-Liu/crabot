@@ -90,6 +90,7 @@ pub static TABLE: &[(&str, &str)] = &[
     // ── status line failure label (app/session_state.rs) ──
     ("response timeout", "响应超时"),
     ("connection error", "连接错误"),
+    ("stream interrupted", "连接中断"),
     ("invalid response", "响应无效"),
     ("invalid stream data", "流数据无效"),
     ("empty response", "空响应"),
