@@ -140,6 +140,12 @@ impl AppView {
         let applied_font_scale = app.settings.font_scale;
         let (message_tx, mut message_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
+        // Refresh the date field immediately when the OS resumes from sleep.
+        let wake_tx = message_tx.clone();
+        let wake_sub = cx.on_system_wake(move |_cx: &mut GpuiApp| {
+            let _ = wake_tx.send(Message::DateTick);
+        });
+
         let settings_view = cx.new(|_| SettingsDialogContent::new(weak_self.clone()));
         let lang = app.settings.language;
         let notice_controller = cx.new(|cx| NoticeController::new(window_handle, lang, cx));
@@ -263,6 +269,7 @@ impl AppView {
         ];
 
         app_view._global_subs = register_global_hooks(cx, main_window_id, &weak_self);
+        app_view._global_subs.push(wake_sub);
         // Composer and initial binding/list reconciliation.
         app_view.init_composer_state(window, cx);
         app_view.reconcile_ui(window, cx, true, list::ListDirty::All, true);
